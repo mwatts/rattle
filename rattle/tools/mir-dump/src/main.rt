@@ -1,0 +1,456 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone `.rtb` / `.rtm` MIR reader and dumper.
+//!
+//! Supports:
+//! - `.rtb` (`Kind::Bodies`, header `"bodies"`, optional trailing directory): `mir_library::Bodies`
+//! - `.rtm` (`Kind::Mir`, header `"mir"`): `(codegen::Unit, mir_library::Foreign)`
+//! - `.rtm` (raw `MirFile`, no header): `((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope))`
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use base::{IdVec, ItemId, Name};
+use codegen::{Named, Unit};
+use file_header::Header;
+use limits::CompilationConfig;
+use mir::{
+    Body, Declaration, Entry, Function, GenericArg, Generics, List, PackedDeclaration,
+    PackedFunction, Statement, Ty,
+};
+use mir_library::{Bodies, Declared, Defined, Foreign};
+use object::Rope;
+use std::fs;
+use std::process::ExitCode;
+
+type MirFile = ((CompilationConfig, ItemId), (IdVec<(), Unit>, Rope));
+
+const USAGE: &str = "usage: mir_dump <FILE.rtb | FILE.rtm>...";
+
+#[unconfined]
+fn main() -> ExitCode {
+    let Ok(mut arguments) = std::env::try_args() else {
+        eprintln!("error: can't read the arguments as UTF-8");
+        return ExitCode::FAILURE;
+    };
+    arguments.next();
+    let files: Vec<String> = arguments.collect();
+
+    if files.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::FAILURE;
+    }
+    for arg in &files {
+        if arg.as_str() == "-h" || arg.as_str() == "--help" {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let mut failed = false;
+    for path in &files {
+        if let Err(err) = dump_file(path) {
+            eprintln!("error: {err}");
+            failed = true;
+        }
+    }
+
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[unconfined]
+fn dump_file(path: &str) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|err| format!("can't read {path}: {err}"))?;
+
+    if let Some((header, _)) = Header::split(&bytes) {
+        if header.kind == b"bodies" {
+            return dump_rtb(path, &bytes);
+        }
+        if header.kind == b"mir" {
+            return dump_rtm_unit(path, &bytes);
+        }
+        let kind = String::from_utf8_lossy(header.kind);
+        return Err(format!("{path}: unsupported rattle file kind `{kind}`"));
+    }
+
+    dump_mir_file(path, &bytes)
+}
+
+#[unconfined]
+fn dump_rtb(path: &str, raw: &[u8]) -> Result<(), String> {
+    let bytes = match mir_library::without_directory(raw) {
+        Some(len) => raw.get(..len).ok_or_else(|| damaged(path))?,
+        None => raw,
+    };
+    let (limits, rest) = split_header_and_limits(path, bytes)?;
+    let bodies: Bodies = encoding::from_bytes(rest).map_err(|_| damaged(path))?;
+
+    println!("=== {path} (.rtb / bodies) ===");
+    println!("max_type_depth: {}", limits.max_type_depth());
+    dump_bodies(&bodies);
+    Ok(())
+}
+
+#[unconfined]
+fn dump_rtm_unit(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let (limits, rest) = split_header_and_limits(path, bytes)?;
+    let (unit, foreign): (Unit, Foreign) =
+        encoding::from_bytes(rest).map_err(|_| damaged(path))?;
+
+    println!("=== {path} (.rtm / mir) ===");
+    println!("max_type_depth: {}", limits.max_type_depth());
+    dump_foreign(foreign.names());
+    dump_unit(&unit);
+    Ok(())
+}
+
+#[unconfined]
+fn dump_mir_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let ((limits, main_id), (units, hints)): MirFile =
+        encoding::from_bytes(bytes).map_err(|_| damaged(path))?;
+
+    println!("=== {path} (.rtm / MirFile) ===");
+    println!("max_type_depth: {}", limits.max_type_depth());
+    println!("main: {}", fmt_id(main_id));
+
+    let unit_slice = units.as_slice();
+    println!("units ({}):", unit_slice.len());
+    for (idx, unit) in unit_slice.iter().enumerate() {
+        println!("--- unit[{idx}] ---");
+        dump_unit(unit);
+    }
+
+    let hint_bytes = hints.to_vec();
+    if !hint_bytes.is_empty() {
+        match encoding::list_from_bytes::<Bodies>(&hint_bytes) {
+            Ok(hint_crates) => {
+                println!("hints ({} crates):", hint_crates.len());
+                for (idx, bodies) in hint_crates.iter().enumerate() {
+                    println!("--- hint_crate[{idx}] ---");
+                    dump_bodies(bodies);
+                }
+            }
+            Err(_) => {
+                println!("hints: <undecodable {} bytes>", hint_bytes.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_header_and_limits<'a>(
+    path: &str,
+    bytes: &'a [u8],
+) -> Result<(CompilationConfig, &'a [u8]), String> {
+    let (_, rest) = Header::split(bytes).ok_or_else(|| damaged(path))?;
+    let (_, rest) = file_header::split_versions(rest).ok_or_else(|| damaged(path))?;
+    codegen::split_limits(rest).ok_or_else(|| damaged(path))
+}
+
+#[unconfined]
+fn dump_bodies(bodies: &Bodies) {
+    let roots = bodies.roots();
+    println!("roots ({}):", roots.len());
+    for id in roots {
+        println!("  {}", fmt_id(*id));
+    }
+
+    dump_foreign(bodies.foreign());
+
+    let linked = bodies.linked();
+    println!("linked ({}):", linked.len());
+    for def in linked {
+        dump_defined(def, "linked");
+    }
+
+    let declarations = bodies.declarations();
+    println!("declarations ({}):", declarations.len());
+    for decl in declarations {
+        dump_declared(decl);
+    }
+
+    let functions = bodies.functions();
+    println!("functions ({}):", functions.len());
+    for func in functions {
+        dump_defined(func, "fn");
+    }
+}
+
+#[unconfined]
+fn dump_unit(unit: &Unit) {
+    let declarations = unit.declarations();
+    println!("declarations ({}):", declarations.len());
+    for decl in declarations {
+        dump_named_declaration(decl);
+    }
+
+    let functions = unit.functions();
+    println!("functions ({}):", functions.len());
+    for func in functions {
+        dump_named_function(func);
+    }
+}
+
+#[unconfined]
+fn dump_foreign(names: &[Name]) {
+    println!("foreign ({}):", names.len());
+    for name in names {
+        println!("  {}", name.as_str());
+    }
+}
+
+#[unconfined]
+fn dump_declared(decl: &Declared) {
+    println!("decl {} `{}`:", fmt_id(decl.id), decl.name.as_str());
+    dump_declaration(&decl.declaration.get());
+}
+
+#[unconfined]
+fn dump_named_declaration(decl: &Named<PackedDeclaration>) {
+    println!("decl {} `{}`:", fmt_id(decl.id()), decl.name().as_str());
+    dump_declaration(&decl.item().get());
+}
+
+#[unconfined]
+fn dump_declaration(decl: &Declaration<'_>) {
+    match decl {
+        Declaration::Type(td) => {
+            println!(
+                "  type generics=(params={}, terms={:?}) hides_niche={} repr={:?}",
+                td.generics.parameter_count, td.generics.terms, td.hides_niche, td.repr
+            );
+            for (v, fields) in td.variants.clone().enumerate() {
+                println!("    variant[{v}]: {fields:?}");
+            }
+        }
+        Declaration::Impl(im) => {
+            println!(
+                "  impl trait={} generics=(params={}, terms={:?}) parts={:?}",
+                fmt_id(im.trait_id),
+                im.generics.parameter_count,
+                im.generics.terms,
+                im.parts
+            );
+            println!("    constants: {:?}", im.constants);
+            for (m, method) in im.methods.clone().enumerate() {
+                println!(
+                    "    method[{m}]: fn={} args={:?}",
+                    fmt_id(method.function),
+                    method.arguments
+                );
+            }
+        }
+        Declaration::ThreadLocal(tl) => {
+            println!("  thread_local ty={:?} terms={:?}", tl.ty, tl.terms);
+        }
+        Declaration::Static(st) => {
+            println!(
+                "  static id={} ty={:?} writable={} terms={:?} initial={:?}",
+                fmt_id(st.id),
+                st.ty,
+                st.writable,
+                st.terms,
+                st.initial
+            );
+        }
+    }
+}
+
+#[unconfined]
+fn dump_defined(def: &Defined, label: &str) {
+    println!("{label} {} `{}`:", fmt_id(def.id), def.name.as_str());
+    if let Some(header) = &def.header {
+        let f = header.get();
+        println!("  [header]");
+        dump_signature(&f);
+    }
+    if let Some(source) = &def.source {
+        let f = source.function.get();
+        let hint = source.summary.hint;
+        println!(
+            "  [body] summary=(inline={}, always={}, never={}, cold={}, size={:?}, loop_depth={})",
+            hint.is_inline,
+            hint.is_always(),
+            hint.is_never(),
+            hint.is_cold,
+            source.summary.size,
+            source.summary.loop_depth
+        );
+        dump_function(&f);
+    } else if def.header.is_none() {
+        println!("  <opaque: no header or source>");
+    }
+}
+
+#[unconfined]
+fn dump_named_function(func: &Named<PackedFunction>) {
+    println!("fn {} `{}`:", fmt_id(func.id()), func.name().as_str());
+    let f = func.item().get();
+    dump_function(&f);
+}
+
+#[unconfined]
+fn dump_signature(f: &Function<'_>) {
+    dump_generics(&f.generics);
+    let params = fmt_tys(f.parameters.clone(), 0);
+    println!("  sig: ({params}) -> {:?}", f.result);
+}
+
+#[unconfined]
+fn dump_function(f: &Function<'_>) {
+    dump_signature(f);
+    let param_count = f.parameters.len();
+    let vars = fmt_tys(f.variables.clone(), param_count);
+    if !vars.is_empty() {
+        println!("  locals: {vars}");
+    }
+    match &f.entry {
+        Entry::Start => println!("  entry: start"),
+        Entry::Resume(place, local, count) => {
+            println!("  entry: resume(place={place:?}, tag=_{local}, labels={count})");
+        }
+    }
+    println!("  body {{");
+    dump_body(f.body.clone(), 4);
+    println!("  }}");
+}
+
+#[unconfined]
+fn dump_generics(g: &Generics<'_>) {
+    if g.parameter_count > 0 || g.terms.len() > 0 {
+        println!(
+            "  generics: params={}, terms={:?}",
+            g.parameter_count, g.terms
+        );
+    }
+}
+
+#[unconfined]
+fn dump_body(body: Body<'_>, indent: usize) {
+    let pad = spaces(indent);
+    for stmt in body {
+        match stmt {
+            Statement::Assign(local, rvalue) => {
+                println!("{pad}_{local} = {rvalue:?};");
+            }
+            Statement::Store(place, operand) => {
+                println!("{pad}*{place:?} = {operand:?};");
+            }
+            Statement::Vector(local, op) => {
+                println!("{pad}_{local} = vector {op:?};");
+            }
+            Statement::Bulk(local, op, args) => {
+                println!("{pad}_{local} = bulk {op:?}({args:?});");
+            }
+            Statement::Call(local, func, args) => {
+                println!("{pad}_{local} = call {func:?}({args:?});");
+            }
+            Statement::ReadConstant(local, arg, trait_id, index) => {
+                println!(
+                    "{pad}_{local} = read_constant({}, trait={}, idx={index});",
+                    fmt_generic_arg(arg),
+                    fmt_id(trait_id)
+                );
+            }
+            Statement::WithStorage(local, ty, inner) => {
+                println!("{pad}with_storage _{local}: {ty:?} {{");
+                dump_body(inner, indent + 2);
+                println!("{pad}}}");
+            }
+            Statement::WithWitness(op, trait_id, terms, vars, inner) => {
+                println!(
+                    "{pad}with_witness({op:?}, trait={}, terms={terms:?}, vars={vars:?}) {{",
+                    fmt_id(trait_id)
+                );
+                dump_body(inner, indent + 2);
+                println!("{pad}}}");
+            }
+            Statement::Cond(cond, then_body, else_body) => {
+                println!("{pad}if {cond:?} {{");
+                dump_body(then_body, indent + 2);
+                if !else_body.is_empty() {
+                    println!("{pad}}} else {{");
+                    dump_body(else_body, indent + 2);
+                }
+                println!("{pad}}}");
+            }
+            Statement::Switch(scrutinee, arms, default_body) => {
+                println!("{pad}switch {scrutinee:?} {{");
+                let arm_pad = spaces(indent + 2);
+                for arm in arms {
+                    println!("{arm_pad}case {:?} => {{", arm.keys);
+                    dump_body(arm.body, indent + 4);
+                    println!("{arm_pad}}}");
+                }
+                if !default_body.is_empty() {
+                    println!("{arm_pad}default => {{");
+                    dump_body(default_body, indent + 4);
+                    println!("{arm_pad}}}");
+                }
+                println!("{pad}}}");
+            }
+            Statement::Block(inner) => {
+                println!("{pad}block {{");
+                dump_body(inner, indent + 2);
+                println!("{pad}}}");
+            }
+            Statement::Loop(inner) => {
+                println!("{pad}loop {{");
+                dump_body(inner, indent + 2);
+                println!("{pad}}}");
+            }
+            Statement::Exit(depth) => {
+                println!("{pad}exit {depth};");
+            }
+            Statement::Return(op) => {
+                println!("{pad}return {op:?};");
+            }
+            Statement::Label(id) => {
+                println!("{pad}label {id}:");
+            }
+            Statement::Abort(kind) => {
+                println!("{pad}abort {kind:?};");
+            }
+            Statement::Unreachable => {
+                println!("{pad}unreachable;");
+            }
+        }
+    }
+}
+
+fn fmt_tys(tys: List<'_, Ty>, start_index: usize) -> String {
+    let mut out = String::new();
+    for (i, ty) in tys.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let local = start_index + i;
+        out.push_str(&format!("_{local}: {ty:?}"));
+    }
+    out
+}
+
+fn fmt_generic_arg(arg: GenericArg) -> String {
+    match arg {
+        GenericArg::Known(idx) => format!("known({idx})"),
+        GenericArg::FromTable(op) => format!("from_table({op:?})"),
+        GenericArg::TablePart(op, idx) => format!("table_part({op:?}, {idx})"),
+    }
+}
+
+fn fmt_id(id: ItemId) -> String {
+    format!("0x{:016x}", id.to_bits())
+}
+
+fn spaces(n: usize) -> String {
+    " ".repeat(n)
+}
+
+fn damaged(path: &str) -> String {
+    format!("{path}: damaged, or not a valid .rtb/.rtm file")
+}
