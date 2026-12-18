@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_kv.crate.given use
+    impl-KvStore-delete-given, impl-KvStore-encode_snapshot-given, impl-KvStore-get-given,
+    impl-KvStore-put-given, impl-KvStore-replay_records-given, impl-KvStore-sorted_entries-given
+from Rattle.rattle_kv.specs use
+    encode_snapshot_bytes, eval_del, eval_get, eval_put, eval_records
+from RattleGenerated.Prelude use drop, length, take, ◌++◌, ◌≡◌
+from std.List use []
+
+abbrev pub impl-KvStore-get {𝓁} : impl-KvStore-get-given {𝓁, _}
+impl-KvStore-get = record {
+  find = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.self.now)
+      × (eval_get now.args.key.now (drop now.i now.self.now) ≡ eval_get now.args.key.now now.self.now);
+  find-measure = λ now. now.n - now.i;
+}
+
+abbrev pub impl-KvStore-put {𝓁} : impl-KvStore-put-given {𝓁, _}
+impl-KvStore-put = record {
+  scan = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.self.old)
+      × (now.self.old ≡ now.args.self.old)
+      × (take now.i now.self.old ++ eval_put now.args.key.now now.args.val.now (drop now.i now.self.old)
+         ≡ eval_put now.args.key.now now.args.val.now now.args.self.old);
+  scan-measure = λ now. now.n - now.i;
+}
+
+abbrev pub impl-KvStore-delete {𝓁} : impl-KvStore-delete-given {𝓁, _}
+impl-KvStore-delete = record {
+  scan = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.self.old)
+      × (now.self.old ≡ now.args.self.old)
+      × (take now.i now.self.old ++ eval_del now.args.key.now (drop now.i now.self.old)
+         ≡ eval_del now.args.key.now now.args.self.old);
+  scan-measure = λ now. now.n - now.i;
+}
+
+abbrev pub impl-KvStore-replay_records {𝓁} : impl-KvStore-replay_records-given {𝓁, _}
+impl-KvStore-replay_records = record {
+  replay = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.recs.now)
+      × (eval_records (drop now.i now.args.recs.now) now.store
+         ≡ eval_records now.args.recs.now []);
+  replay-measure = λ now. now.n - now.i;
+}
+
+abbrev pub impl-KvStore-encode_snapshot {𝓁} : impl-KvStore-encode_snapshot-given {𝓁, _}
+impl-KvStore-encode_snapshot = record {
+  snap = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.self.now)
+      × (now.args.out.old ++ encode_snapshot_bytes (take now.i now.args.self.now) ≡ now.out.old);
+  snap-measure = λ now. now.n - now.i;
+}
+
+abbrev pub impl-KvStore-sorted_entries {𝓁} : impl-KvStore-sorted_entries-given {𝓁, _}
+impl-KvStore-sorted_entries = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.n ≡ length now.self.now) × (length now.out ≡ now.i);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-a = λ now. (now.a ≤ now.m) × (now.m ≡ length now.out);
+  loop-a-measure = λ now. now.m - now.a;
+  loop-b = λ now. (now.a < now.m) × (now.min_idx < now.m) × (now.b ≤ now.m) × (now.m ≡ length now.out);
+  loop-b-measure = λ now. now.m - now.b;
+}

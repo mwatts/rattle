@@ -1,0 +1,88 @@
+-- Specifications for the verified crash-consistent embedded KV store.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+pub from Rattle.rattle_sys.specs use
+    AreValidRecords, CrashOutcome, DiskState, IsRecordPrefix, IsValidRecord, WalDiskInvariant,
+    encode_record_bytes, encode_wal, le32, of_le32, recover_wal
+from Rattle.rattle_kv.types use Del, KvOp, Put
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, take, true, ◌≢◌
+from native.Bool use eqb as nat_eqb
+from native.List use get_or
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Pure algebraic KV operations.
+pub data KvSpecOp : Type 0 where
+  op_put : List ℕ → List ℕ → KvSpecOp
+  op_del : List ℕ → KvSpecOp
+
+abbrev pub spec_op_of : KvOp → KvSpecOp
+spec_op_of (Put k v) = op_put k.now v.now
+spec_op_of (Del k) = op_del k.now
+
+abbrev pub encode_entry_spec : KvSpecOp → List ℕ
+encode_entry_spec (op_put key val) = 1 ∷ le32 (length key) ++ key ++ val
+encode_entry_spec (op_del key) = 2 ∷ key
+
+abbrev pub decode_entry_spec : List ℕ → Option KvSpecOp
+decode_entry_spec [] = None
+decode_entry_spec (tag ∷ rest) =
+    cond (nat_eqb tag 1)
+      (cond (ltb (length rest) 4) None
+        (let klen = of_le32 (take 4 rest) in
+         let tail = drop 4 rest in
+         cond (ltb (length tail) klen) None
+           (Some (op_put (take klen tail) (drop klen tail)))))
+      (cond (nat_eqb tag 2)
+        (Some (op_del rest))
+        None)
+
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq = list_eq (λ x y. is_eq (nat_cmp x y))
+
+-- Pure functional KV reference semantics over association lists.
+abbrev pub eval_get : List ℕ → List (List ℕ × List ℕ) → Option (List ℕ)
+eval_get _ [] = None
+eval_get k (entry ∷ rest) = cond (bytes_eq k entry.0) (Some entry.1) (eval_get k rest)
+
+abbrev pub eval_put : List ℕ → List ℕ → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_put k v [] = [ (k, v) ]
+eval_put k v (entry ∷ rest) =
+    cond (bytes_eq k entry.0) ((entry.0, v) ∷ rest) (entry ∷ eval_put k v rest)
+
+abbrev pub eval_del : List ℕ → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_del _ [] = []
+eval_del k (entry ∷ rest) =
+    cond (bytes_eq k entry.0) rest (entry ∷ eval_del k rest)
+
+abbrev pub eval_op : KvSpecOp → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_op (op_put k v) store = eval_put k v store
+eval_op (op_del k) store = eval_del k store
+
+abbrev pub eval_ops : List KvSpecOp → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_ops [] store = store
+eval_ops (op ∷ rest) store = eval_ops rest (eval_op op store)
+
+abbrev pub eval_record : List ℕ → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_record rec store = elim (decode_entry_spec rec) [
+  | None ↦ store
+  | Some op ↦ eval_op op store
+]
+
+abbrev pub eval_records : List (List ℕ) → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_records [] store = store
+eval_records (rec ∷ rest) store = eval_records rest (eval_record rec store)
+
+abbrev pub distinct_keys : List (List ℕ × List ℕ) → Type 0
+distinct_keys entries =
+    (i j : ℕ) → i < length entries → j < length entries → i ≢ j
+    → bytes_eq (get_or entries i ([], [])).0 (get_or entries j ([], [])).0 ≡ false
+
+abbrev pub encode_snapshot_records : List (List ℕ × List ℕ) → List (List ℕ)
+encode_snapshot_records [] = []
+encode_snapshot_records (entry ∷ rest) =
+    encode_entry_spec (op_put entry.0 entry.1) ∷ encode_snapshot_records rest
+
+abbrev pub encode_snapshot_bytes : List (List ℕ × List ℕ) → List ℕ
+encode_snapshot_bytes entries = encode_wal (encode_snapshot_records entries)

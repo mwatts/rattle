@@ -1,0 +1,128 @@
+//! Verified atomic multi-key WAL transactions layered on rattle_sys, rattle_wal, and rattle_kv.
+
+#![targets("x86_64-linux")]
+
+use rattle_kv::{KvOp, KvStore, decode_entry, encode_entry};
+use rattle_sys::codec::{decode_u32, encode_u32};
+use rattle_wal::recover_bytes;
+
+/// Encodes a batch of KV operations into a single atomic transaction payload:
+/// `[count: u32 LE] ++ [op_0_len: u32 LE][op_0_bytes]...`
+#[total]
+pub fn encode_tx(ops: &[KvOp<'_>], out: &mut Vec<u8>) -> bool
+    ensures ok { result ≡ true → out.new ≡ out.old ++ specs.encode_tx_spec (specs.spec_ops_of ops.now) }
+    ensures err { result ≡ false → out.new ≡ out.old }
+{
+    let count = ops.len();
+    if count > (u32::MAX as usize) {
+        return false;
+    }
+    let saved_len = out.len();
+    let mut count_hdr = [0u8; 4];
+    encode_u32(&mut count_hdr, 0, count as u32);
+    out.extend_from_bytes(&count_hdr);
+
+    let mut i: usize = 0;
+    'enc: while i < count {
+        let mut entry = Vec::new();
+        if !encode_entry(&ops[i], &mut entry) {
+            out.truncate(saved_len);
+            return false;
+        }
+        let elen = entry.len();
+        if elen > (u32::MAX as usize) {
+            out.truncate(saved_len);
+            return false;
+        }
+        let mut len_hdr = [0u8; 4];
+        encode_u32(&mut len_hdr, 0, elen as u32);
+        out.extend_from_bytes(&len_hdr);
+        out.extend_from_bytes(entry.as_slice());
+        i += 1;
+    }
+    true
+}
+
+/// Decodes a transaction payload from `bytes`, returning `None` if truncated, malformed, or containing trailing bytes.
+#[total]
+pub fn decode_tx<'a>(bytes: &'a [u8]) -> Option<Vec<KvOp<'a>>>
+    ensures none_case { result ≡ None → specs.decode_tx_spec bytes.now ≡ None }
+    ensures some_case {
+        (ops : _) → result ≡ Some ops → specs.decode_tx_spec bytes.now ≡ Some (specs.spec_ops_of ops)
+    }
+{
+    if bytes.len() < 4 {
+        return None;
+    }
+    let count = decode_u32(bytes, 0) as usize;
+    let mut rest = bytes.split_at(4).1;
+    let mut ops: Vec<KvOp<'a>> = Vec::new();
+    let mut i: usize = 0;
+    'dec: while i < count {
+        if rest.len() < 4 {
+            return None;
+        }
+        let olen = decode_u32(rest, 0) as usize;
+        let after_len = rest.split_at(4).1;
+        if after_len.len() < olen {
+            return None;
+        }
+        let (entry_bytes, tail) = after_len.split_at(olen);
+        let Some(op) = decode_entry(entry_bytes) else {
+            return None;
+        };
+        ops.push(op);
+        rest = tail;
+        i += 1;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(ops)
+}
+
+/// Atomically applies all operations of a single transaction payload to `store`, or leaves `store` untouched on invalid payload.
+#[total]
+pub fn apply_tx_record(store: &mut KvStore, rec: &[u8]) -> bool
+    ensures { store.new ≡ specs.eval_tx_record rec.now store.old }
+{
+    let Some(ops) = decode_tx(rec) else {
+        return false;
+    };
+    let n = ops.len();
+    let mut i: usize = 0;
+    'apply: while i < n {
+        match &ops[i] {
+            KvOp::Put(k, v) => store.put(k, v),
+            KvOp::Del(k) => {
+                let _ = store.delete(k);
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Replays a slice of transaction payloads in order into a fresh `KvStore`.
+#[total]
+pub fn replay_tx_records(recs: &[Vec<u8>]) -> KvStore
+    ensures { result ≡ specs.eval_tx_records recs.now [] }
+{
+    let mut store = KvStore::new();
+    let n = recs.len();
+    let mut i: usize = 0;
+    'replay: while i < n {
+        let _ = apply_tx_record(&mut store, recs[i].as_slice());
+        i += 1;
+    }
+    store
+}
+
+/// Recovers valid CRC32C-framed WAL records from `buf` and replays all complete atomic transactions.
+#[total]
+pub fn replay_tx_log(buf: &[u8]) -> KvStore
+    ensures { result ≡ specs.eval_tx_records (specs.recover_wal buf.now) [] }
+{
+    let recs = recover_bytes(buf);
+    replay_tx_records(recs.as_slice())
+}

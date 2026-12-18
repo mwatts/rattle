@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_tx",
+    deps = [
+        "//:rattle_sys",
+        "//kv:rattle_kv",
+        "//wal:rattle_wal",
+        "@rattle//library/std",
+    ],
+)

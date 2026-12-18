@@ -1,0 +1,11 @@
+name = "arm64-model"
+defaultTargets = ["Arm64", "arm64-compile"]
+
+[[lean_lib]]
+name = "Arm64"
+globs = ["Arm64.+"]
+leanOptions = { autoImplicit = false }
+
+[[lean_exe]]
+name = "arm64-compile"
+root = "Main"

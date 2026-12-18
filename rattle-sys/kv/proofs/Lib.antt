@@ -1,0 +1,496 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.rattle_kv.types use Put
+from Rattle.rattle_kv.crate.needs use
+    encode_entry-returns-clause-ok-goal, impl-KvStore-delete-returns-goal,
+    impl-KvStore-delete-returns-then-eq-goal, impl-KvStore-delete-scan-preserved-goal,
+    impl-KvStore-encode_snapshot-returns-clause-ok-goal,
+    impl-KvStore-encode_snapshot-snap-preserved-goal,
+    impl-KvStore-get-find-preserved-goal,
+    impl-KvStore-get-returns-then-eq-clause-some_case-goal,
+    impl-KvStore-put-returns-goal, impl-KvStore-put-returns-then-eq-goal,
+    impl-KvStore-put-scan-preserved-goal, impl-KvStore-replay_records-replay-preserved-goal
+from Rattle.rattle_kv.specs use
+    AreValidRecords, CrashOutcome, DiskState, IsRecordPrefix, KvSpecOp, WalDiskInvariant,
+    bytes_eq, decode_entry_spec, distinct_keys, encode_entry_spec, encode_record_bytes,
+    encode_snapshot_bytes, encode_snapshot_records, encode_wal, eval_del, eval_get, eval_op,
+    eval_ops, eval_put, eval_record, eval_records, le32, of_le32, op_del, op_put, recover_wal,
+    spec_op_of
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, false, inl, inr, length, take, true, ◌&&◌, ◌⊎◌
+from native.List use
+    drop-eq-get_or-cons, drop_left, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or,
+    length-append, lengths, set, set-eq-take-append-cons-drop, take-suc, take_left,
+    take_of_length-le
+from native.Nat use pow-add
+from std.Bool use false≢true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Bytes equality lemmas
+
+pub bytes_eq_sym : (a b : List ℕ) → bytes_eq a b ≡ bytes_eq b a
+bytes_eq_sym [] [] = refl
+bytes_eq_sym [] (_ ∷ _) = refl
+bytes_eq_sym (_ ∷ _) [] = refl
+bytes_eq_sym (x ∷ xs) (y ∷ ys) =
+    let head : is_eq (nat_cmp x y) ≡ is_eq (nat_cmp y x) = grind in
+    ap₂ ◌&&◌ head (bytes_eq_sym xs ys)
+
+pub bytes_eq_refl : (a : List ℕ) → bytes_eq a a ≡ true
+bytes_eq_refl [] = refl
+bytes_eq_refl (x ∷ xs) = grind only (bytes_eq_refl xs)
+
+pub bytes_eq_sound : (a b : List ℕ) → bytes_eq a b ≡ true → a ≡ b
+bytes_eq_sound [] [] _ = refl
+bytes_eq_sound [] (_ ∷ _) eq = absurd (grind only eq)
+bytes_eq_sound (_ ∷ _) [] eq = absurd (grind only eq)
+bytes_eq_sound (x ∷ xs) (y ∷ ys) eq =
+    let head : x ≡ y = grind only eq in
+    let tail : xs ≡ ys = bytes_eq_sound xs ys (grind only eq) in
+    ap₂ ◌∷◌ head tail
+
+-- ---- Entry codec round-trip theorem
+
+length-le : (k n : ℕ) → length (little_endian k n) ≡ k
+length-le zero _ = refl
+length-le (suc k) n = ap suc (length-le k (n / 256))
+
+of_le-le : (k n : ℕ) → n < 2 ^ (8 * k) → of_little_endian (little_endian k n) ≡ n
+of_le-le zero n fits = omega only fits
+of_le-le (suc k) n fits =
+    let exp_eq : 8 * suc k ≡ 8 + 8 * k = omega only in
+    let split : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+      ap (λ e. 2 ^ e) exp_eq ∙ pow-add 2 8 (8 * k) in
+    let ih = of_le-le k (n / 256) (omega only (fits, split)) in
+    omega only ih
+
+pub decode_encode_put : (key val : List ℕ) → length key < 2 ^ 32
+    → decode_entry_spec (encode_entry_spec (op_put key val)) ≡ Some (op_put key val)
+decode_encode_put key val klen_lt =
+    let rest = le32 (length key) ++ key ++ val in
+    let assoc1 : rest ≡ le32 (length key) ++ (key ++ val) = append_assoc (le32 (length key)) key val in
+    let l4 : length (le32 (length key)) ≡ 4 = length-le 4 (length key) in
+    let len_rest : 4 ≤ length rest = omega only (length-append (le32 (length key)) (key ++ val), l4) in
+    let t4 : take 4 rest ≡ le32 (length key) =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 (length key) ++ (key ++ val))) (sym l4)
+      ∙ take_left (le32 (length key)) (key ++ val) in
+    let d4 : drop 4 rest ≡ key ++ val =
+      ap (drop 4) assoc1
+      ∙ ap (λ k. drop k (le32 (length key) ++ (key ++ val))) (sym l4)
+      ∙ drop_left (le32 (length key)) (key ++ val) in
+    let klen_eq : of_le32 (take 4 rest) ≡ length key =
+      ap of_le32 t4 ∙ of_le-le 4 (length key) klen_lt in
+    let len_tail : length key ≤ length (drop 4 rest) =
+      omega only (ap length d4, length-append key val) in
+    let k_eq : take (length key) (drop 4 rest) ≡ key = ap (take (length key)) d4 ∙ take_left key val in
+    let v_eq : drop (length key) (drop 4 rest) ≡ val = ap (drop (length key)) d4 ∙ drop_left key val in
+    grind_qf (len_rest, klen_eq, len_tail, k_eq, v_eq)
+
+pub decode_encode_del : (key : List ℕ)
+    → decode_entry_spec (encode_entry_spec (op_del key)) ≡ Some (op_del key)
+decode_encode_del _ = refl
+
+-- ---- Snapshot helper
+
+pub encode_snapshot_records-append : (xs ys : List (List ℕ × List ℕ))
+    → encode_snapshot_records (xs ++ ys) ≡ encode_snapshot_records xs ++ encode_snapshot_records ys
+encode_snapshot_records-append [] _ = refl
+encode_snapshot_records-append (x ∷ xs) ys =
+    ap (λ rest. encode_entry_spec (op_put x.0 x.1) ∷ rest) (encode_snapshot_records-append xs ys)
+
+pub encode_wal-append_kv : (xs ys : List (List ℕ))
+    → encode_wal (xs ++ ys) ≡ encode_wal xs ++ encode_wal ys
+encode_wal-append_kv [] _ = refl
+encode_wal-append_kv (x ∷ xs) ys =
+    ap (λ rest. encode_record_bytes x ++ rest) (encode_wal-append_kv xs ys)
+    ∙ sym (append_assoc (encode_record_bytes x) (encode_wal xs) (encode_wal ys))
+
+pub encode_snapshot_bytes-append : (xs ys : List (List ℕ × List ℕ))
+    → encode_snapshot_bytes (xs ++ ys) ≡ encode_snapshot_bytes xs ++ encode_snapshot_bytes ys
+encode_snapshot_bytes-append xs ys =
+    ap encode_wal (encode_snapshot_records-append xs ys)
+    ∙ encode_wal-append_kv (encode_snapshot_records xs) (encode_snapshot_records ys)
+
+-- ---- Algebraic KV properties
+
+pub eval_get_put_same : (k v : List ℕ) (xs : List (List ℕ × List ℕ))
+    → eval_get k (eval_put k v xs) ≡ Some v
+eval_get_put_same k v [] = grind only (bytes_eq_refl k)
+eval_get_put_same k v (x ∷ xs) =
+    let split : (bytes_eq k x.0 ≡ true) ⊎ (bytes_eq k x.0 ≡ false) = grind in
+    elim split [
+      | inl eq ↦ grind only (eq)
+      | inr neq ↦ grind only (neq, eval_get_put_same k v xs)
+    ]
+
+pub eval_get_put_other : (k k' v : List ℕ) (xs : List (List ℕ × List ℕ))
+    → bytes_eq k k' ≡ false
+    → eval_get k (eval_put k' v xs) ≡ eval_get k xs
+eval_get_put_other k k' v [] ne = grind only ne
+eval_get_put_other k k' v (x ∷ xs) ne =
+    let split : (bytes_eq k' x.0 ≡ true) ⊎ (bytes_eq k' x.0 ≡ false) = grind in
+    elim split [
+      | inl eq ↦
+          let k'_x : k' ≡ x.0 = bytes_eq_sound k' x.0 eq in
+          let k_x_false : bytes_eq k x.0 ≡ false = subst (λ z. bytes_eq k z ≡ false) k'_x ne in
+          grind only (eq, k_x_false)
+      | inr neq ↦
+          let s2 : (bytes_eq k x.0 ≡ true) ⊎ (bytes_eq k x.0 ≡ false) = grind in
+          elim s2 [
+            | inl eqk ↦ grind only (neq, eqk)
+            | inr neqk ↦ grind only (neq, neqk, eval_get_put_other k k' v xs ne)
+          ]
+    ]
+
+-- ---- Discharging crate goals
+
+pub encode_entry-returns-clause-ok {𝓁} : encode_entry-returns-clause-ok-goal {𝓁}
+unfolding native.List.replicate
+encode_entry-returns-clause-ok known _ =
+    elim known.match-op.branch [
+      | inl way ↦
+          let hdr_eq : way.borrow-encode_u32.new ≡ 1 ∷ le32 way.len-klen.result =
+            way.encode_u32.ensures.value in
+          let out1 = way.extend_from_bytes.ensures.value in
+          let out2 = way.extend_from_bytes-in-Put.ensures.value in
+          let out3 = way.extend_from_bytes-in-Put-2.ensures.value in
+          grind only (way.in-Put.is, way.len-klen.ensures.value, hdr_eq, out1, out2, out3, append_assoc)
+      | inr way ↦
+          grind only (way.in-Del.is, way.push.ensures.value, way.extend_from_bytes-in-Del.ensures.value, append_assoc)
+    ]
+
+pub impl-KvStore-get-returns-then-eq-clause-some_case {𝓁}
+    : impl-KvStore-get-returns-then-eq-clause-some_case-goal {𝓁}
+impl-KvStore-get-returns-then-eq-clause-some_case known v res_eq =
+    let ih = known.find.invariant in
+    let entries = known.fields_of-self.entries in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries known.find.i ≡ Some elem =
+      ap (λ xs. get_elem? xs known.find.i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let elem2_at : get_elem? entries known.find.i ≡ Some known.element-value-2.value =
+      ap (λ xs. get_elem? xs known.find.i) (sym known.deref-then-eq.ensures.value) ∙ known.element-value-2.is in
+    let same_elem : known.element-value-2.value ≡ elem = grind only (elem_at, elem2_at) in
+    let v_eq : v.now ≡ elem.1 =
+      grind only (res_eq, known.as_slice-then-eq.ensures.value, same_elem) in
+    let drop_eq : drop known.find.i entries ≡ elem ∷ drop (suc known.find.i) entries =
+      drop_at entries known.find.i elem_at in
+    let k_eq : bytes_eq known.args.key.now elem.0 ≡ true =
+      bytes_eq_sym known.args.key.now elem.0
+      ∙ ap (λ s. bytes_eq s known.args.key.now) (sym known.as_slice.ensures.value)
+      ∙ sym known.eq.ensures.value
+      ∙ known.if-eq.is in
+    let eval_step : eval_get known.args.key.now known.args.self.now ≡ Some elem.1 =
+      sym ih.2
+      ∙ ap (λ s. eval_get known.args.key.now (drop known.find.i s)) known.fields_of-self.is
+      ∙ ap (eval_get known.args.key.now) drop_eq
+      ∙ grind only k_eq in
+    eval_step ∙ ap Some (sym v_eq)
+
+pub impl-KvStore-get-find-preserved {𝓁} : impl-KvStore-get-find-preserved-goal {𝓁}
+impl-KvStore-get-find-preserved known =
+    let ih = known.find.invariant in
+    let entries = known.fields_of-self.entries in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries known.find.i ≡ Some elem =
+      ap (λ xs. get_elem? xs known.find.i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let drop_eq : drop known.find.i entries ≡ elem ∷ drop (suc known.find.i) entries =
+      drop_at entries known.find.i elem_at in
+    let k_neq : bytes_eq known.args.key.now elem.0 ≡ false =
+      bytes_eq_sym known.args.key.now elem.0
+      ∙ ap (λ s. bytes_eq s known.args.key.now) (sym known.as_slice.ensures.value)
+      ∙ sym known.eq.ensures.value
+      ∙ known.if-eq.is in
+    let add_suc : known.find.i + 1 ≡ suc known.find.i = omega only in
+    let step_drop : eval_get known.args.key.now (drop (known.find.i + 1) entries)
+                  ≡ eval_get known.args.key.now (drop known.find.i entries) =
+      ap (λ k. eval_get known.args.key.now (drop k entries)) add_suc
+      ∙ sym (ap (eval_get known.args.key.now) drop_eq ∙ grind only k_neq) in
+    let full_drop : eval_get known.args.key.now (drop known.i.result known.args.self.now)
+                  ≡ eval_get known.args.key.now known.args.self.now =
+      ap (λ k. eval_get known.args.key.now (drop k known.args.self.now)) known.i.is
+      ∙ ap (λ xs. eval_get known.args.key.now (drop (known.find.i + 1) xs)) known.fields_of-self.is
+      ∙ step_drop
+      ∙ sym (ap (λ xs. eval_get known.args.key.now (drop known.find.i xs)) known.fields_of-self.is)
+      ∙ ih.2 in
+    (omega only (known.find-test.is, known.i.is), ih.1, full_drop)
+
+pub impl-KvStore-put-returns-then-eq {𝓁} : impl-KvStore-put-returns-then-eq-goal {𝓁}
+impl-KvStore-put-returns-then-eq known =
+    let ih = known.scan.invariant in
+    let entries = known.fields_of-self.entries in
+    let i = known.scan.i in
+    let i_lt : i < length entries = omega only (known.scan-test.is, ih.1, ap length known.fields_of-self.is) in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries i ≡ Some elem =
+      ap (λ xs. get_elem? xs i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let elem2_at : get_elem? entries i ≡ Some known.element-value-2.value =
+      ap (λ xs. get_elem? xs i) (sym known.deref_mut.ensures.before) ∙ known.element-value-2.is in
+    let same_elem : known.element-value-2.value ≡ elem = grind only (elem_at, elem2_at) in
+    let v_eq : known.borrow-extend_from_bytes.new ≡ known.args.val.now =
+      known.extend_from_bytes.ensures.value ∙ ap (λ xs. xs ++ known.args.val.now) known.new-v.ensures.value in
+    let new_entries_eq : known.borrow-deref_mut.new ≡ set entries i (elem.0, known.args.val.now) =
+      sym known.deref_mut.ensures.after
+      ∙ known.end-value
+      ∙ ap (λ xs. set xs i (known.element-value-2.value.0, known.borrow-extend_from_bytes.new))
+          known.deref_mut.ensures.before
+      ∙ ap (λ x. set entries i (x, known.borrow-extend_from_bytes.new)) (ap (λ p. p.0) same_elem)
+      ∙ ap (λ v. set entries i (elem.0, v)) v_eq in
+    let set_split : set entries i (elem.0, known.args.val.now)
+                  ≡ take i entries ++ (elem.0, known.args.val.now) ∷ drop (suc i) entries =
+      set-eq-take-append-cons-drop entries i (elem.0, known.args.val.now) i_lt in
+    let drop_eq : drop i entries ≡ elem ∷ drop (suc i) entries = drop_at entries i elem_at in
+    let k_eq : bytes_eq known.args.key.now elem.0 ≡ true =
+      bytes_eq_sym known.args.key.now elem.0
+      ∙ ap (λ s. bytes_eq s known.args.key.now) (sym known.as_slice.ensures.value)
+      ∙ sym known.eq.ensures.value
+      ∙ known.if-eq.is in
+    let put_drop : eval_put known.args.key.now known.args.val.now (drop i entries)
+                 ≡ (elem.0, known.args.val.now) ∷ drop (suc i) entries =
+      ap (eval_put known.args.key.now known.args.val.now) drop_eq ∙ grind only k_eq in
+    known.end-self
+    ∙ new_entries_eq
+    ∙ set_split
+    ∙ ap (λ tail. take i entries ++ tail) (sym put_drop)
+    ∙ ap (λ s. take i s ++ eval_put known.args.key.now known.args.val.now (drop i s))
+        (sym known.fields_of-self.is)
+    ∙ ih.3
+
+pub impl-KvStore-put-scan-preserved {𝓁} : impl-KvStore-put-scan-preserved-goal {𝓁}
+impl-KvStore-put-scan-preserved known =
+    let ih = known.scan.invariant in
+    let entries = known.fields_of-self.entries in
+    let i = known.scan.i in
+    let i_lt : i < length entries = omega only (known.scan-test.is, ih.1, ap length known.fields_of-self.is) in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries i ≡ Some elem =
+      ap (λ xs. get_elem? xs i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let elem_get : get_or entries i ([], []) ≡ elem =
+      grind only (elem_at, get_elem?-eq-get_or, i_lt) in
+    let drop_eq : drop i entries ≡ elem ∷ drop (suc i) entries = drop_at entries i elem_at in
+    let k_neq : bytes_eq known.args.key.now elem.0 ≡ false =
+      bytes_eq_sym known.args.key.now elem.0
+      ∙ ap (λ s. bytes_eq s known.args.key.now) (sym known.as_slice.ensures.value)
+      ∙ sym known.eq.ensures.value
+      ∙ known.if-eq.is in
+    let take_next : take (suc i) entries ≡ take i entries ++ [ elem ] =
+      take-suc entries i ([], []) i_lt ∙ ap (λ x. take i entries ++ [ x ]) elem_get in
+    let put_step : take (suc i) entries ++ eval_put known.args.key.now known.args.val.now (drop (suc i) entries)
+                 ≡ take i entries ++ eval_put known.args.key.now known.args.val.now (drop i entries) =
+      ap (λ pref. pref ++ eval_put known.args.key.now known.args.val.now (drop (suc i) entries)) take_next
+      ∙ append_assoc (take i entries) [ elem ] (eval_put known.args.key.now known.args.val.now (drop (suc i) entries))
+      ∙ ap (λ tail. take i entries ++ tail) (sym (ap (eval_put known.args.key.now known.args.val.now) drop_eq ∙ grind only k_neq)) in
+    let suc_eq : known.i.result ≡ suc i = omega only known.i.is in
+    let full_eq : take known.i.result known.args.self.old
+                  ++ eval_put known.args.key.now known.args.val.now (drop known.i.result known.args.self.old)
+                ≡ eval_put known.args.key.now known.args.val.now known.args.self.old =
+      ap (λ k. take k known.args.self.old ++ eval_put known.args.key.now known.args.val.now (drop k known.args.self.old)) suc_eq
+      ∙ ap (λ s. take (suc i) s ++ eval_put known.args.key.now known.args.val.now (drop (suc i) s))
+          (sym ih.2 ∙ known.fields_of-self.is)
+      ∙ put_step
+      ∙ ap (λ s. take i s ++ eval_put known.args.key.now known.args.val.now (drop i s))
+          (sym known.fields_of-self.is ∙ ih.2)
+      ∙ ih.3 in
+    (omega only (known.scan-test.is, known.i.is), ih.1, ih.2, full_eq)
+
+pub impl-KvStore-put-returns {𝓁} : impl-KvStore-put-returns-goal {𝓁}
+impl-KvStore-put-returns known =
+    let ih = known.scan.invariant in
+    let entries = known.fields_of-self.entries in
+    let i_eq : known.scan.i ≡ length entries =
+      omega only (known.scan-test.is, ih.0, ih.1, ap length known.fields_of-self.is) in
+    let k_eq : known.borrow-extend_from_bytes-2.new ≡ known.args.key.now =
+      known.extend_from_bytes-2.ensures.value ∙ ap (λ xs. xs ++ known.args.key.now) known.new-k.ensures.value in
+    let v_eq : known.borrow-extend_from_bytes-3.new ≡ known.args.val.now =
+      known.extend_from_bytes-3.ensures.value ∙ ap (λ xs. xs ++ known.args.val.now) known.new-v-2.ensures.value in
+    let push_eq : known.borrow-push.new ≡ entries ++ [ (known.args.key.now, known.args.val.now) ] =
+      known.push.ensures.value ∙ ap₂ (λ k v. entries ++ [ (k, v) ]) k_eq v_eq in
+    let take_all : take known.scan.i entries ≡ entries = take_of_length-le entries (omega only i_eq) in
+    let drop_nil : drop known.scan.i entries ≡ [] = drop_of_length-le entries (omega only i_eq) in
+    known.end-self
+    ∙ push_eq
+    ∙ ap₂ (λ a b. a ++ eval_put known.args.key.now known.args.val.now b) (sym take_all) (sym drop_nil)
+    ∙ ap (λ s. take known.scan.i s ++ eval_put known.args.key.now known.args.val.now (drop known.scan.i s))
+        (sym known.fields_of-self.is)
+    ∙ ih.3
+
+pub impl-KvStore-delete-returns-then-eq {𝓁} : impl-KvStore-delete-returns-then-eq-goal {𝓁}
+impl-KvStore-delete-returns-then-eq known =
+    let ih = known.scan.invariant in
+    let entries = known.fields_of-self.entries in
+    let i = known.scan.i in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries i ≡ Some elem =
+      ap (λ xs. get_elem? xs i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let drop_eq : drop i entries ≡ elem ∷ drop (suc i) entries = drop_at entries i elem_at in
+    let k_eq : bytes_eq known.args.key.now elem.0 ≡ true =
+      bytes_eq_sym known.args.key.now elem.0
+      ∙ ap (λ s. bytes_eq s known.args.key.now) (sym known.as_slice.ensures.value)
+      ∙ sym known.eq.ensures.value
+      ∙ known.if-eq.is in
+    let del_drop : eval_del known.args.key.now (drop i entries) ≡ drop (suc i) entries =
+      ap (eval_del known.args.key.now) drop_eq ∙ grind only k_eq in
+    let add_suc : i + 1 ≡ suc i = omega only in
+    known.end-self
+    ∙ known.remove-_removed.ensures.rest
+    ∙ ap (λ k. take i entries ++ drop k entries) add_suc
+    ∙ ap (λ tail. take i entries ++ tail) (sym del_drop)
+    ∙ ap (λ s. take i s ++ eval_del known.args.key.now (drop i s)) (sym known.fields_of-self.is)
+    ∙ ih.3
+
+pub impl-KvStore-delete-scan-preserved {𝓁} : impl-KvStore-delete-scan-preserved-goal {𝓁}
+impl-KvStore-delete-scan-preserved known =
+    let ih = known.scan.invariant in
+    let entries = known.fields_of-self.entries in
+    let i = known.scan.i in
+    let i_lt : i < length entries = omega only (known.scan-test.is, ih.1, ap length known.fields_of-self.is) in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries i ≡ Some elem =
+      ap (λ xs. get_elem? xs i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let elem_get : get_or entries i ([], []) ≡ elem =
+      grind only (elem_at, get_elem?-eq-get_or, i_lt) in
+    let drop_eq : drop i entries ≡ elem ∷ drop (suc i) entries = drop_at entries i elem_at in
+    let k_neq : bytes_eq known.args.key.now elem.0 ≡ false =
+      bytes_eq_sym known.args.key.now elem.0
+      ∙ ap (λ s. bytes_eq s known.args.key.now) (sym known.as_slice.ensures.value)
+      ∙ sym known.eq.ensures.value
+      ∙ known.if-eq.is in
+    let take_next : take (suc i) entries ≡ take i entries ++ [ elem ] =
+      take-suc entries i ([], []) i_lt ∙ ap (λ x. take i entries ++ [ x ]) elem_get in
+    let del_step : take (suc i) entries ++ eval_del known.args.key.now (drop (suc i) entries)
+                 ≡ take i entries ++ eval_del known.args.key.now (drop i entries) =
+      ap (λ pref. pref ++ eval_del known.args.key.now (drop (suc i) entries)) take_next
+      ∙ append_assoc (take i entries) [ elem ] (eval_del known.args.key.now (drop (suc i) entries))
+      ∙ ap (λ tail. take i entries ++ tail) (sym (ap (eval_del known.args.key.now) drop_eq ∙ grind only k_neq)) in
+    let suc_eq : known.i.result ≡ suc i = omega only known.i.is in
+    let full_eq : take known.i.result known.args.self.old
+                  ++ eval_del known.args.key.now (drop known.i.result known.args.self.old)
+                ≡ eval_del known.args.key.now known.args.self.old =
+      ap (λ k. take k known.args.self.old ++ eval_del known.args.key.now (drop k known.args.self.old)) suc_eq
+      ∙ ap (λ s. take (suc i) s ++ eval_del known.args.key.now (drop (suc i) s))
+          (sym ih.2 ∙ known.fields_of-self.is)
+      ∙ del_step
+      ∙ ap (λ s. take i s ++ eval_del known.args.key.now (drop i s))
+          (sym known.fields_of-self.is ∙ ih.2)
+      ∙ ih.3 in
+    (omega only (known.scan-test.is, known.i.is), ih.1, ih.2, full_eq)
+
+pub impl-KvStore-delete-returns {𝓁} : impl-KvStore-delete-returns-goal {𝓁}
+impl-KvStore-delete-returns known =
+    let ih = known.scan.invariant in
+    let old_s : List (List ℕ × List ℕ) = known.args.self.old in
+    let i_eq : known.scan.i ≡ length old_s = omega only (known.scan-test.is, ih.0, ih.1) in
+    let take_all : take known.scan.i old_s ≡ old_s = take_of_length-le old_s (omega only i_eq) in
+    let drop_nil : drop known.scan.i old_s ≡ [] = drop_of_length-le old_s (omega only i_eq) in
+    known.end-self
+    ∙ sym (append-nil old_s)
+    ∙ ap₂ (λ a b. a ++ eval_del known.args.key.now b) (sym take_all) (sym drop_nil)
+    ∙ ih.3
+
+pub impl-KvStore-replay_records-replay-preserved {𝓁}
+    : impl-KvStore-replay_records-replay-preserved-goal {𝓁}
+impl-KvStore-replay_records-replay-preserved known =
+    let ih = known.replay.invariant in
+    let recs = known.args.recs.now in
+    let i = known.replay.i in
+    let i_lt : i < length recs = omega only (known.replay-test.is, ih.1) in
+    let rec = known.element-recs.value in
+    let rec_at : get_elem? recs i ≡ Some rec = known.element-recs.is in
+    let drop_eq : drop i recs ≡ rec ∷ drop (suc i) recs = drop_at recs i rec_at in
+    let next_store : known.borrow-apply_record.new ≡ eval_record rec known.replay.store =
+      known.apply_record.ensures.value ∙ ap (λ s. eval_record s known.replay.store) known.as_slice.ensures.value in
+    let suc_eq : known.i.result ≡ suc i = omega only known.i.is in
+    let eval_step : eval_records (drop known.i.result recs) known.borrow-apply_record.new
+                  ≡ eval_records recs [] =
+      ap (λ k. eval_records (drop k recs) known.borrow-apply_record.new) suc_eq
+      ∙ ap (eval_records (drop (suc i) recs)) next_store
+      ∙ sym (ap (λ rs. eval_records rs known.replay.store) drop_eq)
+      ∙ ih.2 in
+    (omega only (known.replay-test.is, known.i.is), ih.1, eval_step)
+
+pub impl-KvStore-encode_snapshot-snap-preserved {𝓁}
+    : impl-KvStore-encode_snapshot-snap-preserved-goal {𝓁}
+impl-KvStore-encode_snapshot-snap-preserved known =
+    let ih = known.snap.invariant in
+    let entries = known.fields_of-self.entries in
+    let i = known.snap.i in
+    let i_lt : i < length entries = omega only (known.snap-test.is, ih.1, ap length known.fields_of-self.is) in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? entries i ≡ Some elem =
+      ap (λ xs. get_elem? xs i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let elem_get : get_or entries i ([], []) ≡ elem =
+      grind only (elem_at, get_elem?-eq-get_or, i_lt) in
+    let elem2 = known.element-value-2.value in
+    let elem2_at : get_elem? entries i ≡ Some elem2 =
+      ap (λ xs. get_elem? xs i) (sym known.deref-2.ensures.value) ∙ known.element-value-2.is in
+    let same_elem : elem2 ≡ elem = grind only (elem_at, elem2_at) in
+    let rec_eq : known.borrow-encode_entry.new ≡ encode_entry_spec (op_put elem.0 elem.1) =
+      known.encode_entry.ensures.ok known.if-not-encode_entry.is
+      ∙ ap (λ xs. xs ++ encode_entry_spec (spec_op_of (Put known.as_slice.result known.as_slice-2.result)))
+          known.new-rec.ensures.value
+      ∙ ap₂ (λ k v. encode_entry_spec (op_put k v))
+          known.as_slice.ensures.value (known.as_slice-2.ensures.value ∙ ap (λ x. x.1) same_elem) in
+    let out_eq : known.borrow-append_encoded.new
+               ≡ known.snap.out ++ encode_record_bytes (encode_entry_spec (op_put elem.0 elem.1)) =
+      (known.append_encoded-_written.ensures.appended known.in-Some.field-0 known.in-Some.is).2
+      ∙ ap (λ r. known.snap.out ++ encode_record_bytes r) (known.as_slice-3.ensures.value ∙ rec_eq) in
+    let take_next : take (suc i) entries ≡ take i entries ++ [ elem ] =
+      take-suc entries i ([], []) i_lt ∙ ap (λ x. take i entries ++ [ x ]) elem_get in
+    let snap_step : encode_snapshot_bytes (take (suc i) entries)
+                  ≡ encode_snapshot_bytes (take i entries) ++ encode_record_bytes (encode_entry_spec (op_put elem.0 elem.1)) =
+      ap encode_snapshot_bytes take_next
+      ∙ encode_snapshot_bytes-append (take i entries) [ elem ]
+      ∙ ap (λ tail. encode_snapshot_bytes (take i entries) ++ tail)
+          (append-nil (encode_record_bytes (encode_entry_spec (op_put elem.0 elem.1)))) in
+    let suc_eq : known.i.result ≡ suc i = omega only known.i.is in
+    let full_out : known.args.out.old ++ encode_snapshot_bytes (take known.i.result known.args.self.now)
+                 ≡ known.borrow-append_encoded.new =
+      ap (λ k. known.args.out.old ++ encode_snapshot_bytes (take k known.args.self.now)) suc_eq
+      ∙ ap (λ s. known.args.out.old ++ encode_snapshot_bytes (take (suc i) s)) known.fields_of-self.is
+      ∙ ap (λ b. known.args.out.old ++ b) snap_step
+      ∙ sym (append_assoc known.args.out.old (encode_snapshot_bytes (take i entries))
+              (encode_record_bytes (encode_entry_spec (op_put elem.0 elem.1))))
+      ∙ ap (λ s. s ++ encode_record_bytes (encode_entry_spec (op_put elem.0 elem.1)))
+          (ap (λ self. known.args.out.old ++ encode_snapshot_bytes (take i self)) (sym known.fields_of-self.is) ∙ ih.2)
+      ∙ sym out_eq in
+    (omega only (known.snap-test.is, known.i.is), ih.1, full_out)
+
+pub impl-KvStore-encode_snapshot-returns-clause-ok {𝓁}
+    : impl-KvStore-encode_snapshot-returns-clause-ok-goal {𝓁}
+impl-KvStore-encode_snapshot-returns-clause-ok known _ =
+    let ih = known.snap.invariant in
+    let entries = known.fields_of-self.entries in
+    let i_eq : known.snap.i ≡ length entries =
+      omega only (known.snap-test.is, ih.0, ih.1, ap length known.fields_of-self.is) in
+    let take_all : take known.snap.i entries ≡ entries = take_of_length-le entries (omega only i_eq) in
+    known.end-out
+    ∙ sym ih.2
+    ∙ ap (λ self. known.args.out.old ++ encode_snapshot_bytes (take known.snap.i self)) known.fields_of-self.is
+    ∙ ap (λ s. known.args.out.old ++ encode_snapshot_bytes s) take_all
+    ∙ ap (λ self. known.args.out.old ++ encode_snapshot_bytes self) (sym known.fields_of-self.is)
+
+-- ---- WAL replay composition
+
+pub eval_records-append : (xs ys : List (List ℕ)) (init : List (List ℕ × List ℕ))
+    → eval_records (xs ++ ys) init ≡ eval_records ys (eval_records xs init)
+eval_records-append [] _ _ = refl
+eval_records-append (x ∷ xs) ys init = eval_records-append xs ys (eval_record x init)
+
+pub kv_recovery_prefix :
+    (s : DiskState) (durable_recs pending_recs : List (List ℕ)) (disk : List ℕ)
+    → (recovered_pending : List (List ℕ))
+    → IsRecordPrefix recovered_pending pending_recs
+    → (recover_wal disk ≡ durable_recs ++ recovered_pending)
+    → eval_records (recover_wal disk) []
+      ≡ eval_records recovered_pending (eval_records durable_recs [])
+kv_recovery_prefix _ durable_recs _ disk recovered_pending _ rec_eq =
+    ap (λ rs. eval_records rs []) rec_eq
+    ∙ eval_records-append durable_recs recovered_pending []

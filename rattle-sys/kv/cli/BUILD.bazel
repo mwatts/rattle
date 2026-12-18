@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "kv_cli",
+    deps = [
+        "//:rattle_sys",
+        "//kv:rattle_kv",
+        "//wal:rattle_wal",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,663 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.rattle_kv.specs use
+    KvSpecOp, decode_entry_spec, encode_entry_spec, eval_del, eval_op, eval_ops, eval_put,
+    op_del, op_put, spec_op_of
+from Rattle.rattle_kv.types use KvOp
+from Rattle.rattle_sys.specs use
+    AreBytes, AreValidRecords, CrashOutcome, DiskState, IsPrefix, IsRecordPrefix, IsValidRecord,
+    WalDiskInvariant, crc32c_bit, crc32c_bits, crc32c_bytes, crc32c_fold, crc32c_poly,
+    crc32c_update_byte, decode_record_spec, encode_record_bytes, encode_wal, le32, of_le32,
+    record_header, recover_wal, recover_wal_fuel
+from Rattle.rattle_tx.crate.needs use
+    apply_tx_record-apply-preserved-goal, apply_tx_record-returns-goal,
+    decode_tx-dec-preserved-goal, encode_tx-enc-preserved-goal,
+    encode_tx-returns-clause-ok-goal, replay_tx_records-replay-preserved-goal
+from Rattle.rattle_tx.specs use
+    IsTxPrefix, TxCrashAtomicityTheorem, ValidTx, ValidTxList, ValidTxOp, ValidTxOps,
+    decode_tx_ops, decode_tx_spec, encode_tx_ops, encode_tx_records, encode_tx_spec,
+    eval_tx_batches, eval_tx_record, eval_tx_records, spec_ops_of
+from RattleChecker.Goals.EachItem use EachItem
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, bit_xor, cond, drop, eqb, false, length, ltb, min, take, true,
+    ◌++◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_xor-lt-two-pow
+from native.List use
+    drop-append_of_le, drop_left, drop_of_length-le, get_elem?, length-append, length-drop,
+    replicate, take-append-drop, take-append_of_le, take-take, take_left, take_of_length-le
+from native.Nat use pow-add
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- List & spec helpers
+
+pub length-spec_ops_of : (xs : List KvOp) → length (spec_ops_of xs) ≡ length xs
+length-spec_ops_of [] = refl
+length-spec_ops_of (_ ∷ xs) = ap suc (length-spec_ops_of xs)
+
+pub spec_ops_of-append : (xs ys : List KvOp)
+    → spec_ops_of (xs ++ ys) ≡ spec_ops_of xs ++ spec_ops_of ys
+spec_ops_of-append [] _ = refl
+spec_ops_of-append (x ∷ xs) ys = ap (λ rest. spec_op_of x ∷ rest) (spec_ops_of-append xs ys)
+
+pub get_elem?-spec_ops_of : (xs : List KvOp) (i : ℕ) {x : KvOp}
+    → get_elem? xs i ≡ Some x
+    → get_elem? (spec_ops_of xs) i ≡ Some (spec_op_of x)
+get_elem?-spec_ops_of [] _ eq = absurd (grind only eq)
+get_elem?-spec_ops_of (y ∷ _) zero eq =
+    let xy : y ≡ _ = sym (grind only eq) in
+    ap (λ v. Some (spec_op_of v)) xy
+get_elem?-spec_ops_of (_ ∷ xs) (suc i) eq = get_elem?-spec_ops_of xs i eq
+
+pub encode_tx_ops-append : (xs ys : List KvSpecOp)
+    → encode_tx_ops (xs ++ ys) ≡ encode_tx_ops xs ++ encode_tx_ops ys
+encode_tx_ops-append [] _ = refl
+encode_tx_ops-append (x ∷ xs) ys =
+    let bs = encode_entry_spec x in
+    ap (λ rest. le32 (length bs) ++ bs ++ rest) (encode_tx_ops-append xs ys)
+    ∙ sym (append_assoc (le32 (length bs)) bs (encode_tx_ops xs ++ encode_tx_ops ys))
+    ∙ sym (append_assoc (le32 (length bs) ++ bs) (encode_tx_ops xs) (encode_tx_ops ys))
+    ∙ ap (λ pref. pref ++ encode_tx_ops ys)
+        (append_assoc (le32 (length bs)) bs (encode_tx_ops xs))
+
+-- ---- Rattle crate goal proofs
+
+pub encode_tx-enc-preserved {𝓁} : encode_tx-enc-preserved-goal {𝓁}
+unfolding native.List.replicate
+encode_tx-enc-preserved known =
+    let ih = known.enc.invariant in
+    let ops = known.args.ops.now in
+    let i = known.enc.i in
+    let op = known.element-ops.value in
+    let bs = encode_entry_spec (spec_op_of op) in
+    let entry_eq : known.borrow-encode_entry.new ≡ bs =
+      known.encode_entry.ensures.ok known.if-not-encode_entry.is
+      ∙ ap (λ xs. xs ++ bs) known.new-entry.ensures.value in
+    let hdr_eq : known.borrow-encode_u32-2.new ≡ le32 (length bs) =
+      known.encode_u32-2.ensures.value
+      ∙ ap le32 (known.len-elen.ensures.value ∙ ap length entry_eq) in
+    let out2_eq : known.borrow-extend_from_bytes-2.new ≡ known.enc.out ++ le32 (length bs) =
+      known.extend_from_bytes-2.ensures.value
+      ∙ ap (λ h. known.enc.out ++ h) hdr_eq in
+    let out3_eq : known.borrow-extend_from_bytes-3.new ≡ known.enc.out ++ (le32 (length bs) ++ bs) =
+      known.extend_from_bytes-3.ensures.value
+      ∙ ap₂ ◌++◌ out2_eq (known.as_slice.ensures.value ∙ entry_eq)
+      ∙ append_assoc known.enc.out (le32 (length bs)) bs in
+    let take_step : take known.i.result ops ≡ take i ops ++ [ op ] =
+      ap (λ k. take k ops) known.i.is
+      ∙ take_next ops i known.element-ops.is in
+    let enc_step : encode_tx_ops (spec_ops_of (take known.i.result ops))
+                 ≡ encode_tx_ops (spec_ops_of (take i ops)) ++ (le32 (length bs) ++ bs) =
+      ap (λ xs. encode_tx_ops (spec_ops_of xs)) take_step
+      ∙ ap encode_tx_ops (spec_ops_of-append (take i ops) [ op ])
+      ∙ encode_tx_ops-append (spec_ops_of (take i ops)) [ spec_op_of op ]
+      ∙ ap (λ tail. encode_tx_ops (spec_ops_of (take i ops)) ++ tail)
+          (ap (λ t. le32 (length bs) ++ t) (append-nil bs)) in
+    let part4 : known.borrow-extend_from_bytes-3.new
+              ≡ known.args.out.old ++ le32 known.len-count.result ++ encode_tx_ops (spec_ops_of (take known.i.result ops)) =
+      out3_eq
+      ∙ ap (λ o. o ++ (le32 (length bs) ++ bs)) ih.4
+      ∙ append_assoc (known.args.out.old ++ le32 known.len-count.result) (encode_tx_ops (spec_ops_of (take i ops))) (le32 (length bs) ++ bs)
+      ∙ ap (λ t. known.args.out.old ++ le32 known.len-count.result ++ t) (sym enc_step) in
+    let part4_right : known.borrow-extend_from_bytes-3.new
+                    ≡ known.args.out.old ++ (le32 known.len-count.result ++ encode_tx_ops (spec_ops_of (take known.i.result ops))) =
+      part4
+      ∙ append_assoc known.args.out.old (le32 known.len-count.result) (encode_tx_ops (spec_ops_of (take known.i.result ops))) in
+    let part3 : take known.len-saved_len.result known.borrow-extend_from_bytes-3.new ≡ known.args.out.old =
+      ap (take known.len-saved_len.result) part4_right
+      ∙ ap (λ k. take k (known.args.out.old ++ (le32 known.len-count.result ++ encode_tx_ops (spec_ops_of (take known.i.result ops))))) ih.2
+      ∙ take_left known.args.out.old (le32 known.len-count.result ++ encode_tx_ops (spec_ops_of (take known.i.result ops))) in
+    (omega only (known.enc-test.is, known.i.is), ih.1, ih.2, part3, part4)
+
+pub encode_tx-returns-clause-ok {𝓁} : encode_tx-returns-clause-ok-goal {𝓁}
+encode_tx-returns-clause-ok known _ =
+    let ih = known.enc.invariant in
+    let ops = known.args.ops.now in
+    let i_eq : known.enc.i ≡ length ops = omega only (known.enc-test.is, ih.0, ih.1) in
+    let take_all : take known.enc.i ops ≡ ops = take_of_length-le ops (omega only i_eq) in
+    known.end-out
+    ∙ ih.4
+    ∙ ap₂ (λ c taken. known.args.out.old ++ le32 c ++ encode_tx_ops (spec_ops_of taken)) ih.1 take_all
+    ∙ ap (λ c. known.args.out.old ++ le32 c ++ encode_tx_ops (spec_ops_of ops)) (sym (length-spec_ops_of ops))
+    ∙ append_assoc known.args.out.old (le32 (length (spec_ops_of ops))) (encode_tx_ops (spec_ops_of ops))
+
+decode_tx_ops_step :
+    (k : ℕ) (rest : List ℕ) (op : KvSpecOp)
+    → 4 ≤ length rest
+    → of_le32 (take 4 rest) ≤ length (drop 4 rest)
+    → decode_entry_spec (take (of_le32 (take 4 rest)) (drop 4 rest)) ≡ Some op
+    → decode_tx_ops (suc k) rest
+      ≡ elim (decode_tx_ops k (drop (of_le32 (take 4 rest)) (drop 4 rest))) [
+          | None ↦ None
+          | Some pair ↦ Some (op ∷ pair.0, pair.1)
+        ]
+decode_tx_ops_step k rest op ge4 olen_le dec_ok = grind_qf (ge4, olen_le, dec_ok)
+
+decode_tx_ops_elim_push :
+    (r : Option (List KvSpecOp × List ℕ)) (pref : List KvSpecOp) (op : KvSpecOp)
+    → ◌≡◌ {A = Option (List KvSpecOp × List ℕ)}
+        (elim (elim r as (λ _. Option (List KvSpecOp × List ℕ)) [
+          | None ↦ None
+          | Some pair ↦ Some (op ∷ pair.0, pair.1)
+        ]) [
+          | None ↦ None
+          | Some pair ↦ Some (pref ++ pair.0, pair.1)
+        ])
+        (elim r [
+          | None ↦ None
+          | Some pair ↦ Some ((pref ++ [ op ]) ++ pair.0, pair.1)
+        ])
+decode_tx_ops_elim_push None _ _ = refl
+decode_tx_ops_elim_push (Some pair) pref op =
+    let lhs : List KvSpecOp × List ℕ = (pref ++ (op ∷ pair.0), pair.1) in
+    let rhs : List KvSpecOp × List ℕ = ((pref ++ [ op ]) ++ pair.0, pair.1) in
+    let eq : lhs ≡ rhs = ap (λ xs. (xs, pair.1)) (sym (append_assoc pref [ op ] pair.0)) in
+    ap Some eq
+
+pub decode_tx-dec-preserved {𝓁} : decode_tx-dec-preserved-goal {𝓁}
+decode_tx-dec-preserved known =
+    let ih = known.dec.invariant in
+    let i = known.dec.i in
+    let count = known.count.result in
+    let rem = count - known.i.result in
+    let rem_eq : count - i ≡ suc rem = omega only (known.dec-test.is, known.i.is, ih.0) in
+    let rest = known.dec.rest.now in
+    let ge4 : 4 ≤ length rest = omega only (known.len-2.ensures.value, known.if-len-lt4-2.is) in
+    let olen_eq : known.olen.result ≡ of_le32 (take 4 rest) =
+      known.olen.is ∙ known.decode_u32-2.ensures.value.0 in
+    let after_eq : known.split_at-after_len.result.1.now ≡ drop 4 rest =
+      known.split_at-after_len.ensures.rest in
+    let olen_le : of_le32 (take 4 rest) ≤ length (drop 4 rest) =
+      omega only (known.len-3.ensures.value, known.if-len-olen.is, olen_eq, ap length after_eq) in
+    let entry_eq : known.split_at-entry_bytes.result.0.now ≡ take (of_le32 (take 4 rest)) (drop 4 rest) =
+      known.split_at-entry_bytes.ensures.front ∙ ap₂ take olen_eq after_eq in
+    let tail = known.split_at-entry_bytes.result.1.now in
+    let tail_eq : tail ≡ drop (of_le32 (take 4 rest)) (drop 4 rest) =
+      known.split_at-entry_bytes.ensures.rest ∙ ap₂ drop olen_eq after_eq in
+    let op = known.in-Some.field-0 in
+    let dec_entry_ok : decode_entry_spec (take (of_le32 (take 4 rest)) (drop 4 rest)) ≡ Some (spec_op_of op) =
+      ap decode_entry_spec (sym entry_eq)
+      ∙ known.decode_entry-op.ensures.some_case op known.in-Some.is in
+    let step_eq : decode_tx_ops (count - i) rest
+                ≡ elim (decode_tx_ops rem tail) [
+                    | None ↦ None
+                    | Some pair ↦ Some (spec_op_of op ∷ pair.0, pair.1)
+                  ] =
+      ap (λ k. decode_tx_ops k rest) rem_eq
+      ∙ decode_tx_ops_step rem rest (spec_op_of op) ge4 olen_le dec_entry_ok
+      ∙ ap (λ t. elim (decode_tx_ops rem t) [ None ↦ None | Some pair ↦ Some (spec_op_of op ∷ pair.0, pair.1) ]) (sym tail_eq) in
+    let ops_eq : known.borrow-push.new ≡ known.dec.ops ++ [ op ] = known.push.ensures.value in
+    let len_ok : length known.borrow-push.new ≡ known.i.result =
+      omega only (ap length ops_eq, length-append known.dec.ops [ op ], ih.1, known.i.is) in
+    let elim_conseq : (xs ys : List KvSpecOp) → xs ≡ ys
+                    → (r : Option (List KvSpecOp × List ℕ))
+                    → ◌≡◌ {A = Option (List KvSpecOp × List ℕ)}
+                        (elim r [ None ↦ None | Some pair ↦ Some (xs ++ pair.0, pair.1) ])
+                        (elim r [ None ↦ None | Some pair ↦ Some (ys ++ pair.0, pair.1) ]) =
+      λ xs ys eq r. ap (λ p. elim r [ None ↦ None | Some pair ↦ Some (p ++ pair.0, pair.1) ]) eq in
+    let lift_step : elim (decode_tx_ops (count - i) rest) [
+                      | None ↦ None
+                      | Some pair ↦ Some (spec_ops_of known.dec.ops ++ pair.0, pair.1)
+                    ]
+                  ≡ elim (decode_tx_ops rem tail) [
+                      | None ↦ None
+                      | Some pair ↦ Some (spec_ops_of known.borrow-push.new ++ pair.0, pair.1)
+                    ] =
+      ap (λ r. elim r [ None ↦ None | Some pair ↦ Some (spec_ops_of known.dec.ops ++ pair.0, pair.1) ]) step_eq
+      ∙ decode_tx_ops_elim_push (decode_tx_ops rem tail) (spec_ops_of known.dec.ops) (spec_op_of op)
+      ∙ sym (elim_conseq (spec_ops_of known.borrow-push.new) (spec_ops_of known.dec.ops ++ [ spec_op_of op ])
+               (ap spec_ops_of ops_eq ∙ spec_ops_of-append known.dec.ops [ op ]) (decode_tx_ops rem tail)) in
+    (omega only (known.dec-test.is, known.i.is), len_ok, ih.2 ∙ lift_step)
+
+pub apply_tx_record-apply-preserved {𝓁} : apply_tx_record-apply-preserved-goal {𝓁}
+apply_tx_record-apply-preserved known =
+    let ih = known.apply.invariant in
+    let ops = known.in-Some.field-0 in
+    let i = known.apply.i in
+    let elem = known.element-value.value in
+    let elem_at : get_elem? ops i ≡ Some elem =
+      ap (λ xs. get_elem? xs i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    let drop_step : drop i (spec_ops_of ops) ≡ spec_op_of elem ∷ drop (i + 1) (spec_ops_of ops) =
+      drop_next (spec_ops_of ops) i (get_elem?-spec_ops_of ops i elem_at) in
+    let store_step : known.match-deref.store ≡ eval_op (spec_op_of elem) known.apply.store =
+      elim known.match-deref.branch [
+        | inl way ↦
+            way.store-is
+            ∙ way.put.ensures.value
+            ∙ ap (λ e. eval_op (spec_op_of e) known.apply.store) (sym way.in-Put.is)
+        | inr way ↦
+            way.store-is
+            ∙ way.delete.ensures.value
+            ∙ ap (λ e. eval_op (spec_op_of e) known.apply.store) (sym way.in-Del.is)
+      ] in
+    let eval_step : eval_ops (drop known.i.result (spec_ops_of ops)) known.match-deref.store
+                  ≡ eval_ops (spec_ops_of ops) known.args.store.old =
+      ap (λ k. eval_ops (drop k (spec_ops_of ops)) known.match-deref.store) known.i.is
+      ∙ ap (eval_ops (drop (i + 1) (spec_ops_of ops))) store_step
+      ∙ sym (ap (λ s. eval_ops s known.apply.store) drop_step)
+      ∙ ih.2 in
+    (omega only (known.apply-test.is, known.i.is), ih.1, eval_step)
+
+pub apply_tx_record-returns {𝓁} : apply_tx_record-returns-goal {𝓁}
+apply_tx_record-returns known =
+    let ih = known.apply.invariant in
+    let ops = known.in-Some.field-0 in
+    let i_eq : known.apply.i ≡ length (spec_ops_of ops) =
+      omega only (known.apply-test.is, ih.0, ih.1, length-spec_ops_of ops) in
+    let drop_nil : drop known.apply.i (spec_ops_of ops) ≡ [] =
+      drop_of_length-le (spec_ops_of ops) (omega only i_eq) in
+    let store_eq : known.args.store.new ≡ eval_ops (spec_ops_of ops) known.args.store.old =
+      known.end-store ∙ sym (ap (λ s. eval_ops s known.apply.store) drop_nil) ∙ ih.2 in
+    let dec_eq : decode_tx_spec known.args.rec.now ≡ Some (spec_ops_of ops) =
+      known.decode_tx-ops.ensures.some_case ops known.in-Some.is in
+    store_eq ∙ sym (ap (λ r. elim r [ None ↦ known.args.store.old | Some xs ↦ eval_ops xs known.args.store.old ]) dec_eq)
+
+pub replay_tx_records-replay-preserved {𝓁} : replay_tx_records-replay-preserved-goal {𝓁}
+replay_tx_records-replay-preserved known =
+    let ih = known.replay.invariant in
+    let recs = known.args.recs.now in
+    let i = known.replay.i in
+    let rec = known.element-recs.value in
+    let drop_step : drop i recs ≡ rec ∷ drop (i + 1) recs =
+      drop_next recs i known.element-recs.is in
+    let next_store : known.borrow-apply_tx_record.new ≡ eval_tx_record rec known.replay.store =
+      known.apply_tx_record.ensures.value
+      ∙ ap (λ s. eval_tx_record s known.replay.store) known.as_slice.ensures.value in
+    let eval_step : eval_tx_records (drop known.i.result recs) known.borrow-apply_tx_record.new
+                  ≡ eval_tx_records recs [] =
+      ap (λ k. eval_tx_records (drop k recs) known.borrow-apply_tx_record.new) known.i.is
+      ∙ ap (eval_tx_records (drop (i + 1) recs)) next_store
+      ∙ sym (ap (λ rs. eval_tx_records rs known.replay.store) drop_step)
+      ∙ ih.2 in
+    (omega only (known.replay-test.is, known.i.is), ih.1, eval_step)
+
+-- ---- Transaction codec round-trip theorem
+
+length-le : (k n : ℕ) → length (little_endian k n) ≡ k
+length-le zero _ = refl
+length-le (suc k) n = ap suc (length-le k (n / 256))
+
+of_le-le : (k n : ℕ) → n < 2 ^ (8 * k) → of_little_endian (little_endian k n) ≡ n
+of_le-le zero n fits = omega only fits
+of_le-le (suc k) n fits =
+    let exp_eq : 8 * suc k ≡ 8 + 8 * k = omega only in
+    let split : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+      ap (λ e. 2 ^ e) exp_eq ∙ pow-add 2 8 (8 * k) in
+    let ih = of_le-le k (n / 256) (omega only (fits, split)) in
+    omega only ih
+
+decode_encode_put : (key val : List ℕ) → length key < 2 ^ 32
+    → decode_entry_spec (encode_entry_spec (op_put key val)) ≡ Some (op_put key val)
+decode_encode_put key val klen_lt =
+    let rest = le32 (length key) ++ key ++ val in
+    let assoc1 : rest ≡ le32 (length key) ++ (key ++ val) = append_assoc (le32 (length key)) key val in
+    let l4 : length (le32 (length key)) ≡ 4 = length-le 4 (length key) in
+    let len_rest : 4 ≤ length rest = omega only (length-append (le32 (length key)) (key ++ val), l4) in
+    let t4 : take 4 rest ≡ le32 (length key) =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 (length key) ++ (key ++ val))) (sym l4)
+      ∙ take_left (le32 (length key)) (key ++ val) in
+    let d4 : drop 4 rest ≡ key ++ val =
+      ap (drop 4) assoc1
+      ∙ ap (λ k. drop k (le32 (length key) ++ (key ++ val))) (sym l4)
+      ∙ drop_left (le32 (length key)) (key ++ val) in
+    let klen_eq : of_le32 (take 4 rest) ≡ length key =
+      ap of_le32 t4 ∙ of_le-le 4 (length key) klen_lt in
+    let len_tail : length key ≤ length (drop 4 rest) =
+      omega only (ap length d4, length-append key val) in
+    let k_eq : take (length key) (drop 4 rest) ≡ key = ap (take (length key)) d4 ∙ take_left key val in
+    let v_eq : drop (length key) (drop 4 rest) ≡ val = ap (drop (length key)) d4 ∙ drop_left key val in
+    grind_qf (len_rest, klen_eq, len_tail, k_eq, v_eq)
+
+decode_encode_entry : (op : KvSpecOp) → ValidTxOp op
+    → decode_entry_spec (encode_entry_spec op) ≡ Some op
+decode_encode_entry (op_put key val) (_, _, klen_lt, _) = decode_encode_put key val klen_lt
+decode_encode_entry (op_del _) _ = refl
+
+valid_tx_op_len : (op : KvSpecOp) → ValidTxOp op → length (encode_entry_spec op) < 2 ^ 32
+valid_tx_op_len (op_put _ _) (_, _, _, len_lt) = len_lt
+valid_tx_op_len (op_del _) (_, len_lt) = len_lt
+
+pub decode_encode_tx_ops : (ops : List KvSpecOp) (tail : List ℕ) → ValidTxOps ops
+    → decode_tx_ops (length ops) (encode_tx_ops ops ++ tail) ≡ Some (ops, tail)
+decode_encode_tx_ops [] _ _ = refl
+decode_encode_tx_ops (op ∷ rest) tail (op_ok, rest_ok) =
+    let bs = encode_entry_spec op in
+    let bs_len_lt : length bs < 2 ^ 32 = valid_tx_op_len op op_ok in
+    let bytes = encode_tx_ops (op ∷ rest) ++ tail in
+    let rest_bytes = encode_tx_ops rest ++ tail in
+    let assoc1 : bytes ≡ le32 (length bs) ++ (bs ++ rest_bytes) =
+      grind only append_assoc in
+    let l4 : length (le32 (length bs)) ≡ 4 = length-le 4 (length bs) in
+    let ge4 : 4 ≤ length bytes =
+      omega only (ap length assoc1, length-append (le32 (length bs)) (bs ++ rest_bytes), l4) in
+    let t4 : take 4 bytes ≡ le32 (length bs) =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 (length bs) ++ (bs ++ rest_bytes))) (sym l4)
+      ∙ take_left (le32 (length bs)) (bs ++ rest_bytes) in
+    let d4 : drop 4 bytes ≡ bs ++ rest_bytes =
+      ap (drop 4) assoc1
+      ∙ ap (λ k. drop k (le32 (length bs) ++ (bs ++ rest_bytes))) (sym l4)
+      ∙ drop_left (le32 (length bs)) (bs ++ rest_bytes) in
+    let olen_eq : of_le32 (take 4 bytes) ≡ length bs =
+      ap of_le32 t4 ∙ of_le-le 4 (length bs) bs_len_lt in
+    let olen_le : of_le32 (take 4 bytes) ≤ length (drop 4 bytes) =
+      omega only (olen_eq, ap length d4, length-append bs rest_bytes) in
+    let entry_eq : take (of_le32 (take 4 bytes)) (drop 4 bytes) ≡ bs =
+      ap₂ take olen_eq d4 ∙ take_left bs rest_bytes in
+    let tail_eq : drop (of_le32 (take 4 bytes)) (drop 4 bytes) ≡ rest_bytes =
+      ap₂ drop olen_eq d4 ∙ drop_left bs rest_bytes in
+    let dec_entry : decode_entry_spec (take (of_le32 (take 4 bytes)) (drop 4 bytes)) ≡ Some op =
+      ap decode_entry_spec entry_eq ∙ decode_encode_entry op op_ok in
+    let step = decode_tx_ops_step (length rest) bytes op ge4 olen_le dec_entry in
+    let ih = decode_encode_tx_ops rest tail rest_ok in
+    step ∙ ap (λ t. elim (decode_tx_ops (length rest) t) [ None ↦ None | Some pair ↦ Some (op ∷ pair.0, pair.1) ]) tail_eq
+    ∙ ap (elim [ None ↦ None | Some pair ↦ Some (op ∷ pair.0, pair.1) ]) ih
+
+pub decode_encode_tx : (tx : List KvSpecOp) → ValidTx tx
+    → decode_tx_spec (encode_tx_spec tx) ≡ Some tx
+decode_encode_tx tx (ops_ok, len_lt, _) =
+    let bytes = encode_tx_spec tx in
+    let l4 : length (le32 (length tx)) ≡ 4 = length-le 4 (length tx) in
+    let ge4 : 4 ≤ length bytes =
+      omega only (length-append (le32 (length tx)) (encode_tx_ops tx), l4) in
+    let t4 : take 4 bytes ≡ le32 (length tx) =
+      ap (λ k. take k (le32 (length tx) ++ encode_tx_ops tx)) (sym l4)
+      ∙ take_left (le32 (length tx)) (encode_tx_ops tx) in
+    let d4 : drop 4 bytes ≡ encode_tx_ops tx =
+      ap (λ k. drop k (le32 (length tx) ++ encode_tx_ops tx)) (sym l4)
+      ∙ drop_left (le32 (length tx)) (encode_tx_ops tx) in
+    let cnt_eq : of_le32 (take 4 bytes) ≡ length tx =
+      ap of_le32 t4 ∙ of_le-le 4 (length tx) len_lt in
+    let dec_ops : decode_tx_ops (of_le32 (take 4 bytes)) (drop 4 bytes) ≡ Some (tx, []) =
+      ap₂ decode_tx_ops cnt_eq (d4 ∙ sym (append-nil (encode_tx_ops tx)))
+      ∙ decode_encode_tx_ops tx [] ops_ok in
+    grind_qf (ge4, dec_ops)
+
+-- ---- Bytes validity & WAL Crash-Atomicity Theorem
+
+are_bytes_append : (xs ys : List ℕ) → AreBytes xs → AreBytes ys → AreBytes (xs ++ ys)
+are_bytes_append [] _ _ yb = yb
+are_bytes_append (x ∷ xs) ys (xb, xsb) yb = (xb, are_bytes_append xs ys xsb yb)
+
+are_bytes_le : (k n : ℕ) → AreBytes (little_endian k n)
+are_bytes_le zero _ = tt
+are_bytes_le (suc k) n = (omega, are_bytes_le k (n / 256))
+
+are_bytes_entry : (op : KvSpecOp) → ValidTxOp op → AreBytes (encode_entry_spec op)
+are_bytes_entry (op_put key val) (kb, vb, _, _) =
+    (omega, are_bytes_append (le32 (length key)) (key ++ val) (are_bytes_le 4 (length key)) (are_bytes_append key val kb vb))
+are_bytes_entry (op_del key) (kb, _) = (omega, kb)
+
+are_bytes_tx_ops : (ops : List KvSpecOp) → ValidTxOps ops → AreBytes (encode_tx_ops ops)
+are_bytes_tx_ops [] _ = tt
+are_bytes_tx_ops (op ∷ rest) (op_ok, rest_ok) =
+    let bs = encode_entry_spec op in
+    are_bytes_append (le32 (length bs)) (bs ++ encode_tx_ops rest)
+      (are_bytes_le 4 (length bs))
+      (are_bytes_append bs (encode_tx_ops rest) (are_bytes_entry op op_ok) (are_bytes_tx_ops rest rest_ok))
+
+valid_tx_records : (txs : List (List KvSpecOp)) → ValidTxList txs → AreValidRecords (encode_tx_records txs)
+valid_tx_records [] _ = tt
+valid_tx_records (tx ∷ rest) ((ops_ok, _, total_lt), rest_ok) =
+    let bytes_ok : AreBytes (encode_tx_spec tx) =
+      are_bytes_append (le32 (length tx)) (encode_tx_ops tx)
+        (are_bytes_le 4 (length tx)) (are_bytes_tx_ops tx ops_ok) in
+    ((bytes_ok, total_lt), valid_tx_records rest rest_ok)
+
+crc32c_bit-lt : (c : ℕ) → c < 2 ^ 32 → crc32c_bit c < 2 ^ 32
+crc32c_bit-lt c c_lt =
+    let xor_lt : bit_xor (c / 2) crc32c_poly < 2 ^ 32 =
+      bit_xor-lt-two-pow 32 (c / 2) crc32c_poly (omega only c_lt) (omega only) in
+    grind only (c_lt, xor_lt)
+
+crc32c_bits-lt : (k c : ℕ) → c < 2 ^ 32 → crc32c_bits k c < 2 ^ 32
+crc32c_bits-lt zero c c_lt = c_lt
+crc32c_bits-lt (suc k) c c_lt = crc32c_bits-lt k (crc32c_bit c) (crc32c_bit-lt c c_lt)
+
+crc32c_update_byte-lt : (crc b : ℕ) → crc < 2 ^ 32 → b < 256 → crc32c_update_byte crc b < 2 ^ 32
+crc32c_update_byte-lt crc b crc_lt b_lt =
+    crc32c_bits-lt 8 (bit_xor crc b) (bit_xor-lt-two-pow 32 crc b crc_lt (omega only b_lt))
+
+crc32c_fold-lt : (crc : ℕ) (xs : List ℕ) → crc < 2 ^ 32 → AreBytes xs → crc32c_fold crc xs < 2 ^ 32
+crc32c_fold-lt crc [] crc_lt _ = crc_lt
+crc32c_fold-lt crc (b ∷ xs) crc_lt (b_lt, xs_ok) =
+    crc32c_fold-lt (crc32c_update_byte crc b) xs (crc32c_update_byte-lt crc b crc_lt b_lt) xs_ok
+
+crc32c_bytes-lt : (xs : List ℕ) → AreBytes xs → crc32c_bytes xs < 2 ^ 32
+crc32c_bytes-lt xs xs_ok =
+    bit_xor-lt-two-pow 32 (crc32c_fold 0xFFFFFFFF xs) 0xFFFFFFFF
+      (crc32c_fold-lt 0xFFFFFFFF xs (omega only) xs_ok) (omega only)
+
+length-encode_record : (p : List ℕ) → length (encode_record_bytes p) ≡ 8 + length p
+length-encode_record p =
+    omega only (length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+      length-append (record_header p) p, length-le 4 (length p), length-le 4 (crc32c_bytes p))
+
+decode_encode_record : (p tail : List ℕ) → IsValidRecord p
+    → decode_record_spec (encode_record_bytes p ++ tail) ≡ Some (p, tail)
+decode_encode_record p tail (p_bytes, p_len_lt) =
+    let bytes = encode_record_bytes p ++ tail in
+    let assoc1 : bytes ≡ le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)) =
+      grind only append_assoc in
+    let len_eq : length bytes ≡ 8 + length p + length tail =
+      omega only (length-append (encode_record_bytes p) tail, length-encode_record p) in
+    let h_len : take 4 bytes ≡ le32 (length p) =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le 4 (length p)))
+      ∙ take_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+    let d4 : drop 4 bytes ≡ le32 (crc32c_bytes p) ++ (p ++ tail) =
+      ap (drop 4) assoc1
+      ∙ ap (λ k. drop k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le 4 (length p)))
+      ∙ drop_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+    let h_crc : take 4 (drop 4 bytes) ≡ le32 (crc32c_bytes p) =
+      ap (take 4) d4
+      ∙ ap (λ k. take k (le32 (crc32c_bytes p) ++ (p ++ tail))) (sym (length-le 4 (crc32c_bytes p)))
+      ∙ take_left (le32 (crc32c_bytes p)) (p ++ tail) in
+    let d8 : drop 8 bytes ≡ p ++ tail =
+      grind only (assoc1, length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+        length-le 4 (length p), length-le 4 (crc32c_bytes p),
+        drop_left (le32 (length p) ++ le32 (crc32c_bytes p)) (p ++ tail), append_assoc) in
+    let len_val : of_le32 (take 4 bytes) ≡ length p =
+      ap of_le32 h_len ∙ of_le-le 4 (length p) p_len_lt in
+    let crc_val : of_le32 (take 4 (drop 4 bytes)) ≡ crc32c_bytes p =
+      ap of_le32 h_crc ∙ of_le-le 4 (crc32c_bytes p) (crc32c_bytes-lt p p_bytes) in
+    let p_eq : take (length p) (drop 8 bytes) ≡ p =
+      ap (take (length p)) d8 ∙ take_left p tail in
+    let t_eq : drop (length p) (drop 8 bytes) ≡ tail =
+      ap (drop (length p)) d8 ∙ drop_left p tail in
+    let rest_len : length (drop 8 bytes) ≡ length p + length tail =
+      omega only (ap length d8, length-append p tail) in
+    grind_qf (len_eq, len_val, crc_val, p_eq, t_eq, rest_len)
+
+decode_torn_prefix_none : (p tail torn rest : List ℕ)
+    → IsValidRecord p
+    → torn ++ rest ≡ encode_record_bytes p ++ tail
+    → length torn < 8 + length p
+    → decode_record_spec torn ≡ None
+decode_torn_prefix_none p tail torn rest (_, p_len_lt) eq short =
+    let split : (length torn < 8) ⊎ (8 ≤ length torn) = omega only short in
+    elim split [
+      | inl lt8 ↦ grind_qf lt8
+      | inr ge8 ↦
+          let torn_take : torn ≡ take (length torn) (encode_record_bytes p ++ tail) =
+            sym (take_left torn rest) ∙ ap (take (length torn)) eq in
+          let assoc1 : encode_record_bytes p ++ tail ≡ le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)) =
+            grind only append_assoc in
+          let min_eq : min 4 (length torn) ≡ 4 = omega only ge8 in
+          let take4_eq : take 4 torn ≡ le32 (length p) =
+            ap (take 4) torn_take
+            ∙ take-take 4 (length torn) (encode_record_bytes p ++ tail)
+            ∙ ap (λ k. take k (encode_record_bytes p ++ tail)) min_eq
+            ∙ ap (take 4) assoc1
+            ∙ ap (λ k. take k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le 4 (length p)))
+            ∙ take_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+          let len_val : of_le32 (take 4 torn) ≡ length p =
+            ap of_le32 take4_eq ∙ of_le-le 4 (length p) p_len_lt in
+          let d8_len : length (drop 8 torn) < length p =
+            omega only (length-drop 8 torn, ge8, short) in
+          grind_qf (ge8, len_val, d8_len)
+    ]
+
+split_torn_prefix : (p tail torn rest : List ℕ)
+    → torn ++ rest ≡ encode_record_bytes p ++ tail
+    → 8 + length p ≤ length torn
+    → (torn ≡ encode_record_bytes p ++ drop (8 + length p) torn)
+      × (drop (8 + length p) torn ++ rest ≡ tail)
+split_torn_prefix p tail torn rest eq ge =
+    let rec_len : length (encode_record_bytes p) ≡ 8 + length p = length-encode_record p in
+    let pref_eq : take (8 + length p) torn ≡ encode_record_bytes p =
+      sym (take-append_of_le (8 + length p) torn rest ge)
+      ∙ ap (take (8 + length p)) eq
+      ∙ ap (λ k. take k (encode_record_bytes p ++ tail)) (sym rec_len)
+      ∙ take_left (encode_record_bytes p) tail in
+    let torn_split : torn ≡ encode_record_bytes p ++ drop (8 + length p) torn =
+      sym (take-append-drop (8 + length p) torn) ∙ ap (λ x. x ++ drop (8 + length p) torn) pref_eq in
+    let rest_split : drop (8 + length p) torn ++ rest ≡ tail =
+      sym (drop-append_of_le (8 + length p) torn rest ge)
+      ∙ ap (drop (8 + length p)) eq
+      ∙ ap (λ k. drop k (encode_record_bytes p ++ tail)) (sym rec_len)
+      ∙ drop_left (encode_record_bytes p) tail in
+    (torn_split, rest_split)
+
+recover_wal_fuel_pending :
+    (fuel : ℕ) (pending_recs : List (List ℕ)) (torn : List ℕ)
+    → AreValidRecords pending_recs
+    → IsPrefix torn (encode_wal pending_recs)
+    → length torn ≤ fuel
+    → (rec_pending : List (List ℕ))
+      × IsRecordPrefix rec_pending pending_recs
+      × (recover_wal_fuel fuel torn ≡ rec_pending)
+recover_wal_fuel_pending zero pending_recs torn _ _ len_le =
+    let torn_nil : torn ≡ [] = grind only len_le in
+    ([], (pending_recs, refl), refl)
+recover_wal_fuel_pending (suc fuel) [] torn _ (rest, eq) _ =
+    let torn_nil : torn ≡ [] = grind only (eq, length-append torn rest) in
+    ([], ([], refl), ap (recover_wal_fuel (suc fuel)) torn_nil)
+recover_wal_fuel_pending (suc fuel) (p ∷ rest_recs) torn (p_ok, rest_ok) (rest, eq) len_le =
+    let split : (length torn < 8 + length p) ⊎ (8 + length p ≤ length torn) = omega in
+    elim split [
+      | inl short ↦
+          let dec_none : decode_record_spec torn ≡ None =
+            decode_torn_prefix_none p (encode_wal rest_recs) torn rest p_ok eq short in
+          ([], (p ∷ rest_recs, refl), ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_none)
+      | inr ge ↦
+          let (torn_split, rest_split) = split_torn_prefix p (encode_wal rest_recs) torn rest eq ge in
+          let torn' = drop (8 + length p) torn in
+          let dec_some : decode_record_spec torn ≡ Some (p, torn') =
+            ap decode_record_spec torn_split ∙ decode_encode_record p torn' p_ok in
+          let len' : length torn' ≤ fuel =
+            omega only (length-drop (8 + length p) torn, ge, len_le) in
+          let (rec_tail, (dropped, pref_eq), rec_eq) =
+            recover_wal_fuel_pending fuel rest_recs torn' rest_ok (rest, rest_split) len' in
+          (p ∷ rec_tail, (dropped, ap (λ xs. p ∷ xs) pref_eq),
+            ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_some
+            ∙ ap (λ xs. p ∷ xs) rec_eq)
+    ]
+
+recover_wal_fuel_durable :
+    (fuel : ℕ) (durable_recs pending_recs : List (List ℕ)) (torn : List ℕ)
+    → AreValidRecords durable_recs
+    → AreValidRecords pending_recs
+    → IsPrefix torn (encode_wal pending_recs)
+    → length (encode_wal durable_recs ++ torn) ≤ fuel
+    → (rec_pending : List (List ℕ))
+      × IsRecordPrefix rec_pending pending_recs
+      × (recover_wal_fuel fuel (encode_wal durable_recs ++ torn) ≡ durable_recs ++ rec_pending)
+recover_wal_fuel_durable fuel [] pending_recs torn _ pend_ok pref len_le =
+    recover_wal_fuel_pending fuel pending_recs torn pend_ok pref len_le
+recover_wal_fuel_durable zero (d ∷ _) _ _ _ _ _ len_le =
+    absurd (omega only (len_le, length-append (encode_wal (d ∷ _)) _,
+      length-append (encode_record_bytes d) _, length-encode_record d))
+recover_wal_fuel_durable (suc fuel) (d ∷ rest_dur) pending_recs torn (d_ok, dur_ok) pend_ok pref len_le =
+    let tail = encode_wal rest_dur ++ torn in
+    let bytes = encode_wal (d ∷ rest_dur) ++ torn in
+    let bytes_eq : bytes ≡ encode_record_bytes d ++ tail = grind only append_assoc in
+    let dec_some : decode_record_spec bytes ≡ Some (d, tail) =
+      ap decode_record_spec bytes_eq ∙ decode_encode_record d tail d_ok in
+    let len_tail : length tail ≤ fuel =
+      omega only (len_le, ap length bytes_eq, length-append (encode_record_bytes d) tail,
+        length-encode_record d) in
+    let (rec_pending, pref_proof, rec_eq) =
+      recover_wal_fuel_durable fuel rest_dur pending_recs torn dur_ok pend_ok pref len_tail in
+    (rec_pending, pref_proof,
+      ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_some
+      ∙ ap (λ xs. d ∷ xs) rec_eq)
+
+record_prefix_of_encode_txs :
+    (rec_pend : List (List ℕ)) (p_txs : List (List KvSpecOp))
+    → IsRecordPrefix rec_pend (encode_tx_records p_txs)
+    → (rec_txs : List (List KvSpecOp))
+      × IsTxPrefix rec_txs p_txs
+      × (rec_pend ≡ encode_tx_records rec_txs)
+record_prefix_of_encode_txs [] p_txs _ = ([], (p_txs, refl), refl)
+record_prefix_of_encode_txs (_ ∷ _) [] (_, eq) =
+    absurd (omega only (ap length eq))
+record_prefix_of_encode_txs (r ∷ rs) (tx ∷ rest_txs) (dropped, eq) =
+    let r_eq : r ≡ encode_tx_spec tx = grind only eq in
+    let rs_pref : IsRecordPrefix rs (encode_tx_records rest_txs) = (dropped, grind only eq) in
+    let (tail_txs, (rem, pref_eq), enc_eq) = record_prefix_of_encode_txs rs rest_txs rs_pref in
+    (tx ∷ tail_txs, (rem, ap (λ xs. tx ∷ xs) pref_eq), ap₂ ◌∷◌ r_eq enc_eq)
+
+pub encode_tx_records-append : (xs ys : List (List KvSpecOp))
+    → encode_tx_records (xs ++ ys) ≡ encode_tx_records xs ++ encode_tx_records ys
+encode_tx_records-append [] _ = refl
+encode_tx_records-append (tx ∷ xs) ys =
+    ap (λ rest. encode_tx_spec tx ∷ rest) (encode_tx_records-append xs ys)
+
+pub eval_tx_records-encode_tx_records : (txs : List (List KvSpecOp)) (init : List (List ℕ × List ℕ))
+    → ValidTxList txs
+    → eval_tx_records (encode_tx_records txs) init ≡ eval_tx_batches txs init
+eval_tx_records-encode_tx_records [] _ _ = refl
+eval_tx_records-encode_tx_records (tx ∷ rest) init (tx_ok, rest_ok) =
+    let dec_eq : decode_tx_spec (encode_tx_spec tx) ≡ Some tx = decode_encode_tx tx tx_ok in
+    let step_eq : eval_tx_record (encode_tx_spec tx) init ≡ eval_ops tx init =
+      ap (elim [ None ↦ init | Some ops ↦ eval_ops ops init ]) dec_eq in
+    ap (eval_tx_records (encode_tx_records rest)) step_eq
+    ∙ eval_tx_records-encode_tx_records rest (eval_ops tx init) rest_ok
+
+valid_tx_list_append : (xs ys : List (List KvSpecOp))
+    → ValidTxList xs → ValidTxList ys → ValidTxList (xs ++ ys)
+valid_tx_list_append [] _ _ ys_ok = ys_ok
+valid_tx_list_append (_ ∷ xs) ys (x_ok, xs_ok) ys_ok = (x_ok, valid_tx_list_append xs ys xs_ok ys_ok)
+
+valid_tx_list_prefix : (pref rest whole : List (List KvSpecOp))
+    → pref ++ rest ≡ whole → ValidTxList whole → ValidTxList pref
+valid_tx_list_prefix [] _ _ _ _ = tt
+valid_tx_list_prefix (_ ∷ _) _ [] eq _ = absurd (omega only (ap length eq))
+valid_tx_list_prefix (_ ∷ pref) rest (_ ∷ whole) eq (w_ok, ws_ok) =
+    (subst ValidTx (sym (grind only eq)) w_ok, valid_tx_list_prefix pref rest whole (grind only eq) ws_ok)
+
+pub tx_crash_atomicity : TxCrashAtomicityTheorem
+tx_crash_atomicity _ durable_txs pending_txs disk dur_tx_ok pend_tx_ok
+    (dur_eq, pend_eq, _, _) (torn, (rest, torn_eq), disk_eq) =
+    let bytes_eq : disk ≡ encode_wal (encode_tx_records durable_txs) ++ torn =
+      disk_eq ∙ ap (λ d. d ++ torn) dur_eq in
+    let torn_pref : IsPrefix torn (encode_wal (encode_tx_records pending_txs)) =
+      (rest, torn_eq ∙ pend_eq) in
+    let (rec_pending_recs, rec_pref, wal_eq) =
+      recover_wal_fuel_durable (length disk) (encode_tx_records durable_txs) (encode_tx_records pending_txs) torn
+        (valid_tx_records durable_txs dur_tx_ok) (valid_tx_records pending_txs pend_tx_ok)
+        torn_pref (omega only (ap length bytes_eq)) in
+    let (recovered_txs, tx_pref, enc_eq) =
+      record_prefix_of_encode_txs rec_pending_recs pending_txs rec_pref in
+    let rec_wal_eq : recover_wal disk ≡ encode_tx_records (durable_txs ++ recovered_txs) =
+      ap (recover_wal_fuel (length disk)) bytes_eq
+      ∙ wal_eq
+      ∙ ap (λ ps. encode_tx_records durable_txs ++ ps) enc_eq
+      ∙ sym (encode_tx_records-append durable_txs recovered_txs) in
+    let rec_tx_ok : ValidTxList recovered_txs =
+      valid_tx_list_prefix recovered_txs tx_pref.0 pending_txs tx_pref.1 pend_tx_ok in
+    let all_tx_ok : ValidTxList (durable_txs ++ recovered_txs) =
+      valid_tx_list_append durable_txs recovered_txs dur_tx_ok rec_tx_ok in
+    (recovered_txs, tx_pref,
+      ap (λ rs. eval_tx_records rs []) rec_wal_eq
+      ∙ eval_tx_records-encode_tx_records (durable_txs ++ recovered_txs) [] all_tx_ok)

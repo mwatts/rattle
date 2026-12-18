@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.tx_cli.crate.given use find_colon-given, format_u64-given
+from RattleGenerated.Prelude use length, ⊤
+
+abbrev pub format_u64 {𝓁} : format_u64-given {𝓁, _}
+format_u64 = record {
+  loop-n = λ _now. ⊤;
+  loop-n-measure = λ now. now.n;
+  loop-i = λ now. now.i ≤ length now.rev;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub find_colon {𝓁} : find_colon-given {𝓁, _}
+find_colon = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}

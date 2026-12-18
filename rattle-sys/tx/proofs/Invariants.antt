@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_tx.crate.given use
+    apply_tx_record-given, decode_tx-given, encode_tx-given, replay_tx_records-given
+from Rattle.rattle_tx.specs use
+    decode_tx_ops, encode_tx_ops, eval_ops, eval_tx_records, le32, spec_ops_of
+from RattleGenerated.Prelude use None, Option, Some, drop, length, take, ◌++◌, ◌≡◌
+from std.List use []
+
+abbrev pub encode_tx {𝓁} : encode_tx-given {𝓁, _}
+encode_tx = record {
+  enc = λ now.
+      (now.i ≤ now.count)
+      × (now.count ≡ length now.args.ops.now)
+      × (now.saved_len ≡ length now.args.out.old)
+      × (take now.saved_len now.out.old ≡ now.args.out.old)
+      × (now.out.old
+         ≡ now.args.out.old ++ le32 now.count ++ encode_tx_ops (spec_ops_of (take now.i now.args.ops.now)));
+  enc-measure = λ now. now.count - now.i;
+}
+
+abbrev pub decode_tx {𝓁} : decode_tx-given {𝓁, _}
+decode_tx = record {
+  dec = λ now.
+      (now.i ≤ now.count)
+      × (length now.ops ≡ now.i)
+      × (decode_tx_ops now.count (drop 4 now.args.bytes.now)
+         ≡ elim (decode_tx_ops (now.count - now.i) now.rest.now) [
+             | None ↦ None
+             | Some pair ↦ Some (spec_ops_of now.ops ++ pair.0, pair.1)
+           ]);
+  dec-measure = λ now. now.count - now.i;
+}
+
+abbrev pub apply_tx_record {𝓁} : apply_tx_record-given {𝓁, _}
+apply_tx_record = record {
+  apply = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.ops)
+      × (eval_ops (drop now.i (spec_ops_of now.ops)) now.store.old
+         ≡ eval_ops (spec_ops_of now.ops) now.args.store.old);
+  apply-measure = λ now. now.n - now.i;
+}
+
+abbrev pub replay_tx_records {𝓁} : replay_tx_records-given {𝓁, _}
+replay_tx_records = record {
+  replay = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.recs.now)
+      × (eval_tx_records (drop now.i now.args.recs.now) now.store
+         ≡ eval_tx_records now.args.recs.now []);
+  replay-measure = λ now. now.n - now.i;
+}

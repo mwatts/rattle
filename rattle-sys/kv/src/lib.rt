@@ -1,0 +1,244 @@
+//! Verified WAL-backed embedded key-value store layered on rattle_sys and rattle_wal.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use rattle_sys::codec::{decode_u32, encode_u32};
+use rattle_wal::append_encoded;
+
+#[derive(Drop)]
+pub enum KvOp<'a> {
+    Put(&'a [u8], &'a [u8]),
+    Del(&'a [u8]),
+}
+
+/// Encodes a `KvOp` into `out`:
+/// - `Put(k, v)` => `[1u8][k.len() as u32 LE][k][v]`
+/// - `Del(k)` => `[2u8][k]`
+#[total]
+pub fn encode_entry(op: &KvOp<'_>, out: &mut Vec<u8>) -> bool
+    ensures ok { result ≡ true → out.new ≡ out.old ++ specs.encode_entry_spec (specs.spec_op_of op.now) }
+    ensures err { result ≡ false → out.new ≡ out.old }
+{
+    match op {
+        KvOp::Put(key, val) => {
+            let klen = key.len();
+            if klen > (u32::MAX as usize) {
+                return false;
+            }
+            let mut hdr = [0u8; 5];
+            hdr[0] = 1u8;
+            encode_u32(&mut hdr, 1, klen as u32);
+            out.extend_from_bytes(&hdr);
+            out.extend_from_bytes(key);
+            out.extend_from_bytes(val);
+            true
+        }
+        KvOp::Del(key) => {
+            out.push(2u8);
+            out.extend_from_bytes(key);
+            true
+        }
+    }
+}
+
+/// Decodes a framed KV entry from `bytes`, returning `None` on invalid tag or truncated length.
+#[total]
+pub fn decode_entry<'a>(bytes: &'a [u8]) -> Option<KvOp<'a>>
+    ensures none_case { result ≡ None → specs.decode_entry_spec bytes.now ≡ None }
+    ensures some_case {
+        (op : _) → result ≡ Some op → specs.decode_entry_spec bytes.now ≡ Some (specs.spec_op_of op)
+    }
+{
+    if bytes.is_empty() {
+        return None;
+    }
+    let tag = bytes[0];
+    let rest = bytes.split_at(1).1;
+    if tag == 1u8 {
+        if rest.len() < 4 {
+            return None;
+        }
+        let klen = decode_u32(rest, 0) as usize;
+        let tail = rest.split_at(4).1;
+        if tail.len() < klen {
+            return None;
+        }
+        let (key, val) = tail.split_at(klen);
+        Some(KvOp::Put(key, val))
+    } else if tag == 2u8 {
+        Some(KvOp::Del(rest))
+    } else {
+        None
+    }
+}
+
+#[derive(Drop)]
+pub struct KvStore {
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Model for KvStore {
+    ghost Value = { List (List ℕ × List ℕ) };
+    ghost KvStore = { λ entries. entries };
+}
+
+impl KvStore {
+    #[total]
+    pub fn new() -> KvStore
+        ensures { result ≡ [] }
+    {
+        KvStore { entries: Vec::new() }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.entries.len()
+    }
+
+    #[total]
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]>
+        ensures none_case { result ≡ None → specs.eval_get key.now self.now ≡ None }
+        ensures some_case {
+            (v : _) → result ≡ Some v → specs.eval_get key.now self.now ≡ Some v.now
+        }
+    {
+        let mut i: usize = 0;
+        let n = self.entries.len();
+        'find: while i < n {
+            if self.entries[i].0.as_slice() == key {
+                return Some(self.entries[i].1.as_slice());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[total]
+    pub fn put(&mut self, key: &[u8], val: &[u8])
+        ensures { self.new ≡ specs.eval_put key.now val.now self.old }
+    {
+        let mut i: usize = 0;
+        let n = self.entries.len();
+        'scan: while i < n {
+            if self.entries[i].0.as_slice() == key {
+                let mut v = Vec::new();
+                v.extend_from_bytes(val);
+                self.entries[i].1 = v;
+                return;
+            }
+            i += 1;
+        }
+        let mut k = Vec::new();
+        k.extend_from_bytes(key);
+        let mut v = Vec::new();
+        v.extend_from_bytes(val);
+        self.entries.push((k, v));
+    }
+
+    #[total]
+    pub fn delete(&mut self, key: &[u8]) -> bool
+        ensures { self.new ≡ specs.eval_del key.now self.old }
+    {
+        let mut i: usize = 0;
+        let n = self.entries.len();
+        'scan: while i < n {
+            if self.entries[i].0.as_slice() == key {
+                let _removed = self.entries.remove(i);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[total]
+    pub fn apply_record(&mut self, rec: &[u8]) -> bool
+        ensures { self.new ≡ specs.eval_record rec.now self.old }
+    {
+        let Some(op) = decode_entry(rec) else {
+            return false;
+        };
+        match op {
+            KvOp::Put(k, v) => {
+                self.put(k, v);
+                true
+            }
+            KvOp::Del(k) => {
+                let _ = self.delete(k);
+                true
+            }
+        }
+    }
+
+    #[total]
+    pub fn replay_records(recs: &[Vec<u8>]) -> KvStore
+        ensures { result ≡ specs.eval_records recs.now [] }
+    {
+        let mut store = KvStore::new();
+        let mut i: usize = 0;
+        let n = recs.len();
+        'replay: while i < n {
+            let _ = store.apply_record(recs[i].as_slice());
+            i += 1;
+        }
+        store
+    }
+
+    #[total]
+    pub fn encode_snapshot(&self, out: &mut Vec<u8>) -> bool
+        ensures ok {
+            result ≡ true → out.new ≡ out.old ++ specs.encode_snapshot_bytes self.now
+        }
+    {
+        let mut i: usize = 0;
+        let n = self.entries.len();
+        'snap: while i < n {
+            let mut rec = Vec::new();
+            let op = KvOp::Put(self.entries[i].0.as_slice(), self.entries[i].1.as_slice());
+            if !encode_entry(&op, &mut rec) {
+                return false;
+            }
+            let Some(_written) = append_encoded(out, rec.as_slice()) else {
+                return false;
+            };
+            i += 1;
+        }
+        true
+    }
+
+    /// Returns a cloned copy of all `(key, val)` pairs sorted lexicographically by key.
+    #[total]
+    pub fn sorted_entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut i: usize = 0;
+        let n = self.entries.len();
+        while i < n {
+            let mut k = Vec::new();
+            k.extend_from_bytes(self.entries[i].0.as_slice());
+            let mut v = Vec::new();
+            v.extend_from_bytes(self.entries[i].1.as_slice());
+            out.push((k, v));
+            i += 1;
+        }
+        let m = out.len();
+        let mut a: usize = 0;
+        while a < m {
+            let mut min_idx = a;
+            let mut b = a + 1;
+            while b < m {
+                if out[b].0.as_slice() < out[min_idx].0.as_slice() {
+                    min_idx = b;
+                }
+                b += 1;
+            }
+            if min_idx != a {
+                out.as_mut_slice().swap(a, min_idx);
+            }
+            a += 1;
+        }
+        out
+    }
+}

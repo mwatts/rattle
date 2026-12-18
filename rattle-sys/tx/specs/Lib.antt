@@ -1,0 +1,106 @@
+-- Specifications for verified atomic multi-key WAL transactions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.rattle_kv.specs use
+    KvSpecOp, decode_entry_spec, encode_entry_spec, eval_op, eval_ops, op_del, op_put,
+    spec_op_of
+from Rattle.rattle_kv.types use KvOp
+pub from Rattle.rattle_sys.specs use
+    AreBytes, AreValidRecords, CrashOutcome, DiskState, IsPrefix, IsRecordPrefix, IsValidRecord,
+    WalDiskInvariant, encode_record_bytes, encode_wal, le32, of_le32, recover_wal,
+    recover_wal_fuel
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, length, ltb, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub spec_ops_of : List KvOp → List KvSpecOp
+spec_ops_of [] = []
+spec_ops_of (op ∷ rest) = spec_op_of op ∷ spec_ops_of rest
+
+abbrev pub encode_tx_ops : List KvSpecOp → List ℕ
+encode_tx_ops [] = []
+encode_tx_ops (op ∷ rest) =
+    let bs = encode_entry_spec op in
+    le32 (length bs) ++ bs ++ encode_tx_ops rest
+
+abbrev pub encode_tx_spec : List KvSpecOp → List ℕ
+encode_tx_spec ops = le32 (length ops) ++ encode_tx_ops ops
+
+abbrev pub decode_tx_ops : ℕ → List ℕ → Option (List KvSpecOp × List ℕ)
+decode_tx_ops zero bytes = Some ([], bytes)
+decode_tx_ops (suc k) bytes =
+    cond (ltb (length bytes) 4) None
+      (let olen = of_le32 (take 4 bytes) in
+       let after_len = drop 4 bytes in
+       cond (ltb (length after_len) olen) None
+         (elim (decode_entry_spec (take olen after_len)) [
+           | None ↦ None
+           | Some op ↦ elim (decode_tx_ops k (drop olen after_len)) [
+               | None ↦ None
+               | Some pair ↦ Some (op ∷ pair.0, pair.1)
+             ]
+         ]))
+
+abbrev pub decode_tx_spec : List ℕ → Option (List KvSpecOp)
+decode_tx_spec bytes =
+    cond (ltb (length bytes) 4) None
+      (let count = of_le32 (take 4 bytes) in
+       let rest = drop 4 bytes in
+       elim (decode_tx_ops count rest) [
+         | None ↦ None
+         | Some pair ↦ cond (eqb (length pair.1) 0) (Some pair.0) None
+       ])
+
+abbrev pub eval_tx_record : List ℕ → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_tx_record rec store = elim (decode_tx_spec rec) [
+  | None ↦ store
+  | Some ops ↦ eval_ops ops store
+]
+
+abbrev pub eval_tx_records : List (List ℕ) → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_tx_records [] store = store
+eval_tx_records (rec ∷ rest) store = eval_tx_records rest (eval_tx_record rec store)
+
+abbrev pub eval_tx_batches : List (List KvSpecOp) → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+eval_tx_batches [] store = store
+eval_tx_batches (tx ∷ rest) store = eval_tx_batches rest (eval_ops tx store)
+
+abbrev pub encode_tx_records : List (List KvSpecOp) → List (List ℕ)
+encode_tx_records [] = []
+encode_tx_records (tx ∷ rest) = encode_tx_spec tx ∷ encode_tx_records rest
+
+abbrev pub ValidTxOp : KvSpecOp → Type 0
+ValidTxOp (op_put key val) =
+    AreBytes key × AreBytes val × (length key < 2 ^ 32)
+    × (length (encode_entry_spec (op_put key val)) < 2 ^ 32)
+ValidTxOp (op_del key) =
+    AreBytes key × (length (encode_entry_spec (op_del key)) < 2 ^ 32)
+
+abbrev pub ValidTxOps : List KvSpecOp → Type 0
+ValidTxOps [] = Unit {0}
+ValidTxOps (op ∷ rest) = ValidTxOp op × ValidTxOps rest
+
+abbrev pub ValidTx : List KvSpecOp → Type 0
+ValidTx tx =
+    ValidTxOps tx
+    × (length tx < 2 ^ 32)
+    × (length (encode_tx_spec tx) < 2 ^ 32)
+
+abbrev pub ValidTxList : List (List KvSpecOp) → Type 0
+ValidTxList [] = Unit {0}
+ValidTxList (tx ∷ rest) = ValidTx tx × ValidTxList rest
+
+abbrev pub IsTxPrefix : List (List KvSpecOp) → List (List KvSpecOp) → Type 0
+IsTxPrefix pref whole = (rest : List (List KvSpecOp)) × (pref ++ rest ≡ whole)
+
+abbrev pub TxCrashAtomicityTheorem : Type 0
+TxCrashAtomicityTheorem =
+    (s : DiskState) (durable_txs pending_txs : List (List KvSpecOp)) (disk : List ℕ)
+    → ValidTxList durable_txs
+    → ValidTxList pending_txs
+    → WalDiskInvariant s (encode_tx_records durable_txs) (encode_tx_records pending_txs)
+    → CrashOutcome s disk
+    → (recovered_pending : List (List KvSpecOp))
+      × IsTxPrefix recovered_pending pending_txs
+      × (eval_tx_records (recover_wal disk) []
+         ≡ eval_tx_batches (durable_txs ++ recovered_pending) [])

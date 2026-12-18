@@ -1,0 +1,186 @@
+//! CLI driver for the verified crash-consistent embedded KV store.
+
+#![targets("x86_64-linux")]
+
+use rattle_kv::{KvOp, KvStore, encode_entry};
+use rattle_wal::Wal;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+
+#[unconfined]
+fn load_store(path: &str) -> Option<KvStore> {
+    let Ok(mut wal) = Wal::open_existing(path) else {
+        return None;
+    };
+    let Ok((records, _summary)) = wal.recover() else {
+        return None;
+    };
+    Some(KvStore::replay_records(records.as_slice()))
+}
+
+#[unconfined]
+fn run_put(path: &str, key: &[u8], val: &[u8]) -> u8 {
+    let mut entry = Vec::new();
+    let op = KvOp::Put(key, val);
+    if !encode_entry(&op, &mut entry) {
+        eprintln!("kv_cli: encode_entry failed");
+        return 1;
+    }
+    let Ok(mut wal) = Wal::open(path) else {
+        eprintln!("kv_cli: failed to open {}", path);
+        return 1;
+    };
+    if wal.append(entry.as_slice()).is_err() {
+        eprintln!("kv_cli: append failed");
+        return 1;
+    }
+    println!("ok");
+    0
+}
+
+#[unconfined]
+fn run_del(path: &str, key: &[u8]) -> u8 {
+    let mut entry = Vec::new();
+    let op = KvOp::Del(key);
+    if !encode_entry(&op, &mut entry) {
+        eprintln!("kv_cli: encode_entry failed");
+        return 1;
+    }
+    let Ok(mut wal) = Wal::open(path) else {
+        eprintln!("kv_cli: failed to open {}", path);
+        return 1;
+    };
+    if wal.append(entry.as_slice()).is_err() {
+        eprintln!("kv_cli: append failed");
+        return 1;
+    }
+    println!("ok");
+    0
+}
+
+#[unconfined]
+fn run_get(path: &str, key: &[u8]) -> u8 {
+    let Some(store) = load_store(path) else {
+        println!("NOT_FOUND");
+        return 0;
+    };
+    match store.get(key) {
+        Some(val) => match core::str::from_utf8(val) {
+            Ok(s) => println!("{}", s),
+            Err(_) => println!("<binary len={}>", val.len()),
+        },
+        None => println!("NOT_FOUND"),
+    }
+    0
+}
+
+#[unconfined]
+fn run_dump(path: &str) -> u8 {
+    let Some(store) = load_store(path) else {
+        return 0;
+    };
+    let pairs = store.sorted_entries();
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let k = core::str::from_utf8(pairs[i].0.as_slice());
+        let v = core::str::from_utf8(pairs[i].1.as_slice());
+        match (k, v) {
+            (Ok(ks), Ok(vs)) => println!("{}={}", ks, vs),
+            _ => println!("<binary klen={} vlen={}>", pairs[i].0.len(), pairs[i].1.len()),
+        }
+        i += 1;
+    }
+    0
+}
+
+#[unconfined]
+fn run_compact(path: &str) -> u8 {
+    let Some(store) = load_store(path) else {
+        return 0;
+    };
+    let mut snap = Vec::new();
+    if !store.encode_snapshot(&mut snap) {
+        eprintln!("kv_cli: encode_snapshot failed");
+        return 1;
+    }
+    let mut tmp_bytes = Vec::new();
+    tmp_bytes.extend_from_bytes(path.as_bytes());
+    tmp_bytes.extend_from_bytes(b".tmp");
+    let Ok(tmp_path) = core::str::from_utf8(tmp_bytes.as_slice()) else {
+        eprintln!("kv_cli: invalid tmp path");
+        return 1;
+    };
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let Ok(mut tmp_file) = opts.open(tmp_path) else {
+        eprintln!("kv_cli: failed to open tmp file");
+        return 1;
+    };
+    if tmp_file.write_all(snap.as_slice()).is_err() {
+        eprintln!("kv_cli: write tmp failed");
+        return 1;
+    }
+    if tmp_file.sync_data().is_err() {
+        eprintln!("kv_cli: sync tmp failed");
+        return 1;
+    }
+    drop(tmp_file);
+    if fs::rename(tmp_path, path).is_err() {
+        eprintln!("kv_cli: rename tmp failed");
+        return 1;
+    }
+    println!("compacted entries={} bytes={}", store.len(), snap.len());
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: kv_cli <put|del|get|compact|dump> <path> [key] [val]");
+        return 2;
+    };
+    let Some(path_bytes) = args.next_bytes() else {
+        eprintln!("kv_cli: missing <path>");
+        return 2;
+    };
+    let Ok(path) = core::str::from_utf8(path_bytes) else {
+        eprintln!("kv_cli: path must be valid UTF-8");
+        return 2;
+    };
+    if cmd == b"put" {
+        let Some(key) = args.next_bytes() else {
+            eprintln!("kv_cli: put requires <key>");
+            return 2;
+        };
+        let Some(val) = args.next_bytes() else {
+            eprintln!("kv_cli: put requires <val>");
+            return 2;
+        };
+        return run_put(path, key, val);
+    }
+    if cmd == b"del" {
+        let Some(key) = args.next_bytes() else {
+            eprintln!("kv_cli: del requires <key>");
+            return 2;
+        };
+        return run_del(path, key);
+    }
+    if cmd == b"get" {
+        let Some(key) = args.next_bytes() else {
+            eprintln!("kv_cli: get requires <key>");
+            return 2;
+        };
+        return run_get(path, key);
+    }
+    if cmd == b"compact" {
+        return run_compact(path);
+    }
+    if cmd == b"dump" {
+        return run_dump(path);
+    }
+    eprintln!("kv_cli: unknown command");
+    2
+}
