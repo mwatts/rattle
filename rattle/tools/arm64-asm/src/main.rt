@@ -1,0 +1,986 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone AArch64 32-bit assembler + direct static ELF64 (`EM_AARCH64 = 183`) emitter.
+//!
+//! Modes:
+//! - `--self-test --output <BIN>`: emits raw little-endian 32-bit encodings of every
+//!   supported AArch64 instruction for differential disassembly testing (`objdump`).
+//! - `<INPUT.rtb> --output <ELF>`: reads a `.rtb` (`mir_library::Bodies`) file and emits
+//!   a statically linked AArch64 Linux ELF64 executable directly without `as` or `ld`.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod elf64;
+mod encode;
+
+use base::ItemId;
+use elf64::Layout;
+use encode::{Assembler, Cond, Label, Reg, Target};
+use file_header::Header;
+use mir::{
+    BinaryOp, Body, Constant, Declaration, Function, FunctionRef, IntTy, Operand, Rvalue,
+    Statement, Term, Ty,
+};
+use mir_library::{Bodies, Declared, Defined};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+usage:
+  arm64_asm --self-test --output <OUT.bin>
+  arm64_asm <INPUT.rtb> --output <OUT.elf>";
+
+const SYS_WRITE: u64 = 64;
+const SYS_EXIT_GROUP: u64 = 94;
+
+#[derive(Drop)]
+struct Options {
+    self_test: bool,
+    input: Option<String>,
+    output: Option<String>,
+}
+
+#[derive(Drop)]
+struct RodataChunk {
+    id: ItemId,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let Ok(mut arguments) = std::env::try_args() else {
+        eprintln!("error: can't read the arguments as UTF-8");
+        return ExitCode::FAILURE;
+    };
+    arguments.next();
+    let args: Vec<String> = arguments.collect();
+
+    for arg in &args {
+        if arg.as_str() == "-h" || arg.as_str() == "--help" {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let options = match parse_args(&args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run(&options) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut self_test = false;
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--self-test" {
+            self_test = true;
+            i += 1;
+        } else if arg == "-o" || arg == "--output" {
+            if i + 1 >= args.len() {
+                return Err(format!("missing path after `{arg}`"));
+            }
+            if output.is_some() {
+                return Err("duplicate `--output` option".to_string());
+            }
+            output = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(path) = arg.strip_prefix("--output=") {
+            if path.is_empty() {
+                return Err("empty path in `--output=`".to_string());
+            }
+            if output.is_some() {
+                return Err("duplicate `--output` option".to_string());
+            }
+            output = Some(path.to_string());
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}`"));
+        } else if input.is_none() {
+            input = Some(arg.to_string());
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra argument `{arg}`"));
+        }
+    }
+
+    if output.is_none() {
+        return Err("missing `--output <path>`".to_string());
+    }
+    if self_test && input.is_some() {
+        return Err("`--self-test` does not take an input `.rtb` file".to_string());
+    }
+    if !self_test && input.is_none() {
+        return Err("missing input `.rtb` file".to_string());
+    }
+
+    Ok(Options {
+        self_test,
+        input,
+        output,
+    })
+}
+
+#[unconfined]
+fn run(options: &Options) -> Result<(), String> {
+    let Some(out_path) = &options.output else {
+        return Err("missing `--output <path>`".to_string());
+    };
+
+    if options.self_test {
+        let bin = build_self_test_bytes()?;
+        fs::write(out_path, &bin).map_err(|err| format!("can't write `{out_path}`: {err}"))?;
+        return Ok(());
+    }
+
+    let Some(in_path) = &options.input else {
+        return Err("missing input `.rtb` file".to_string());
+    };
+    let bodies = load_rtb(in_path)?;
+    let elf = compile_to_elf(&bodies)?;
+    fs::write(out_path, &elf).map_err(|err| format!("can't write `{out_path}`: {err}"))?;
+
+    let mut c_path = out_path.as_bytes().to_vec();
+    c_path.push(0);
+    let _ = std::os::linux::chmod(&c_path, 0o755);
+    Ok(())
+}
+
+fn build_self_test_bytes() -> Result<Vec<u8>, String> {
+    let mut asm = Assembler::new();
+    let l_start = asm.create_label();
+    let l_end = asm.create_label();
+
+    asm.define_label(l_start)?;
+
+    // Move wide (MOVZ / MOVK across all shifts)
+    asm.movz(Reg::X0, 0x1234, 0)?;
+    asm.movk(Reg::X0, 0x5678, 16)?;
+    asm.movk(Reg::X0, 0x9abc, 32)?;
+    asm.movk(Reg::X0, 0xdef0, 48)?;
+    asm.movz(Reg::X28, 0x42, 0)?;
+
+    // Data processing immediate
+    asm.add_imm(Reg::X1, Reg::X0, 0x123, false)?;
+    asm.add_imm(Reg::SP, Reg::SP, 0x10, true)?;
+    asm.sub_imm(Reg::X2, Reg::SP, 0x20, false)?;
+    asm.sub_imm(Reg::SP, Reg::X2, 0x3, true)?;
+    asm.cmp_imm(Reg::X1, 0x42, false)?;
+    asm.cmp_imm(Reg::SP, 0x1, true)?;
+    asm.mov_reg(Reg::X29, Reg::SP)?;
+    asm.mov_reg(Reg::X3, Reg::X4)?;
+
+    // Data processing register
+    asm.add_reg(Reg::X5, Reg::X1, Reg::X2);
+    asm.sub_reg(Reg::X6, Reg::X5, Reg::X3);
+    asm.cmp_reg(Reg::X6, Reg::X5);
+    asm.mul(Reg::X7, Reg::X5, Reg::X6);
+    asm.udiv(Reg::X8, Reg::X7, Reg::X5);
+    asm.sdiv(Reg::X9, Reg::X7, Reg::X6);
+    asm.and_reg(Reg::X10, Reg::X8, Reg::X9);
+    asm.orr_reg(Reg::X11, Reg::X8, Reg::X9)?;
+    asm.eor_reg(Reg::X12, Reg::X10, Reg::X11);
+    asm.lsl_reg(Reg::X13, Reg::X12, Reg::X1);
+    asm.lsr_reg(Reg::X14, Reg::X13, Reg::X2);
+    asm.asr_reg(Reg::X15, Reg::X14, Reg::X3);
+
+    // Load / Store unsigned offset (64/32/16/8-bit)
+    asm.str64(Reg::X0, Reg::SP, 16)?;
+    asm.ldr64(Reg::X1, Reg::SP, 16)?;
+    asm.str32(Reg::X2, Reg::X1, 12)?;
+    asm.ldr32(Reg::X3, Reg::X1, 12)?;
+    asm.strh16(Reg::X4, Reg::X1, 6)?;
+    asm.ldrh16(Reg::X5, Reg::X1, 6)?;
+    asm.strb8(Reg::X6, Reg::X1, 3)?;
+    asm.ldrb8(Reg::X7, Reg::X1, 3)?;
+
+    // Load / Store pair (STP/LDP pre/post/offset)
+    asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+    asm.stp_off(Reg::X19, Reg::X20, Reg::X29, 16)?;
+    asm.ldp_off(Reg::X19, Reg::X20, Reg::X29, 16)?;
+    asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+
+    // PC-relative & syscalls
+    asm.adr(Reg::X16, Target::Code(l_start));
+    asm.adrp(Reg::X17, Target::Absolute(0x1_2000));
+    asm.add_lo12(Reg::X17, Target::Absolute(0x1_2340));
+    asm.svc(0);
+    asm.svc(0x2a);
+
+    // Branches & calls across all 15 Cond variants
+    asm.b(l_end);
+    asm.bl(l_start);
+    asm.b_cond(Cond::EQ, l_end);
+    asm.b_cond(Cond::NE, l_end);
+    asm.b_cond(Cond::CS, l_end);
+    asm.b_cond(Cond::CC, l_end);
+    asm.b_cond(Cond::MI, l_end);
+    asm.b_cond(Cond::PL, l_end);
+    asm.b_cond(Cond::VS, l_end);
+    asm.b_cond(Cond::VC, l_end);
+    asm.b_cond(Cond::HI, l_end);
+    asm.b_cond(Cond::LS, l_end);
+    asm.b_cond(Cond::GE, l_end);
+    asm.b_cond(Cond::LT, l_end);
+    asm.b_cond(Cond::GT, l_end);
+    asm.b_cond(Cond::LE, l_end);
+    asm.b_cond(Cond::AL, l_end);
+    asm.blr(Reg::X16);
+    asm.ret(Reg::X30);
+
+    asm.define_label(l_end)?;
+    asm.finish(0, &[])
+}
+
+#[unconfined]
+fn load_rtb(path: &str) -> Result<Bodies, String> {
+    let raw = fs::read(path).map_err(|err| format!("can't read `{path}`: {err}"))?;
+    let Some((header, _)) = Header::split(&raw) else {
+        return Err(damaged(path));
+    };
+    if header.kind != b"bodies" {
+        let kind = String::from_utf8_lossy(header.kind);
+        return Err(format!("{path}: expected `.rtb` (`bodies`), got `{kind}`"));
+    }
+
+    let bytes = match mir_library::without_directory(&raw) {
+        Some(len) => raw.get(..len).ok_or_else(|| damaged(path))?,
+        None => raw.as_slice(),
+    };
+
+    let (_, rest) = Header::split(bytes).ok_or_else(|| damaged(path))?;
+    let (_, rest) = file_header::split_versions(rest).ok_or_else(|| damaged(path))?;
+    let (_, rest) = codegen::split_limits(rest).ok_or_else(|| damaged(path))?;
+    encoding::from_bytes(rest).map_err(|_| damaged(path))
+}
+
+fn damaged(path: &str) -> String {
+    format!("{path}: damaged, or not a valid `.rtb` file")
+}
+
+fn compile_to_elf(bodies: &Bodies) -> Result<Vec<u8>, String> {
+    let (rodata_chunks, rodata_bytes) = collect_rodata(bodies.declarations())?;
+    let mut rodata_index: HashMap<ItemId, usize> = HashMap::new();
+    for (idx, chunk) in rodata_chunks.iter().enumerate() {
+        rodata_index.insert(chunk.id, idx);
+    }
+
+    let mut by_id: HashMap<ItemId, &Defined> = HashMap::new();
+    for def in bodies.functions() {
+        by_id.insert(def.id, def);
+    }
+
+    let main_def = find_main(bodies.functions())?;
+    let reachable_ids = collect_reachable_functions(main_def.id, &by_id)?;
+
+    let mut asm = Assembler::new();
+    let mut fn_labels: HashMap<ItemId, Label> = HashMap::new();
+    for id in &reachable_ids {
+        fn_labels.insert(*id, asm.create_label());
+    }
+
+    let Some(main_label) = fn_labels.get(&main_def.id).copied() else {
+        return Err("internal error: missing label for `main`".to_string());
+    };
+
+    // Freestanding `_start` at offset 0 of `.text`: calls `main`, masks u8 return, exits.
+    asm.bl(main_label);
+    asm.movz(Reg::X9, 0xff, 0)?;
+    asm.and_reg(Reg::X0, Reg::X0, Reg::X9);
+    asm.mov_imm64(Reg::X8, SYS_EXIT_GROUP)?;
+    asm.svc(0);
+
+    for id in &reachable_ids {
+        let Some(def) = by_id.get(id) else {
+            return Err(format!(
+                "missing definition for reachable function 0x{:016x}",
+                id.to_bits()
+            ));
+        };
+        let Some(label) = fn_labels.get(id).copied() else {
+            return Err("internal error: missing function label".to_string());
+        };
+        lower_function(def, label, &rodata_index, &fn_labels, &mut asm)?;
+    }
+
+    let layout = Layout::compute(asm.pos(), !rodata_bytes.is_empty());
+    let mut rodata_vaddrs = Vec::with_capacity(rodata_chunks.len());
+    for chunk in &rodata_chunks {
+        rodata_vaddrs.push(layout.rodata_vaddr + (chunk.offset as u64));
+    }
+
+    let text_bytes = asm.finish(layout.text_vaddr, &rodata_vaddrs)?;
+    Ok(elf64::build_executable(&text_bytes, &rodata_bytes, 0))
+}
+
+fn collect_rodata(declarations: &[Declared]) -> Result<(Vec<RodataChunk>, Vec<u8>), String> {
+    let mut chunks = Vec::new();
+    let mut raw = Vec::new();
+    for decl in declarations {
+        let Declaration::Static(st) = decl.declaration.get() else {
+            continue;
+        };
+        let terms: Vec<Term<'_>> = st.terms.clone().collect();
+        let Ty::Term(term_idx) = st.ty else {
+            continue;
+        };
+        let Some(Term::FixedArray(Ty::Int(IntTy::U8), expected_len)) = terms.get(term_idx as usize)
+        else {
+            continue;
+        };
+        let bytes = extract_byte_array(&st.initial, *expected_len)?;
+        let offset = raw.len();
+        raw.extend_from_slice(&bytes);
+        chunks.push(RodataChunk {
+            id: st.id,
+            offset,
+            bytes,
+        });
+    }
+    Ok((chunks, raw))
+}
+
+fn extract_byte_array(constant: &Constant<'_>, expected_len: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    match constant {
+        Constant::Aggregate(_, _, fields) => {
+            if let Some(raw_bytes) = fields.as_bytes() {
+                bytes.extend_from_slice(raw_bytes);
+            } else {
+                for item in fields.clone() {
+                    match item {
+                        Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                            bytes.push(bits as u8);
+                        }
+                        _ => {
+                            return Err(
+                                "unsupported non-u8 element inside static byte-array literal"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Constant::Repeat(_, count, element) => match element.get() {
+            Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                let mut n = 0;
+                while n < *count {
+                    bytes.push(bits as u8);
+                    n += 1;
+                }
+            }
+            _ => {
+                return Err(
+                    "unsupported non-u8 repeat element in static byte-array literal".to_string(),
+                );
+            }
+        },
+        _ => {
+            return Err("unsupported static initializer for `[u8; N]` literal".to_string());
+        }
+    }
+
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "static byte-array length mismatch: expected {expected_len}, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn find_main(functions: &[Defined]) -> Result<&Defined, String> {
+    let mut found: Option<&Defined> = None;
+    for def in functions {
+        let name = def.name.as_str();
+        let is_top_main = if name == "main" {
+            true
+        } else if let Some(prefix) = name.strip_suffix("::main") {
+            !prefix.contains("::")
+        } else {
+            false
+        };
+        if is_top_main {
+            if found.is_some() {
+                return Err(format!(
+                    "multiple top-level `main` functions found (including `{name}`)"
+                ));
+            }
+            found = Some(def);
+        }
+    }
+    found.ok_or_else(|| "no `main` function found in `.rtb`".to_string())
+}
+
+fn collect_reachable_functions(
+    main_id: ItemId,
+    by_id: &HashMap<ItemId, &Defined>,
+) -> Result<Vec<ItemId>, String> {
+    let enter_main_id = ItemId::root("std").child("rt").child("enter_main");
+    let leave_main_id = ItemId::root("std").child("rt").child("leave_main");
+    let write_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("write");
+    let exit_group_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("exit_group");
+
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![main_id];
+
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(def) = by_id.get(&id) else {
+            return Err(format!(
+                "unsupported external call target 0x{:016x}",
+                id.to_bits()
+            ));
+        };
+        let Some(source) = &def.source else {
+            return Err(format!(
+                "function `{}` has no MIR body in `.rtb`",
+                def.name.as_str()
+            ));
+        };
+        order.push(id);
+
+        let f = source.function.get();
+        let mut called = Vec::new();
+        scan_body_calls(f.body.clone(), &mut called);
+        for callee in called {
+            if callee == enter_main_id
+                || callee == leave_main_id
+                || callee == write_id
+                || callee == exit_group_id
+            {
+                continue;
+            }
+            if !seen.contains(&callee) {
+                stack.push(callee);
+            }
+        }
+    }
+
+    Ok(order)
+}
+
+fn scan_body_calls(body: Body<'_>, out: &mut Vec<ItemId>) {
+    for stmt in body {
+        match stmt {
+            Statement::Call(_, FunctionRef::Function(id, _), _) => {
+                out.push(id);
+            }
+            Statement::Block(inner)
+            | Statement::Loop(inner)
+            | Statement::WithStorage(_, _, inner)
+            | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_body_calls(inner, out);
+            }
+            Statement::Cond(_, then_b, else_b) => {
+                scan_body_calls(then_b, out);
+                scan_body_calls(else_b, out);
+            }
+            Statement::Switch(_, arms, default_b) => {
+                for arm in arms {
+                    scan_body_calls(arm.body, out);
+                }
+                scan_body_calls(default_b, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lower_function(
+    def: &Defined,
+    label: Label,
+    rodata_index: &HashMap<ItemId, usize>,
+    fn_labels: &HashMap<ItemId, Label>,
+    asm: &mut Assembler,
+) -> Result<(), String> {
+    let Some(source) = &def.source else {
+        return Err(format!(
+            "function `{}` has no MIR body",
+            def.name.as_str()
+        ));
+    };
+    let f = source.function.get();
+    let param_count = f.parameters.len();
+    if param_count > 8 {
+        return Err(format!(
+            "function `{}` takes {param_count} parameters (max 8 supported)",
+            def.name.as_str()
+        ));
+    }
+    let total_locals = param_count + f.variables.len();
+    let frame_size = elf64::align_up(total_locals * 16, 16) as u32;
+
+    asm.define_label(label)?;
+    asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+    asm.mov_reg(Reg::X29, Reg::SP)?;
+    emit_adjust_sp(asm, frame_size, false)?;
+
+    let mut p = 0;
+    while p < param_count {
+        let reg = Reg::gpr(p as u32)?;
+        emit_store_slot_word(asm, reg, p as u32, 0)?;
+        p += 1;
+    }
+
+    let terms: Vec<Term<'_>> = f.generics.terms.clone().collect();
+    let mut exit_targets: Vec<Label> = Vec::new();
+    lower_body(
+        f.body.clone(),
+        &f,
+        &terms,
+        frame_size,
+        rodata_index,
+        fn_labels,
+        &mut exit_targets,
+        asm,
+    )
+}
+
+fn lower_body<'a>(
+    body: Body<'a>,
+    func: &Function<'a>,
+    terms: &[Term<'a>],
+    frame_size: u32,
+    rodata_index: &HashMap<ItemId, usize>,
+    fn_labels: &HashMap<ItemId, Label>,
+    exit_targets: &mut Vec<Label>,
+    asm: &mut Assembler,
+) -> Result<(), String> {
+    let enter_main_id = ItemId::root("std").child("rt").child("enter_main");
+    let leave_main_id = ItemId::root("std").child("rt").child("leave_main");
+    let write_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("write");
+    let exit_group_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("exit_group");
+
+    for stmt in body {
+        match stmt {
+            Statement::Block(inner) => {
+                let end_label = asm.create_label();
+                exit_targets.push(end_label);
+                lower_body(
+                    inner,
+                    func,
+                    terms,
+                    frame_size,
+                    rodata_index,
+                    fn_labels,
+                    exit_targets,
+                    asm,
+                )?;
+                exit_targets.pop();
+                asm.define_label(end_label)?;
+            }
+            Statement::Loop(inner) => {
+                let start_label = asm.create_label();
+                asm.define_label(start_label)?;
+                exit_targets.push(start_label);
+                lower_body(
+                    inner,
+                    func,
+                    terms,
+                    frame_size,
+                    rodata_index,
+                    fn_labels,
+                    exit_targets,
+                    asm,
+                )?;
+                exit_targets.pop();
+                asm.b(start_label);
+            }
+            Statement::Exit(depth) => {
+                let idx_from_top = depth as usize;
+                if idx_from_top >= exit_targets.len() {
+                    return Err(format!("invalid `exit {depth}` depth"));
+                }
+                let target = exit_targets[exit_targets.len() - 1 - idx_from_top];
+                asm.b(target);
+            }
+            Statement::Cond(cond_op, then_body, else_body) => {
+                emit_load_operand(asm, cond_op, Reg::X9)?;
+                asm.cmp_imm(Reg::X9, 0, false)?;
+                let else_label = asm.create_label();
+                asm.b_cond(Cond::EQ, else_label);
+                lower_body(
+                    then_body,
+                    func,
+                    terms,
+                    frame_size,
+                    rodata_index,
+                    fn_labels,
+                    exit_targets,
+                    asm,
+                )?;
+                if !else_body.is_empty() {
+                    let end_label = asm.create_label();
+                    asm.b(end_label);
+                    asm.define_label(else_label)?;
+                    lower_body(
+                        else_body,
+                        func,
+                        terms,
+                        frame_size,
+                        rodata_index,
+                        fn_labels,
+                        exit_targets,
+                        asm,
+                    )?;
+                    asm.define_label(end_label)?;
+                } else {
+                    asm.define_label(else_label)?;
+                }
+            }
+            Statement::Assign(local, rvalue) => {
+                lower_assign(local, &rvalue, terms, rodata_index, asm)?;
+            }
+            Statement::Call(local, func_ref, args) => {
+                let FunctionRef::Function(callee, _) = func_ref else {
+                    return Err("unsupported indirect or method call".to_string());
+                };
+                let arg_list: Vec<Operand> = args.collect();
+                if callee == enter_main_id {
+                    asm.movz(Reg::X9, 0, 0)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0)?;
+                } else if callee == leave_main_id {
+                    if arg_list.len() != 1 {
+                        return Err("expected 1 argument to `std::rt::leave_main`".to_string());
+                    }
+                    emit_load_operand(asm, arg_list[0], Reg::X9)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0)?;
+                } else if callee == write_id {
+                    if arg_list.len() != 2 {
+                        return Err("expected 2 arguments to `std::os::linux::write`".to_string());
+                    }
+                    emit_load_operand(asm, arg_list[0], Reg::X0)?;
+                    let Operand::Copy(slice_local) = arg_list[1] else {
+                        return Err("`write` slice must be a local fat pointer".to_string());
+                    };
+                    emit_load_slot_word(asm, Reg::X1, slice_local, 0)?;
+                    emit_load_slot_word(asm, Reg::X2, slice_local, 8)?;
+                    asm.mov_imm64(Reg::X8, SYS_WRITE)?;
+                    asm.svc(0);
+                    emit_store_slot_word(asm, Reg::X0, local, 0)?;
+                } else if callee == exit_group_id {
+                    if arg_list.len() != 1 {
+                        return Err(
+                            "expected 1 argument to `std::os::linux::exit_group`".to_string()
+                        );
+                    }
+                    emit_load_operand(asm, arg_list[0], Reg::X0)?;
+                    asm.movz(Reg::X9, 0xff, 0)?;
+                    asm.and_reg(Reg::X0, Reg::X0, Reg::X9);
+                    asm.mov_imm64(Reg::X8, SYS_EXIT_GROUP)?;
+                    asm.svc(0);
+                } else if let Some(target_label) = fn_labels.get(&callee).copied() {
+                    if arg_list.len() > 8 {
+                        return Err(format!(
+                            "call to 0x{:016x} has {} arguments (max 8 supported)",
+                            callee.to_bits(),
+                            arg_list.len()
+                        ));
+                    }
+                    let mut i = 0;
+                    while i < arg_list.len() {
+                        let arg_reg = Reg::gpr(i as u32)?;
+                        emit_load_operand(asm, arg_list[i], arg_reg)?;
+                        i += 1;
+                    }
+                    asm.bl(target_label);
+                    emit_store_slot_word(asm, Reg::X0, local, 0)?;
+                } else {
+                    return Err(format!(
+                        "unsupported call target `0x{:016x}`",
+                        callee.to_bits()
+                    ));
+                }
+            }
+            Statement::Return(op) => {
+                emit_load_operand(asm, op, Reg::X0)?;
+                emit_adjust_sp(asm, frame_size, true)?;
+                asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+                asm.ret(Reg::X30);
+            }
+            Statement::Unreachable | Statement::Abort(_) => {
+                asm.movz(Reg::X0, 1, 0)?;
+                asm.mov_imm64(Reg::X8, SYS_EXIT_GROUP)?;
+                asm.svc(0);
+            }
+            other => {
+                return Err(format!("unsupported MIR statement `{other:?}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_assign<'a>(
+    local: u32,
+    rvalue: &Rvalue<'a>,
+    terms: &[Term<'a>],
+    rodata_index: &HashMap<ItemId, usize>,
+    asm: &mut Assembler,
+) -> Result<(), String> {
+    match rvalue {
+        Rvalue::Operand(op) => {
+            emit_load_operand(asm, *op, Reg::X9)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::StaticPointer(id) => {
+            let Some(idx) = rodata_index.get(id).copied() else {
+                return Err(format!(
+                    "missing `.rodata` entry for static 0x{:016x}",
+                    id.to_bits()
+                ));
+            };
+            asm.adrp(Reg::X9, Target::Rodata(idx));
+            asm.add_lo12(Reg::X9, Target::Rodata(idx));
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::AddressOf(place) => {
+            if place.projections.len() != 0 {
+                return Err("unsupported non-empty projections in `AddressOf`".to_string());
+            }
+            emit_load_operand(asm, place.pointer, Reg::X9)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::ConstValue(term_idx) => {
+            let Some(Term::Const(n)) = terms.get(*term_idx as usize) else {
+                return Err(format!("unsupported non-constant term {term_idx}"));
+            };
+            asm.mov_imm64(Reg::X9, *n)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::Construct(_, _, fields) => {
+            let parts: Vec<Operand> = fields.clone().collect();
+            if parts.len() != 2 {
+                return Err(format!(
+                    "unsupported `Construct` with {} fields (expected 2)",
+                    parts.len()
+                ));
+            }
+            emit_load_operand(asm, parts[0], Reg::X9)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)?;
+            emit_load_operand(asm, parts[1], Reg::X10)?;
+            emit_store_slot_word(asm, Reg::X10, local, 8)
+        }
+        Rvalue::Cast(_, to_ty, op)
+        | Rvalue::TruncatingCast(_, to_ty, op)
+        | Rvalue::BitCast(_, to_ty, op) => {
+            emit_load_operand(asm, *op, Reg::X9)?;
+            emit_mask_ty(asm, Reg::X9, *to_ty)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::Binary(op, ty, lhs, rhs) => {
+            emit_load_operand(asm, *lhs, Reg::X9)?;
+            emit_load_operand(asm, *rhs, Reg::X10)?;
+            lower_binary(*op, *ty, asm)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        _ => Err(format!("unsupported MIR rvalue `{rvalue:?}`")),
+    }
+}
+
+fn lower_binary(op: BinaryOp, ty: Ty, asm: &mut Assembler) -> Result<(), String> {
+    let signed = is_signed_ty(ty);
+    match op {
+        BinaryOp::Add(_) => asm.add_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Sub(_) => asm.sub_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Mul(_) => asm.mul(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Div(_) => {
+            if signed {
+                asm.sdiv(Reg::X9, Reg::X9, Reg::X10);
+            } else {
+                asm.udiv(Reg::X9, Reg::X9, Reg::X10);
+            }
+        }
+        BinaryOp::Rem(_) => {
+            if signed {
+                asm.sdiv(Reg::X11, Reg::X9, Reg::X10);
+            } else {
+                asm.udiv(Reg::X11, Reg::X9, Reg::X10);
+            }
+            asm.mul(Reg::X11, Reg::X11, Reg::X10);
+            asm.sub_reg(Reg::X9, Reg::X9, Reg::X11);
+        }
+        BinaryOp::BitAnd => asm.and_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::BitOr => asm.orr_reg(Reg::X9, Reg::X9, Reg::X10)?,
+        BinaryOp::BitXor => asm.eor_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Shl(_) => asm.lsl_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Shr(_) => {
+            if signed {
+                asm.asr_reg(Reg::X9, Reg::X9, Reg::X10);
+            } else {
+                asm.lsr_reg(Reg::X9, Reg::X9, Reg::X10);
+            }
+        }
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let cond = match op {
+                BinaryOp::Eq => Cond::EQ,
+                BinaryOp::Ne => Cond::NE,
+                BinaryOp::Lt => {
+                    if signed {
+                        Cond::LT
+                    } else {
+                        Cond::CC
+                    }
+                }
+                BinaryOp::Le => {
+                    if signed {
+                        Cond::LE
+                    } else {
+                        Cond::LS
+                    }
+                }
+                BinaryOp::Gt => {
+                    if signed {
+                        Cond::GT
+                    } else {
+                        Cond::HI
+                    }
+                }
+                BinaryOp::Ge => {
+                    if signed {
+                        Cond::GE
+                    } else {
+                        Cond::CS
+                    }
+                }
+                _ => return Err("unreachable comparison".to_string()),
+            };
+            asm.cmp_reg(Reg::X9, Reg::X10);
+            let true_lbl = asm.create_label();
+            let done_lbl = asm.create_label();
+            asm.b_cond(cond, true_lbl);
+            asm.movz(Reg::X9, 0, 0)?;
+            asm.b(done_lbl);
+            asm.define_label(true_lbl)?;
+            asm.movz(Reg::X9, 1, 0)?;
+            asm.define_label(done_lbl)?;
+        }
+        _ => return Err(format!("unsupported binary operator `{op:?}`")),
+    }
+    Ok(())
+}
+
+fn is_signed_ty(ty: Ty) -> bool {
+    match ty {
+        Ty::Isize => true,
+        Ty::Int(int_ty) => int_ty.is_signed(),
+        _ => false,
+    }
+}
+
+fn emit_mask_ty(asm: &mut Assembler, reg: Reg, ty: Ty) -> Result<(), String> {
+    match ty {
+        Ty::Bool => {
+            asm.movz(Reg::X10, 1, 0)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        Ty::Int(IntTy::U8) => {
+            asm.movz(Reg::X10, 0xff, 0)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        Ty::Int(IntTy::U16) => {
+            asm.movz(Reg::X10, 0xffff, 0)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        Ty::Int(IntTy::U32) => {
+            asm.mov_imm64(Reg::X10, 0xffff_ffff)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn emit_load_operand(asm: &mut Assembler, op: Operand, dst: Reg) -> Result<(), String> {
+    match op {
+        Operand::Copy(local) => emit_load_slot_word(asm, dst, local, 0),
+        Operand::Constant(Ty::Unit, _) => asm.movz(dst, 0, 0),
+        Operand::Constant(_, bits) => asm.mov_imm64(dst, bits),
+        Operand::WideConstant(_, bits) => asm.mov_imm64(dst, bits as u64),
+    }
+}
+
+fn emit_load_slot_word(
+    asm: &mut Assembler,
+    dst: Reg,
+    local: u32,
+    word_byte_off: u32,
+) -> Result<(), String> {
+    let off = local * 16 + word_byte_off;
+    if off <= 32760 {
+        return asm.ldr64(dst, Reg::SP, off);
+    }
+    asm.mov_imm64(Reg::X11, off as u64)?;
+    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.ldr64(dst, Reg::X11, 0)
+}
+
+fn emit_store_slot_word(
+    asm: &mut Assembler,
+    src: Reg,
+    local: u32,
+    word_byte_off: u32,
+) -> Result<(), String> {
+    let off = local * 16 + word_byte_off;
+    if off <= 32760 {
+        return asm.str64(src, Reg::SP, off);
+    }
+    asm.mov_imm64(Reg::X11, off as u64)?;
+    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.str64(src, Reg::X11, 0)
+}
+
+fn emit_adjust_sp(asm: &mut Assembler, frame_size: u32, add: bool) -> Result<(), String> {
+    if frame_size == 0 {
+        return Ok(());
+    }
+    if frame_size <= 0xfff {
+        return if add {
+            asm.add_imm(Reg::SP, Reg::SP, frame_size as u16, false)
+        } else {
+            asm.sub_imm(Reg::SP, Reg::SP, frame_size as u16, false)
+        };
+    }
+    asm.mov_imm64(Reg::X11, frame_size as u64)?;
+    if add {
+        asm.add_reg(Reg::SP, Reg::SP, Reg::X11);
+    } else {
+        asm.sub_reg(Reg::SP, Reg::SP, Reg::X11);
+    }
+    Ok(())
+}

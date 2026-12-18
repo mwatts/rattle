@@ -1,0 +1,41 @@
+//! Verified pure CRC32C (Castagnoli, polynomial 0x82F63B78).
+
+pub const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+pub fn crc32c_step_bit(c: u32) -> u32
+    ensures { result ≡ specs.crc32c_bit c }
+{
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+pub fn crc32c_byte(crc: u32, byte: u8) -> u32
+    ensures { result ≡ specs.crc32c_update_byte crc byte }
+{
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+pub fn crc32c_update(crc: u32, data: &[u8]) -> u32
+    ensures { result ≡ specs.crc32c_fold crc data.now }
+{
+    let mut acc = crc;
+    for &b in data {
+        acc = crc32c_byte(acc, b);
+    }
+    acc
+}
+
+pub fn crc32c(data: &[u8]) -> u32
+    ensures { result ≡ specs.crc32c_bytes data.now }
+{
+    crc32c_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}

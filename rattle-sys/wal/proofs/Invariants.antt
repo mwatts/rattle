@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.rattle_wal.crate.given use recover_log-given
+from Rattle.rattle_wal.specs use AreValidRecords, encode_wal, recover_wal
+from RattleGenerated.Prelude use drop, length, take, ◌++◌, ◌≡◌
+
+abbrev pub recover_log {𝓁} : recover_log-given {𝓁, _}
+recover_log = record {
+  scan = λ now.
+      (now.valid_bytes + length now.rest.now ≡ length now.args.buf.now)
+      × (now.rest.now ≡ drop now.valid_bytes now.args.buf.now)
+      × (now.records ++ recover_wal now.rest.now ≡ recover_wal now.args.buf.now)
+      × (encode_wal now.records ≡ take now.valid_bytes now.args.buf.now)
+      × AreValidRecords now.records;
+  scan-measure = λ now. length now.rest;
+}

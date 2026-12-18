@@ -1,0 +1,129 @@
+//! Fixed-capacity index-addressed 4 KiB page pool with verified free-list invariants.
+
+use core::marker::Model;
+
+ghost { from native.List use get_elem?, get_or, set };
+
+pub const PAGE_SIZE: usize = 4096;
+
+#[derive(Drop)]
+pub struct PagePool {
+    pages: Vec<[u8; 4096]>,
+    free: Vec<usize>,
+    allocated: Vec<bool>,
+    ghost same_len: { length allocated ≡ length pages },
+    ghost free_bounds: { (i : ℕ) → i < length free → get_or free i 0 < length pages },
+    ghost free_distinct: {
+        (i j : ℕ) → i < length free → j < length free → i ≢ j → get_or free i 0 ≢ get_or free j 0
+    },
+    ghost free_unallocated: {
+        (i : ℕ) → i < length free → get_elem? allocated (get_or free i 0) ≡ Some false
+    },
+    ghost conservation: { specs.count_true allocated + length free ≡ length pages },
+}
+
+impl Model for PagePool {
+    ghost Value = { specs.PoolModel };
+    ghost PagePool = {
+        λ pages free allocated. record { pages = pages; free = free; allocated = allocated }
+    };
+}
+
+impl PagePool {
+    pub fn new(cap: usize) -> PagePool
+        ensures { (length result.pages ≡ cap) × (length result.free ≡ cap) × (length result.allocated ≡ cap) }
+    {
+        let mut pages = Vec::with_capacity(cap);
+        let mut free = Vec::with_capacity(cap);
+        let mut allocated = Vec::with_capacity(cap);
+        let mut i: usize = 0;
+        while i < cap {
+            pages.push([0u8; 4096]);
+            allocated.push(false);
+            free.push(cap - 1 - i);
+            i += 1;
+        }
+        PagePool { pages, free, allocated }
+    }
+
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ length self.now.pages }
+    {
+        self.pages.len()
+    }
+
+    pub fn available(&self) -> usize
+        ensures { result ≡ length self.now.free }
+    {
+        self.free.len()
+    }
+
+    pub fn is_allocated(&self, id: usize) -> bool
+        ensures {
+            (result ≡ true → get_elem? self.now.allocated id ≡ Some true)
+            × (result ≡ false → get_elem? self.now.allocated id ≢ Some true)
+        }
+    {
+        if id >= self.allocated.len() {
+            return false;
+        }
+        self.allocated[id]
+    }
+
+    pub fn alloc(&mut self) -> Option<usize>
+        ensures empty { result ≡ None → (length self.old.free ≡ 0) × (self.new ≡ self.old) }
+        ensures ok {
+            (id : ℕ) → result ≡ Some id
+            → (id < length self.old.pages)
+              × (get_elem? self.old.allocated id ≡ Some false)
+              × (self.new.allocated ≡ set self.old.allocated id true)
+              × (self.new.pages ≡ self.old.pages)
+              × (self.old.free ≡ self.new.free ++ [ id ])
+        }
+    {
+        let id = self.free.pop()?;
+        self.allocated[id] = true;
+        Some(id)
+    }
+
+    pub fn free_page(&mut self, id: usize) -> bool
+        ensures ignored { result ≡ false → self.new ≡ self.old }
+        ensures freed {
+            result ≡ true
+            → (id < length self.old.pages)
+              × (get_elem? self.old.allocated id ≡ Some true)
+              × (self.new.allocated ≡ set self.old.allocated id false)
+              × (self.new.pages ≡ self.old.pages)
+              × (self.new.free ≡ self.old.free ++ [ id ])
+        }
+    {
+        if id >= self.allocated.len() {
+            return false;
+        }
+        if !self.allocated[id] {
+            return false;
+        }
+        self.allocated[id] = false;
+        self.free.push(id);
+        true
+    }
+
+    pub fn page(&self, id: usize) -> &[u8; 4096]
+        requires { (id < length self.now.pages) × (get_elem? self.now.allocated id ≡ Some true) }
+        ensures { get_elem? self.now.pages id ≡ Some result.now }
+    {
+        &self.pages[id]
+    }
+
+    pub fn page_mut(&mut self, id: usize) -> &mut [u8; 4096]
+        requires { (id < length self.old.pages) × (get_elem? self.old.allocated id ≡ Some true) }
+        ensures before { get_elem? self.old.pages id ≡ Some result.old }
+        ensures after {
+            (self.new.pages ≡ set self.old.pages id result.new)
+            × (self.new.free ≡ self.old.free)
+            × (self.new.allocated ≡ self.old.allocated)
+        }
+    {
+        &mut self.pages[id]
+    }
+}

@@ -1,0 +1,11 @@
+-- Specifications for rattle_wal, layered on rattle_sys.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.rattle_sys.specs use
+    AreValidRecords, IsValidRecord, decode_record_spec, encode_record_bytes, encode_wal,
+    recover_wal, recover_wal_fuel
+from std.List use List
+
+pub record RecoveredModel : Type 0 where
+  pub records : List (List ℕ)
+  pub valid_bytes : ℕ

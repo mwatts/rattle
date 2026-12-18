@@ -1,0 +1,168 @@
+-- Crash-consistent append-only disk state machine layered on Rattle.std.specs.System.Files / List Exchange.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rattle_sys.specs.Records use decode_record_spec, encode_record_bytes
+from Rattle.std.specs.System.Files use Stage, misused, open_as, stage_of
+from Rattle.std.specs.System.Fs.Clauses use IsWrite
+from Rattle.std.specs.System.Fs.Control use IsDataSync, IsSync, IsWriteAt
+from Rattle.std.specs.System.Io use bytes_written, count_of
+from RattleDenotation.Platform use Exchange
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Abstract disk model separating durable (flushed) and pending (unflushed) bytes.
+pub record DiskState : Type 0 where
+  pub durable : List ℕ
+  pub pending : List ℕ
+
+abbrev pub empty_disk : DiskState
+empty_disk = record { durable = []; pending = [] }
+
+abbrev pub visible_bytes : DiskState → List ℕ
+visible_bytes s = s.durable ++ s.pending
+
+-- Byte-level prefix relation.
+abbrev pub IsPrefix : (pref whole : List ℕ) → Type 0
+IsPrefix pref whole = (rest : List ℕ) × (pref ++ rest ≡ whole)
+
+-- Arbitrary torn tail prefix on crash: durable bytes survive, plus any byte prefix of pending.
+abbrev pub CrashOutcome : DiskState → List ℕ → Type 0
+CrashOutcome s disk =
+    (torn : List ℕ) × IsPrefix torn s.pending × (disk ≡ s.durable ++ torn)
+
+-- Step relation over Linux Exchange syscalls on an append-only descriptor.
+pub data DiskStep (descriptor : ℕ) (before : DiskState) (call : Exchange) (after : DiskState)
+    : Type 0 where
+  step_write :
+      (bytes : List ℕ)
+      → IsWrite descriptor bytes call
+      → after ≡ record { durable = before.durable; pending = before.pending ++ bytes_written call }
+      → DiskStep descriptor before call after
+  step_pwrite_eof :
+      (bytes : List ℕ)
+      → IsWriteAt descriptor bytes (length (visible_bytes before)) call
+      → after ≡ record { durable = before.durable; pending = before.pending ++ bytes_written call }
+      → DiskStep descriptor before call after
+  step_fsync_ok :
+      (k : ℕ)
+      → IsSync descriptor call
+      → call.result ≡ pos k
+      → after ≡ record { durable = before.durable ++ before.pending; pending = [] }
+      → DiskStep descriptor before call after
+  step_fdatasync_ok :
+      (k : ℕ)
+      → IsDataSync descriptor call
+      → call.result ≡ pos k
+      → after ≡ record { durable = before.durable ++ before.pending; pending = [] }
+      → DiskStep descriptor before call after
+  step_sync_err :
+      (n : ℕ)
+      → (is_named "fsync" call.request.name || is_named "fdatasync" call.request.name) ≡ true
+      → get_or call.request.arguments 0 0 ≡ descriptor
+      → call.result ≡ negsuc n
+      → after ≡ before
+      → DiskStep descriptor before call after
+  step_readonly :
+      (is_named "openat" call.request.name
+       || is_named "read" call.request.name
+       || is_named "pread64" call.request.name
+       || is_named "fstat" call.request.name
+       || is_named "close" call.request.name) ≡ true
+      → after ≡ before
+      → DiskStep descriptor before call after
+
+-- Multi-step trace over a list of Exchange records.
+pub data DiskTrace (descriptor : ℕ) : DiskState → List Exchange → DiskState → Type 0 where
+  trace_nil : (s : DiskState) → DiskTrace descriptor s [] s
+  trace_snoc :
+      (s0 s1 s2 : DiskState) (calls : List Exchange) (call : Exchange)
+      → DiskTrace descriptor s0 calls s1
+      → DiskStep descriptor s1 call s2
+      → DiskTrace descriptor s0 (calls ++ [ call ]) s2
+
+-- An append-only file session valid under Rattle.std.specs.System.Files.
+abbrev pub AppendOnlySession : (descriptor : ℕ) → List Exchange → DiskState → Type 0
+AppendOnlySession descriptor calls final =
+    (¬ (stage_of calls ≡ misused))
+    × DiskTrace descriptor empty_disk calls final
+
+-- ---- WAL record stream encoding & crash recovery
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes [] = Unit {0}
+AreBytes (b ∷ rest) = (b < 256) × AreBytes rest
+
+abbrev pub IsValidRecord : List ℕ → Type 0
+IsValidRecord payload = AreBytes payload × (length payload < 2 ^ 32)
+
+abbrev pub AreValidRecords : List (List ℕ) → Type 0
+AreValidRecords [] = Unit {0}
+AreValidRecords (p ∷ rest) = IsValidRecord p × AreValidRecords rest
+
+abbrev pub encode_wal : List (List ℕ) → List ℕ
+encode_wal [] = []
+encode_wal (p ∷ rest) = encode_record_bytes p ++ encode_wal rest
+
+abbrev pub recover_wal_fuel : ℕ → List ℕ → List (List ℕ)
+recover_wal_fuel zero _ = []
+recover_wal_fuel (suc fuel) bytes =
+    elim (decode_record_spec bytes) [
+      | none ↦ []
+      | some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1
+    ]
+
+abbrev pub recover_wal : List ℕ → List (List ℕ)
+recover_wal bytes = recover_wal_fuel (length bytes) bytes
+
+abbrev pub IsRecordPrefix : List (List ℕ) → List (List ℕ) → Type 0
+IsRecordPrefix pref whole = (rest : List (List ℕ)) × (pref ++ rest ≡ whole)
+
+abbrev pub WalDiskInvariant : DiskState → List (List ℕ) → List (List ℕ) → Type 0
+WalDiskInvariant s durable_recs pending_recs =
+    (s.durable ≡ encode_wal durable_recs)
+    × (s.pending ≡ encode_wal pending_recs)
+    × AreValidRecords durable_recs
+    × AreValidRecords pending_recs
+
+-- Step relation specialized for WAL batch commits on an append-only descriptor.
+pub data WalStep (descriptor : ℕ) (before : DiskState) (call : Exchange) (after : DiskState)
+    (d1 p1 d2 p2 : List (List ℕ)) : Type 0 where
+  wal_append :
+      (batch : List (List ℕ))
+      → AreValidRecords batch
+      → DiskStep descriptor before call after
+      → bytes_written call ≡ encode_wal batch
+      → after ≡ record { durable = before.durable; pending = before.pending ++ encode_wal batch }
+      → d2 ≡ d1
+      → p2 ≡ p1 ++ batch
+      → WalStep descriptor before call after d1 p1 d2 p2
+  wal_sync_ok :
+      DiskStep descriptor before call after
+      → after ≡ record { durable = before.durable ++ before.pending; pending = [] }
+      → d2 ≡ d1 ++ p1
+      → p2 ≡ []
+      → WalStep descriptor before call after d1 p1 d2 p2
+  wal_noop :
+      DiskStep descriptor before call after
+      → after ≡ before
+      → d2 ≡ d1
+      → p2 ≡ p1
+      → WalStep descriptor before call after d1 p1 d2 p2
+
+-- Statement of the Crash-Recovery Prefix Theorem:
+-- For any DiskState satisfying WalDiskInvariant and any CrashOutcome disk,
+-- recover_wal disk recovers all durable records plus a record-level prefix of pending records.
+abbrev pub CrashRecoveryPrefixTheorem : Type 0
+CrashRecoveryPrefixTheorem =
+    (s : DiskState) (durable_recs pending_recs : List (List ℕ)) (disk : List ℕ)
+    → WalDiskInvariant s durable_recs pending_recs
+    → CrashOutcome s disk
+    → (recovered_pending : List (List ℕ))
+      × IsRecordPrefix recovered_pending pending_recs
+      × (recover_wal disk ≡ durable_recs ++ recovered_pending)

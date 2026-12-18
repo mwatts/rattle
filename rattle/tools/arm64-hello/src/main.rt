@@ -1,0 +1,580 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Minimal AArch64 Linux Hello World emitter.
+//!
+//! Reads a `.rtb` (`mir_library::Bodies`) file, extracts static `[u8; N]` byte-array
+//! literals into `.section .rodata`, locates `main`, and lowers the minimal MIR subset
+//! (`Assign`, static slice refs, `std::os::linux::write`, `std::os::linux::exit_group`,
+//! and `Return`) to AArch64 GNU assembly with `_start` and `svc #0`.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use base::ItemId;
+use file_header::Header;
+use mir::{
+    Body, Constant, Declaration, Function, FunctionRef, IntTy, Operand, Rvalue, Statement, Term,
+    Ty,
+};
+use mir_library::{Bodies, Declared, Defined};
+use std::collections::HashMap;
+use std::fs;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: arm64_hello <INPUT.rtb> [--output <OUTPUT.s>]";
+
+const SYS_WRITE: u64 = 64;
+const SYS_EXIT_GROUP: u64 = 94;
+
+#[derive(Clone, Copy)]
+enum Value {
+    Unit,
+    Imm(u64),
+    StaticPtr(ItemId),
+    StaticSlice { id: ItemId, len: u64 },
+    RegX0,
+}
+
+#[derive(Drop)]
+struct RodataEntry {
+    id: ItemId,
+    name: String,
+    label: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Drop)]
+struct Options {
+    input: String,
+    output: Option<String>,
+}
+
+#[unconfined]
+fn main() -> ExitCode {
+    let Ok(mut arguments) = std::env::try_args() else {
+        eprintln!("error: can't read the arguments as UTF-8");
+        return ExitCode::FAILURE;
+    };
+    arguments.next();
+    let args: Vec<String> = arguments.collect();
+
+    for arg in &args {
+        if arg.as_str() == "-h" || arg.as_str() == "--help" {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let options = match parse_args(&args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = run(&options) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-o" || arg == "--output" {
+            if i + 1 >= args.len() {
+                return Err(format!("missing path after `{arg}`"));
+            }
+            if output.is_some() {
+                return Err("duplicate `--output` option".to_string());
+            }
+            output = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(path) = arg.strip_prefix("--output=") {
+            if path.is_empty() {
+                return Err("empty path in `--output=`".to_string());
+            }
+            if output.is_some() {
+                return Err("duplicate `--output` option".to_string());
+            }
+            output = Some(path.to_string());
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option `{arg}`"));
+        } else if input.is_none() {
+            input = Some(arg.to_string());
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra argument `{arg}`"));
+        }
+    }
+
+    let Some(input) = input else {
+        return Err("missing input `.rtb` file".to_string());
+    };
+    Ok(Options { input, output })
+}
+
+#[unconfined]
+fn run(options: &Options) -> Result<(), String> {
+    let bodies = load_rtb(&options.input)?;
+    let asm = emit_aarch64(&bodies)?;
+
+    match &options.output {
+        Some(path) if path.as_str() != "-" => {
+            fs::write(path, asm.as_bytes())
+                .map_err(|err| format!("can't write `{path}`: {err}"))?;
+        }
+        _ => {
+            print!("{asm}");
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn load_rtb(path: &str) -> Result<Bodies, String> {
+    let raw = fs::read(path).map_err(|err| format!("can't read `{path}`: {err}"))?;
+    let Some((header, _)) = Header::split(&raw) else {
+        return Err(damaged(path));
+    };
+    if header.kind != b"bodies" {
+        let kind = String::from_utf8_lossy(header.kind);
+        return Err(format!("{path}: expected `.rtb` (`bodies`), got `{kind}`"));
+    }
+
+    let bytes = match mir_library::without_directory(&raw) {
+        Some(len) => raw.get(..len).ok_or_else(|| damaged(path))?,
+        None => raw.as_slice(),
+    };
+
+    let (_, rest) = Header::split(bytes).ok_or_else(|| damaged(path))?;
+    let (_, rest) = file_header::split_versions(rest).ok_or_else(|| damaged(path))?;
+    let (_, rest) = codegen::split_limits(rest).ok_or_else(|| damaged(path))?;
+    encoding::from_bytes(rest).map_err(|_| damaged(path))
+}
+
+fn damaged(path: &str) -> String {
+    format!("{path}: damaged, or not a valid `.rtb` file")
+}
+
+fn emit_aarch64(bodies: &Bodies) -> Result<String, String> {
+    let rodata = collect_rodata(bodies.declarations())?;
+    let mut rodata_labels: HashMap<ItemId, String> = HashMap::new();
+    for entry in &rodata {
+        rodata_labels.insert(entry.id, entry.label.clone());
+    }
+
+    let main_def = find_main(bodies.functions())?;
+    let Some(source) = &main_def.source else {
+        return Err(format!(
+            "function `{}` has no MIR body in `.rtb`",
+            main_def.name.as_str()
+        ));
+    };
+    let main_fn = source.function.get();
+    if main_fn.parameters.len() != 0 {
+        return Err(format!(
+            "expected `{}` to take 0 parameters",
+            main_def.name.as_str()
+        ));
+    }
+
+    let mut out = String::new();
+    out.push_str("// Generated by arm64_hello (AArch64 Linux ELF GNU assembly)\n\n");
+
+    if !rodata.is_empty() {
+        out.push_str("    .section .rodata\n");
+        for entry in &rodata {
+            emit_rodata_entry(&mut out, entry);
+        }
+        out.push('\n');
+    }
+
+    out.push_str("    .text\n");
+    out.push_str("    .global _start\n");
+    out.push_str("    .type _start, %function\n");
+    out.push_str("    .balign 4\n");
+    out.push_str("_start:\n");
+
+    let terms: Vec<Term<'_>> = main_fn.generics.terms.clone().collect();
+    let mut env: HashMap<u32, Value> = HashMap::new();
+    let mut exited = false;
+    lower_body(
+        main_fn.body.clone(),
+        &terms,
+        &rodata_labels,
+        &mut env,
+        &mut exited,
+        &mut out,
+    )?;
+
+    if !exited {
+        out.push_str("    mov w0, #0\n");
+        out.push_str(&format!("    mov x8, #{SYS_EXIT_GROUP}\n"));
+        out.push_str("    svc #0\n");
+    }
+    out.push_str("    .size _start, . - _start\n");
+    Ok(out)
+}
+
+fn collect_rodata(declarations: &[Declared]) -> Result<Vec<RodataEntry>, String> {
+    let mut entries = Vec::new();
+    for decl in declarations {
+        let Declaration::Static(st) = decl.declaration.get() else {
+            continue;
+        };
+        let terms: Vec<Term<'_>> = st.terms.clone().collect();
+        let Ty::Term(term_idx) = st.ty else {
+            continue;
+        };
+        let Some(Term::FixedArray(Ty::Int(IntTy::U8), expected_len)) = terms.get(term_idx as usize)
+        else {
+            continue;
+        };
+        let bytes = extract_byte_array(&st.initial, *expected_len)?;
+        let idx = entries.len();
+        entries.push(RodataEntry {
+            id: st.id,
+            name: decl.name.as_str().to_string(),
+            label: format!(".Lrodata_{idx}"),
+            bytes,
+        });
+    }
+    Ok(entries)
+}
+
+fn extract_byte_array(constant: &Constant<'_>, expected_len: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    match constant {
+        Constant::Aggregate(_, _, fields) => {
+            if let Some(raw_bytes) = fields.as_bytes() {
+                bytes.extend_from_slice(raw_bytes);
+            } else {
+                for item in fields.clone() {
+                    match item {
+                        Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                            bytes.push(bits as u8);
+                        }
+                        _ => {
+                            return Err(
+                                "unsupported non-u8 element inside static byte-array literal"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Constant::Repeat(_, count, element) => match element.get() {
+            Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                let mut n = 0;
+                while n < *count {
+                    bytes.push(bits as u8);
+                    n += 1;
+                }
+            }
+            _ => {
+                return Err(
+                    "unsupported non-u8 repeat element in static byte-array literal".to_string(),
+                );
+            }
+        },
+        _ => {
+            return Err(
+                "unsupported static initializer for `[u8; N]` literal".to_string(),
+            );
+        }
+    }
+
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "static byte-array length mismatch: expected {expected_len}, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn emit_rodata_entry(out: &mut String, entry: &RodataEntry) {
+    out.push_str(&format!("    // {} ({} bytes)\n", entry.name, entry.bytes.len()));
+    out.push_str("    .balign 1\n");
+    out.push_str(&format!("{}:\n", entry.label));
+    if entry.bytes.is_empty() {
+        return;
+    }
+    out.push_str("    .byte ");
+    for (i, byte) in entry.bytes.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("0x{byte:02x}"));
+    }
+    out.push('\n');
+}
+
+fn find_main(functions: &[Defined]) -> Result<&Defined, String> {
+    let mut found: Option<&Defined> = None;
+    for def in functions {
+        let name = def.name.as_str();
+        let is_top_main = if name == "main" {
+            true
+        } else if let Some(prefix) = name.strip_suffix("::main") {
+            !prefix.contains("::")
+        } else {
+            false
+        };
+        if is_top_main {
+            if found.is_some() {
+                return Err(format!("multiple top-level `main` functions found (including `{name}`)"));
+            }
+            found = Some(def);
+        }
+    }
+    found.ok_or_else(|| "no `main` function found in `.rtb`".to_string())
+}
+
+fn lower_body<'a>(
+    body: Body<'a>,
+    terms: &[Term<'a>],
+    rodata_labels: &HashMap<ItemId, String>,
+    env: &mut HashMap<u32, Value>,
+    exited: &mut bool,
+    out: &mut String,
+) -> Result<(), String> {
+    let enter_main_id = ItemId::root("std").child("rt").child("enter_main");
+    let leave_main_id = ItemId::root("std").child("rt").child("leave_main");
+    let write_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("write");
+    let exit_group_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("exit_group");
+
+    for stmt in body {
+        match stmt {
+            Statement::Block(inner) => {
+                lower_body(inner, terms, rodata_labels, env, exited, out)?;
+            }
+            Statement::Assign(local, rvalue) => {
+                let value = eval_rvalue(&rvalue, terms, env)?;
+                env.insert(local, value);
+            }
+            Statement::Call(local, func_ref, args) => {
+                let FunctionRef::Function(callee, _) = func_ref else {
+                    return Err("unsupported indirect or method call in minimal subset".to_string());
+                };
+                let arg_list: Vec<Operand> = args.collect();
+                if callee == enter_main_id {
+                    env.insert(local, Value::Unit);
+                } else if callee == leave_main_id {
+                    if arg_list.len() != 1 {
+                        return Err("expected 1 argument to `std::rt::leave_main`".to_string());
+                    }
+                    let val = eval_operand(env, arg_list[0])?;
+                    env.insert(local, val);
+                } else if callee == write_id {
+                    if arg_list.len() != 2 {
+                        return Err("expected 2 arguments to `std::os::linux::write`".to_string());
+                    }
+                    let fd = eval_operand(env, arg_list[0])?;
+                    let slice = eval_operand(env, arg_list[1])?;
+                    let Value::StaticSlice { id: static_id, len } = slice else {
+                        return Err("`write` buffer must be a static `[u8; N]` slice".to_string());
+                    };
+                    let Some(label) = rodata_labels.get(&static_id) else {
+                        return Err(format!(
+                            "missing `.rodata` label for static 0x{:016x}",
+                            static_id.to_bits()
+                        ));
+                    };
+
+                    out.push_str("    // std::os::linux::write\n");
+                    emit_load_xreg(out, "x0", fd, "write fd")?;
+                    clear_reg_x0(env);
+                    out.push_str(&format!("    adrp x1, {label}\n"));
+                    out.push_str(&format!("    add x1, x1, :lo12:{label}\n"));
+                    emit_mov_imm64(out, "x2", len);
+                    out.push_str(&format!("    mov x8, #{SYS_WRITE}\n"));
+                    out.push_str("    svc #0\n");
+                    env.insert(local, Value::RegX0);
+                } else if callee == exit_group_id {
+                    if arg_list.len() != 1 {
+                        return Err(
+                            "expected 1 argument to `std::os::linux::exit_group`".to_string()
+                        );
+                    }
+                    let status = eval_operand(env, arg_list[0])?;
+                    out.push_str("    // std::os::linux::exit_group\n");
+                    emit_load_w0_u8(out, status)?;
+                    clear_reg_x0(env);
+                    out.push_str(&format!("    mov x8, #{SYS_EXIT_GROUP}\n"));
+                    out.push_str("    svc #0\n");
+                    *exited = true;
+                    env.insert(local, Value::Unit);
+                } else {
+                    return Err(format!(
+                        "unsupported call target `0x{:016x}` in minimal subset",
+                        callee.to_bits()
+                    ));
+                }
+            }
+            Statement::Return(op) => {
+                if !*exited {
+                    let ret = eval_operand(env, op)?;
+                    out.push_str("    // return -> exit_group\n");
+                    emit_load_w0_u8(out, ret)?;
+                    out.push_str(&format!("    mov x8, #{SYS_EXIT_GROUP}\n"));
+                    out.push_str("    svc #0\n");
+                    *exited = true;
+                }
+            }
+            Statement::Unreachable => {
+                if !*exited {
+                    out.push_str("    brk #0\n");
+                }
+            }
+            Statement::Abort(_) => {
+                out.push_str("    brk #0\n");
+            }
+            other => {
+                return Err(format!("unsupported MIR statement `{other:?}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_rvalue<'a>(
+    rvalue: &Rvalue<'a>,
+    terms: &[Term<'a>],
+    env: &HashMap<u32, Value>,
+) -> Result<Value, String> {
+    match rvalue {
+        Rvalue::Operand(op) => eval_operand(env, *op),
+        Rvalue::StaticPointer(id) => Ok(Value::StaticPtr(*id)),
+        Rvalue::AddressOf(place) => {
+            if place.projections.len() != 0 {
+                return Err("unsupported non-empty projections in `AddressOf`".to_string());
+            }
+            eval_operand(env, place.pointer)
+        }
+        Rvalue::ConstValue(term_idx) => match terms.get(*term_idx as usize) {
+            Some(Term::Const(n)) => Ok(Value::Imm(*n)),
+            _ => Err(format!("unsupported non-constant term `{term_idx}` in `ConstValue`")),
+        },
+        Rvalue::Construct(_, _, fields) => {
+            let parts: Vec<Operand> = fields.clone().collect();
+            if parts.len() != 2 {
+                return Err(format!(
+                    "unsupported `Construct` with {} fields (expected 2 for slice)",
+                    parts.len()
+                ));
+            }
+            let ptr = eval_operand(env, parts[0])?;
+            let len = eval_operand(env, parts[1])?;
+            match (ptr, len) {
+                (Value::StaticPtr(id), Value::Imm(n)) => Ok(Value::StaticSlice { id, len: n }),
+                _ => Err("unsupported slice construction from non-static pointer or non-constant length".to_string()),
+            }
+        }
+        Rvalue::Cast(_, _, op)
+        | Rvalue::TruncatingCast(_, _, op)
+        | Rvalue::BitCast(_, _, op) => eval_operand(env, *op),
+        _ => Err(format!("unsupported MIR rvalue `{rvalue:?}`")),
+    }
+}
+
+fn eval_operand(env: &HashMap<u32, Value>, op: Operand) -> Result<Value, String> {
+    match op {
+        Operand::Copy(local) => env
+            .get(&local)
+            .copied()
+            .ok_or_else(|| format!("use of unassigned local `_{local}`")),
+        Operand::Constant(Ty::Unit, _) => Ok(Value::Unit),
+        Operand::Constant(_, bits) => Ok(Value::Imm(bits)),
+        Operand::WideConstant(_, bits) => Ok(Value::Imm(bits as u64)),
+    }
+}
+
+fn clear_reg_x0(env: &mut HashMap<u32, Value>) {
+    let mut clobbered = Vec::new();
+    for (local, val) in env.iter() {
+        if matches!(val, Value::RegX0) {
+            clobbered.push(*local);
+        }
+    }
+    for local in clobbered {
+        env.remove(&local);
+    }
+}
+
+fn emit_load_xreg(out: &mut String, reg: &str, val: Value, what: &str) -> Result<(), String> {
+    match val {
+        Value::Imm(n) => {
+            emit_mov_imm64(out, reg, n);
+            Ok(())
+        }
+        Value::RegX0 if reg == "x0" => Ok(()),
+        Value::RegX0 => {
+            out.push_str(&format!("    mov {reg}, x0\n"));
+            Ok(())
+        }
+        _ => Err(format!("unsupported {what} value")),
+    }
+}
+
+fn emit_load_w0_u8(out: &mut String, val: Value) -> Result<(), String> {
+    match val {
+        Value::Unit => {
+            out.push_str("    mov w0, #0\n");
+            Ok(())
+        }
+        Value::Imm(n) => {
+            let byte = n & 0xff;
+            out.push_str(&format!("    mov w0, #{byte}\n"));
+            Ok(())
+        }
+        Value::RegX0 => {
+            out.push_str("    uxtb w0, w0\n");
+            Ok(())
+        }
+        _ => Err("unsupported exit status value".to_string()),
+    }
+}
+
+fn emit_mov_imm64(out: &mut String, reg: &str, val: u64) {
+    if val <= 0xffff {
+        out.push_str(&format!("    mov {reg}, #{val}\n"));
+        return;
+    }
+    let mut emitted_first = false;
+    let mut shift = 0u32;
+    while shift < 64 {
+        let chunk = (val >> shift) & 0xffff;
+        if chunk != 0 {
+            if !emitted_first {
+                if shift == 0 {
+                    out.push_str(&format!("    movz {reg}, #0x{chunk:x}\n"));
+                } else {
+                    out.push_str(&format!("    movz {reg}, #0x{chunk:x}, lsl #{shift}\n"));
+                }
+                emitted_first = true;
+            } else {
+                out.push_str(&format!("    movk {reg}, #0x{chunk:x}, lsl #{shift}\n"));
+            }
+        }
+        shift += 16;
+    }
+}

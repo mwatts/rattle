@@ -1,0 +1,320 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod CrashDisk
+pub mod Pool
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_end, at_front, at_set_other, at_set_same
+from Rattle.rattle_sys.crate.needs use
+    codec-decode_record-returns-clause-found-goal, pool-impl-PagePool-alloc-invariant_of-self-2-goal,
+    pool-impl-PagePool-alloc-returns-clause-ok-goal,
+    pool-impl-PagePool-free_page-invariant_of-self-goal,
+    pool-impl-PagePool-free_page-returns-clause-freed-goal,
+    pool-impl-PagePool-is_allocated-returns-then-id-len-goal,
+    pool-impl-PagePool-new-loop-i-preserved-goal
+from Rattle.rattle_sys.crate.proofs.Pool use
+    count_true-append, count_true-pos, count_true-set-false, count_true-set-true,
+    get_elem?-nonempty-of-some, pop-take-last
+from Rattle.rattle_sys.specs use
+    count_true, crc32c_bytes, decode_record_spec, encode_record_bytes, le32, of_le32, record_header
+from RattleGenerated.Prelude use Bool, None, Some, drop, false, length, take, true, ◌≢◌
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append,
+    get_or-append_right, get_or-take, length-take_of_le, lengths, set, take-add, take-append-drop
+from std.Bool use false≢true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Codec: decode_record
+
+pub codec-decode_record-returns-clause-found {𝓁} : codec-decode_record-returns-clause-found-goal {𝓁}
+codec-decode_record-returns-clause-found known p t eq =
+    let src = known.args.src.now in
+    let rest = known.split_at-rest.result.1.now in
+    let plen = known.plen.result in
+    let payload = known.split_at-payload.result.0.now in
+    let tail = known.split_at-payload.result.1.now in
+    let plen_le_rest : plen ≤ length rest = omega in
+    let len_payload : length payload ≡ plen =
+      ap length known.split_at-payload.ensures.front ∙ length-take_of_le plen rest plen_le_rest in
+    let hdr_len : le32 (length payload) ≡ take 4 src =
+      ap le32 (len_payload ∙ known.plen.is) ∙ known.decode_u32.ensures.value.1 in
+    let hdr_crc : le32 (crc32c_bytes payload) ≡ take 4 (drop 4 src) =
+      ap le32 (sym known.crc32c.ensures.value ∙ known.if-crc32c-expected_crc.is)
+      ∙ known.decode_u32-expected_crc.ensures.value.1 in
+    let body_eq : payload ++ tail ≡ drop 8 src =
+      ap (λ x. x ++ tail) known.split_at-payload.ensures.front
+      ∙ ap (λ y. take plen rest ++ y) known.split_at-payload.ensures.rest
+      ∙ take-append-drop plen rest
+      ∙ known.split_at-rest.ensures.rest in
+    let hdr_eq : take 4 src ++ take 4 (drop 4 src) ≡ take 8 src = sym (take-add 4 4 src) in
+    let frame_eq : encode_record_bytes payload ++ tail ≡ src =
+      grind only (hdr_len, hdr_crc, body_eq, hdr_eq, take-append-drop 8 src, append_assoc) in
+    let spec_eq : decode_record_spec src ≡ Some (payload, tail) =
+      grind_qf (known.len.ensures.value, known.if-len-lt8.is, known.decode_u32.ensures.value,
+        known.decode_u32-expected_crc.ensures.value, known.split_at-rest.ensures.rest,
+        known.len-2.ensures.value, known.if-len-plen.is, known.split_at-payload.ensures.front,
+        known.split_at-payload.ensures.rest, known.crc32c.ensures.value,
+        known.if-crc32c-expected_crc.is) in
+    let p_eq : p.now ≡ payload = grind only eq in
+    let t_eq : t.now ≡ tail = grind only eq in
+    (subst (λ x. decode_record_spec src ≡ Some x) (λ i. (sym p_eq i, sym t_eq i)) spec_eq,
+      omega only (len_payload, known.plen.is, known.decode_u32.range, ap length p_eq),
+      sym (subst (λ (x : List ℕ × List ℕ). encode_record_bytes x.0 ++ x.1 ≡ src) (λ i. (sym p_eq i, sym t_eq i)) frame_eq))
+
+-- ---- PagePool: new, is_allocated, alloc, free_page
+
+pub pool-impl-PagePool-new-loop-i-preserved {𝓁} : pool-impl-PagePool-new-loop-i-preserved-goal {𝓁}
+pool-impl-PagePool-new-loop-i-preserved known =
+    let ih = known.loop-i.invariant in
+    let new_pages = known.borrow-push.new in
+    let new_alloc = known.borrow-push-2.new in
+    let new_free = known.borrow-push-3.new in
+    let ct_eq : count_true new_alloc ≡ 0 =
+      ap count_true known.push-2.ensures.value
+      ∙ count_true-append known.loop-i.allocated [ false ]
+      ∙ omega only ih.4 in
+    let alloc_j : (j : ℕ) → j < known.i.result → get_elem? new_alloc j ≡ Some false =
+      λ j j_lt.
+        let split : (j < known.loop-i.i) ⊎ (j ≡ known.loop-i.i) = omega in
+        elim split [
+          | inl old_j ↦
+              ap (λ xs. get_elem? xs j) known.push-2.ensures.value
+              ∙ at_front known.loop-i.allocated [ false ] j (omega only (ih.2, old_j))
+              ∙ ih.5 j old_j
+          | inr eq_j ↦
+              ap (λ xs. get_elem? xs j) known.push-2.ensures.value
+              ∙ ap (λ k. get_elem? (known.loop-i.allocated ++ [ false ]) k) (eq_j ∙ sym ih.2)
+              ∙ at_end known.loop-i.allocated false
+        ] in
+    let free_j : (j : ℕ) → j < known.i.result → get_or new_free j 0 ≡ known.args.cap - 1 - j =
+      λ j j_lt.
+        let split : (j < known.loop-i.i) ⊎ (j ≡ known.loop-i.i) = omega in
+        elim split [
+          | inl old_j ↦ grind only (known.push-3.ensures.value, ih.3, ih.6 j old_j,
+              get_or-append, old_j)
+          | inr eq_j ↦ grind only (known.push-3.ensures.value, ih.3, eq_j, get_or-append_right)
+        ] in
+    (omega, omega only (ap length known.push.ensures.value, ih.1, lengths, known.i.is),
+      omega only (ap length known.push-2.ensures.value, ih.2, lengths, known.i.is),
+      omega only (ap length known.push-3.ensures.value, ih.3, lengths, known.i.is),
+      ct_eq, alloc_j, free_j)
+
+pub pool-impl-PagePool-is_allocated-returns-then-id-len {𝓁}
+    : pool-impl-PagePool-is_allocated-returns-then-id-len-goal {𝓁}
+pool-impl-PagePool-is_allocated-returns-then-id-len known =
+    (λ absurd_eq. absurd (false≢true absurd_eq),
+      λ _ eq. absurd (grind only (eq, known.if-id-len.is, known.len.ensures.value,
+        known.fields_of-self.is, get_elem?-eq-none)))
+
+pub pool-impl-PagePool-alloc-invariant_of-self-2 {𝓁}
+    : pool-impl-PagePool-alloc-invariant_of-self-2-goal {𝓁}
+pool-impl-PagePool-alloc-invariant_of-self-2 known =
+    let inv = known.invariant_of-self in
+    let pages = known.fields_of-self.pages in
+    let old_free = known.fields_of-self.free in
+    let new_free = known.borrow-pop.new in
+    let old_alloc = known.fields_of-self.allocated in
+    let new_alloc = known.borrow-deref_mut.new in
+    let id = known.in_ok-id.field-0 in
+    let some_last : get_elem? old_free (length old_free - 1) ≡ Some id =
+      sym known.pop-id.ensures.last ∙ known.in_ok-id.is in
+    let free_pos : 0 < length old_free =
+      omega only (get_elem?-nonempty-of-some old_free (length old_free - 1) id some_last) in
+    let id_is_last : get_or old_free (length old_free - 1) 0 ≡ id =
+      grind only (some_last, get_elem?-eq-get_or, free_pos) in
+    let id_lt : id < length pages =
+      subst (λ x. x < length pages) id_is_last (inv.free_bounds (length old_free - 1) omega) in
+    let old_alloc_id : get_elem? old_alloc id ≡ Some false =
+      subst (λ x. get_elem? old_alloc x ≡ Some false) id_is_last
+        (inv.free_unallocated (length old_free - 1) omega) in
+    let alloc_eq : new_alloc ≡ set old_alloc id true =
+      sym known.deref_mut.ensures.after ∙ known.end-value
+      ∙ ap (λ x. set x id true) known.deref_mut.ensures.before in
+    let pop_eq : new_free ≡ take (length old_free - 1) old_free = known.pop-id.ensures.rest in
+    let new_free_len : length new_free ≡ length old_free - 1 =
+      ap length pop_eq ∙ length-take_of_le (length old_free - 1) old_free omega in
+    let same_len : length new_alloc ≡ length pages =
+      omega only (ap length alloc_eq, lengths, inv.same_len) in
+    let free_bounds : (i : ℕ) → i < length new_free → get_or new_free i 0 < length pages =
+      λ i i_lt.
+        let i_old : i < length old_free = omega only (i_lt, new_free_len, free_pos) in
+        let get_eq : get_or new_free i 0 ≡ get_or old_free i 0 =
+          ap (λ xs. get_or xs i 0) pop_eq ∙ get_or-take (length old_free - 1) old_free i 0 (omega only (i_lt, new_free_len)) in
+        subst (λ x. x < length pages) (sym get_eq) (inv.free_bounds i i_old) in
+    let free_distinct : (i j : ℕ) → i < length new_free → j < length new_free → i ≢ j
+        → get_or new_free i 0 ≢ get_or new_free j 0 =
+      λ i j i_lt j_lt ne.
+        let i_old : i < length old_free = omega only (i_lt, new_free_len, free_pos) in
+        let j_old : j < length old_free = omega only (j_lt, new_free_len, free_pos) in
+        let gi : get_or new_free i 0 ≡ get_or old_free i 0 =
+          ap (λ xs. get_or xs i 0) pop_eq ∙ get_or-take (length old_free - 1) old_free i 0 (omega only (i_lt, new_free_len)) in
+        let gj : get_or new_free j 0 ≡ get_or old_free j 0 =
+          ap (λ xs. get_or xs j 0) pop_eq ∙ get_or-take (length old_free - 1) old_free j 0 (omega only (j_lt, new_free_len)) in
+        λ eq. inv.free_distinct i j i_old j_old ne (sym gi ∙ eq ∙ gj) in
+    let free_unalloc : (i : ℕ) → i < length new_free
+        → get_elem? new_alloc (get_or new_free i 0) ≡ Some false =
+      λ i i_lt.
+        let i_old : i < length old_free = omega only (i_lt, new_free_len, free_pos) in
+        let gi : get_or new_free i 0 ≡ get_or old_free i 0 =
+          ap (λ xs. get_or xs i 0) pop_eq ∙ get_or-take (length old_free - 1) old_free i 0 (omega only (i_lt, new_free_len)) in
+        let i_ne_last : i ≢ length old_free - 1 = omega only (i_lt, new_free_len, free_pos) in
+        let elem_ne_id : get_or new_free i 0 ≢ id =
+          λ eq. inv.free_distinct i (length old_free - 1) i_old omega i_ne_last (sym gi ∙ eq ∙ sym id_is_last) in
+        ap (λ xs. get_elem? xs (get_or new_free i 0)) alloc_eq
+        ∙ at_set_other old_alloc id (get_or new_free i 0) true elem_ne_id
+        ∙ ap (get_elem? old_alloc) gi
+        ∙ inv.free_unallocated i i_old in
+    let conservation : count_true new_alloc + length new_free ≡ length pages =
+      let ct_eq : count_true new_alloc ≡ count_true old_alloc + 1 =
+        ap count_true alloc_eq ∙ count_true-set-true old_alloc id old_alloc_id in
+      omega only (ct_eq, new_free_len, free_pos, inv.conservation) in
+    record {
+      same_len = same_len;
+      free_bounds = free_bounds;
+      free_distinct = free_distinct;
+      free_unallocated = free_unalloc;
+      conservation = conservation;
+    }
+
+pub pool-impl-PagePool-alloc-returns-clause-ok {𝓁} : pool-impl-PagePool-alloc-returns-clause-ok-goal {𝓁}
+pool-impl-PagePool-alloc-returns-clause-ok known res eq =
+    let inv = known.invariant_of-self in
+    let old_free = known.fields_of-self.free in
+    let new_free = known.borrow-pop.new in
+    let old_alloc = known.fields_of-self.allocated in
+    let new_alloc = known.borrow-deref_mut.new in
+    let id = known.in_ok-id.field-0 in
+    let res_eq : res ≡ id = grind only eq in
+    let some_last : get_elem? old_free (length old_free - 1) ≡ Some id =
+      sym known.pop-id.ensures.last ∙ known.in_ok-id.is in
+    let free_pos : 0 < length old_free =
+      omega only (get_elem?-nonempty-of-some old_free (length old_free - 1) id some_last) in
+    let id_is_last : get_or old_free (length old_free - 1) 0 ≡ id =
+      grind only (some_last, get_elem?-eq-get_or, free_pos) in
+    let id_lt : id < length known.fields_of-self.pages =
+      subst (λ x. x < length known.fields_of-self.pages) id_is_last
+        (inv.free_bounds (length old_free - 1) omega) in
+    let old_alloc_id : get_elem? old_alloc id ≡ Some false =
+      subst (λ x. get_elem? old_alloc x ≡ Some false) id_is_last
+        (inv.free_unallocated (length old_free - 1) omega) in
+    let alloc_eq : new_alloc ≡ set old_alloc id true =
+      sym known.deref_mut.ensures.after ∙ known.end-value
+      ∙ ap (λ x. set x id true) known.deref_mut.ensures.before in
+    let free_restore : old_free ≡ new_free ++ [ id ] =
+      sym (ap (λ xs. xs ++ [ id ]) known.pop-id.ensures.rest ∙ pop-take-last old_free id free_pos some_last) in
+    subst (λ x. (x < length known.args.self.old.pages)
+                × (get_elem? known.args.self.old.allocated x ≡ Some false)
+                × (known.args.self.new.allocated ≡ set known.args.self.old.allocated x true)
+                × (known.args.self.new.pages ≡ known.args.self.old.pages)
+                × (known.args.self.old.free ≡ known.args.self.new.free ++ [ x ]))
+      (sym res_eq)
+      (grind only (id_lt, known.fields_of-self.is),
+        grind only (old_alloc_id, known.fields_of-self.is),
+        grind only (alloc_eq, known.fields_of-self.is, known.end-self),
+        grind only (known.fields_of-self.is, known.end-self),
+        grind only (free_restore, known.fields_of-self.is, known.end-self))
+
+pub pool-impl-PagePool-free_page-invariant_of-self {𝓁}
+    : pool-impl-PagePool-free_page-invariant_of-self-goal {𝓁}
+pool-impl-PagePool-free_page-invariant_of-self known =
+    let inv = known.invariant_of-self in
+    let pages = known.fields_of-self.pages in
+    let old_free = known.fields_of-self.free in
+    let new_free = known.borrow-push.new in
+    let old_alloc = known.fields_of-self.allocated in
+    let new_alloc = known.borrow-deref_mut.new in
+    let id = known.args.id in
+    let id_lt : id < length old_alloc = omega only (known.if-id-len.is, known.len.ensures.value) in
+    let old_alloc_id : get_elem? old_alloc id ≡ Some true =
+      grind only (known.element-value.is, known.deref.ensures.value, known.if-not-deref.is) in
+    let alloc_eq : new_alloc ≡ set old_alloc id false =
+      sym known.deref_mut.ensures.after ∙ known.end-value
+      ∙ ap (λ x. set x id false) known.deref_mut.ensures.before in
+    let free_eq : new_free ≡ old_free ++ [ id ] = known.push.ensures.value in
+    let same_len : length new_alloc ≡ length pages =
+      omega only (ap length alloc_eq, lengths, inv.same_len) in
+    let new_free_len : length new_free ≡ length old_free + 1 =
+      omega only (ap length free_eq, lengths) in
+    let free_bounds : (i : ℕ) → i < length new_free → get_or new_free i 0 < length pages =
+      λ i i_lt.
+        let split : (i < length old_free) ⊎ (i ≡ length old_free) = omega only (i_lt, new_free_len) in
+        elim split [
+          | inl old_i ↦ grind only (free_eq, get_or-append, old_i, inv.free_bounds i old_i)
+          | inr eq_i ↦ grind only (free_eq, eq_i, get_or-append_right, id_lt, inv.same_len)
+        ] in
+    let old_not_id : (i : ℕ) → i < length old_free → get_or old_free i 0 ≢ id =
+      λ i i_lt eq.
+        let f_eq : get_elem? old_alloc id ≡ Some false =
+          subst (λ x. get_elem? old_alloc x ≡ Some false) eq (inv.free_unallocated i i_lt) in
+        false≢true (grind only (f_eq, old_alloc_id)) in
+    let free_distinct : (i j : ℕ) → i < length new_free → j < length new_free → i ≢ j
+        → get_or new_free i 0 ≢ get_or new_free j 0 =
+      λ i j i_lt j_lt ne.
+        let si : (i < length old_free) ⊎ (i ≡ length old_free) = omega only (i_lt, new_free_len) in
+        let sj : (j < length old_free) ⊎ (j ≡ length old_free) = omega only (j_lt, new_free_len) in
+        elim si [
+          | inl oi ↦ elim sj [
+              | inl oj ↦ grind only (free_eq, get_or-append, oi, oj, inv.free_distinct i j oi oj ne)
+              | inr ej ↦ grind only (free_eq, get_or-append, get_or-append_right, oi, ej, old_not_id i oi)
+            ]
+          | inr ei ↦ elim sj [
+              | inl oj ↦ λ eq. old_not_id j oj (grind only (free_eq, get_or-append, get_or-append_right, ei, oj, eq))
+              | inr ej ↦ absurd (ne (ei ∙ sym ej))
+            ]
+        ] in
+    let free_unalloc : (i : ℕ) → i < length new_free
+        → get_elem? new_alloc (get_or new_free i 0) ≡ Some false =
+      λ i i_lt.
+        let split : (i < length old_free) ⊎ (i ≡ length old_free) = omega only (i_lt, new_free_len) in
+        elim split [
+          | inl oi ↦
+              let gi : get_or new_free i 0 ≡ get_or old_free i 0 =
+                grind only (free_eq, get_or-append, oi) in
+              let ne_id : get_or new_free i 0 ≢ id = subst (λ x. x ≢ id) (sym gi) (old_not_id i oi) in
+              ap (λ xs. get_elem? xs (get_or new_free i 0)) alloc_eq
+              ∙ at_set_other old_alloc id (get_or new_free i 0) false ne_id
+              ∙ ap (get_elem? old_alloc) gi
+              ∙ inv.free_unallocated i oi
+          | inr ei ↦
+              let gi : get_or new_free i 0 ≡ id = grind only (free_eq, get_or-append_right, ei) in
+              ap (λ xs. get_elem? xs (get_or new_free i 0)) alloc_eq
+              ∙ ap (get_elem? (set old_alloc id false)) gi
+              ∙ at_set_same old_alloc id false id_lt
+        ] in
+    let conservation : count_true new_alloc + length new_free ≡ length pages =
+      let ct_pos : 0 < count_true old_alloc = count_true-pos old_alloc id old_alloc_id in
+      let ct_eq : count_true new_alloc + 1 ≡ count_true old_alloc =
+        ap (λ xs. count_true xs + 1) alloc_eq ∙ count_true-set-false old_alloc id old_alloc_id in
+      omega only (ct_pos, ct_eq, new_free_len, inv.conservation) in
+    record {
+      same_len = same_len;
+      free_bounds = free_bounds;
+      free_distinct = free_distinct;
+      free_unallocated = free_unalloc;
+      conservation = conservation;
+    }
+
+pub pool-impl-PagePool-free_page-returns-clause-freed {𝓁}
+    : pool-impl-PagePool-free_page-returns-clause-freed-goal {𝓁}
+pool-impl-PagePool-free_page-returns-clause-freed known _ =
+    let inv = known.invariant_of-self in
+    let old_alloc = known.fields_of-self.allocated in
+    let new_alloc = known.borrow-deref_mut.new in
+    let id = known.args.id in
+    let id_lt : id < length old_alloc = omega only (known.if-id-len.is, known.len.ensures.value) in
+    let old_alloc_id : get_elem? old_alloc id ≡ Some true =
+      grind only (known.element-value.is, known.deref.ensures.value, known.if-not-deref.is) in
+    let alloc_eq : new_alloc ≡ set old_alloc id false =
+      sym known.deref_mut.ensures.after ∙ known.end-value
+      ∙ ap (λ x. set x id false) known.deref_mut.ensures.before in
+    (grind only (id_lt, inv.same_len, known.fields_of-self.is),
+      grind only (old_alloc_id, known.fields_of-self.is),
+      grind only (alloc_eq, known.fields_of-self.is, known.end-self),
+      grind only (known.fields_of-self.is, known.end-self),
+      grind only (known.push.ensures.value, known.fields_of-self.is, known.end-self))

@@ -1,0 +1,20 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+fn compute(a: u64, b: u64) -> u64 {
+    let prod = a * b;
+    let mut sum = prod + 10;
+    let mut i = 0;
+    while i < 4 {
+        sum += i;
+        i += 1;
+    }
+    sum - 4
+}
+
+#[unconfined]
+fn main() -> u8 {
+    // 6 * 5 = 30; + 10 = 40; + (0 + 1 + 2 + 3) = 46; - 4 = 42
+    let ans = compute(6, 5);
+    (ans & 0xff) as u8
+}

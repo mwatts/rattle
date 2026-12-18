@@ -1,0 +1,94 @@
+//! CLI driver for crash-consistent WAL append, recover, and tail-truncate operations.
+
+#![targets("x86_64-linux")]
+
+use rattle_wal::Wal;
+use std::env;
+
+#[unconfined]
+fn run_append(path: &str, payload: &[u8]) -> u8 {
+    let Ok(mut wal) = Wal::open(path) else {
+        eprintln!("wal_cli: failed to open {}", path);
+        return 1;
+    };
+    let Ok(written) = wal.append(payload) else {
+        eprintln!("wal_cli: append failed");
+        return 1;
+    };
+    println!("appended_bytes={}", written);
+    0
+}
+
+#[unconfined]
+fn run_recover(path: &str) -> u8 {
+    let Ok(mut wal) = Wal::open_existing(path) else {
+        eprintln!("wal_cli: failed to open {}", path);
+        return 1;
+    };
+    let Ok((records, summary)) = wal.recover() else {
+        eprintln!("wal_cli: recover failed");
+        return 1;
+    };
+    let count = records.len();
+    let mut i: usize = 0;
+    while i < count {
+        let rec = &records[i];
+        match core::str::from_utf8(rec.as_slice()) {
+            Ok(text) => println!("{}", text),
+            Err(_) => println!("<binary len={}>", rec.len()),
+        }
+        i += 1;
+    }
+    println!("valid_bytes={} dropped_bytes={}", summary.valid_bytes, summary.dropped_bytes);
+    0
+}
+
+#[unconfined]
+fn run_truncate(path: &str) -> u8 {
+    let Ok(mut wal) = Wal::open_existing(path) else {
+        eprintln!("wal_cli: failed to open {}", path);
+        return 1;
+    };
+    let Ok(summary) = wal.truncate_torn() else {
+        eprintln!("wal_cli: truncate failed");
+        return 1;
+    };
+    println!(
+        "truncated valid_bytes={} dropped_bytes={} records={}",
+        summary.valid_bytes, summary.dropped_bytes, summary.record_count
+    );
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: wal_cli <append|recover|truncate> <log_path> [payload]");
+        return 2;
+    };
+    let Some(path_bytes) = args.next_bytes() else {
+        eprintln!("wal_cli: missing <log_path>");
+        return 2;
+    };
+    let Ok(path) = core::str::from_utf8(path_bytes) else {
+        eprintln!("wal_cli: log_path must be valid UTF-8");
+        return 2;
+    };
+    if cmd == b"append" {
+        let Some(payload) = args.next_bytes() else {
+            eprintln!("wal_cli: append requires <payload>");
+            return 2;
+        };
+        return run_append(path, payload);
+    }
+    if cmd == b"recover" {
+        return run_recover(path);
+    }
+    if cmd == b"truncate" {
+        return run_truncate(path);
+    }
+    eprintln!("wal_cli: unknown command");
+    2
+}

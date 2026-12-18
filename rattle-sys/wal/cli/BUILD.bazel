@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "wal_cli",
+    deps = [
+        "//:rattle_sys",
+        "//wal:rattle_wal",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,285 @@
+-- Crash-Recovery Prefix Theorem and supporting disk-stream lemmas.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.rattle_sys.specs use
+    AreBytes, AreValidRecords, CrashOutcome, CrashRecoveryPrefixTheorem, DiskState, DiskStep,
+    IsPrefix, IsRecordPrefix, IsValidRecord, WalDiskInvariant, WalStep, crc32c_bit, crc32c_bits,
+    crc32c_bytes, crc32c_fold, crc32c_poly, crc32c_update_byte, decode_record_spec,
+    encode_record_bytes, encode_wal, le32, of_le32, record_header, recover_wal, recover_wal_fuel,
+    wal_append, wal_noop, wal_sync_ok
+from RattleDenotation.Platform use Exchange
+from RattleGenerated.Prelude use Bool, None, Option, Some, bit_xor, cond, drop, eqb, length, ltb, min, take
+from native.Bits use bit_xor-lt-two-pow
+from native.List use
+    drop-append_of_le, drop_left, length-append, length-drop, take-append_of_le, take-append-drop,
+    take-take, take_left
+from native.Nat use pow-add
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Little-endian bounds & round-trip
+
+pub length-little_endian : (k n : ℕ) → length (little_endian k n) ≡ k
+length-little_endian zero _ = refl
+length-little_endian (suc k) n = ap suc (length-little_endian k (n / 256))
+
+pub length-le32 : (n : ℕ) → length (le32 n) ≡ 4
+length-le32 n = length-little_endian 4 n
+
+pub of_little_endian-little_endian : (k n : ℕ) → n < 2 ^ (8 * k)
+    → of_little_endian (little_endian k n) ≡ n
+of_little_endian-little_endian zero n fits = omega only fits
+of_little_endian-little_endian (suc k) n fits =
+    let exp_eq : 8 * suc k ≡ 8 + 8 * k = omega only in
+    let split : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+      ap (λ e. 2 ^ e) exp_eq ∙ pow-add 2 8 (8 * k) in
+    let div_fits : n / 256 < 2 ^ (8 * k) = omega only (fits, split) in
+    let ih = of_little_endian-little_endian k (n / 256) div_fits in
+    omega only ih
+
+pub of_le32-le32 : (n : ℕ) → n < 2 ^ 32 → of_le32 (le32 n) ≡ n
+of_le32-le32 n fits = of_little_endian-little_endian 4 n fits
+
+-- ---- CRC32C 32-bit range
+
+pub crc32c_bit-lt : (c : ℕ) → c < 2 ^ 32 → crc32c_bit c < 2 ^ 32
+crc32c_bit-lt c c_lt =
+    let xor_lt : bit_xor (c / 2) crc32c_poly < 2 ^ 32 =
+      bit_xor-lt-two-pow 32 (c / 2) crc32c_poly (omega only c_lt) (omega only) in
+    grind only (c_lt, xor_lt)
+
+pub crc32c_bits-lt : (k c : ℕ) → c < 2 ^ 32 → crc32c_bits k c < 2 ^ 32
+crc32c_bits-lt zero c c_lt = c_lt
+crc32c_bits-lt (suc k) c c_lt = crc32c_bits-lt k (crc32c_bit c) (crc32c_bit-lt c c_lt)
+
+pub crc32c_update_byte-lt : (crc b : ℕ) → crc < 2 ^ 32 → b < 256 → crc32c_update_byte crc b < 2 ^ 32
+crc32c_update_byte-lt crc b crc_lt b_lt =
+    crc32c_bits-lt 8 (bit_xor crc b) (bit_xor-lt-two-pow 32 crc b crc_lt (omega only b_lt))
+
+pub crc32c_fold-lt : (crc : ℕ) (xs : List ℕ) → crc < 2 ^ 32 → AreBytes xs → crc32c_fold crc xs < 2 ^ 32
+crc32c_fold-lt crc [] crc_lt _ = crc_lt
+crc32c_fold-lt crc (b ∷ xs) crc_lt (b_lt, xs_ok) =
+    crc32c_fold-lt (crc32c_update_byte crc b) xs (crc32c_update_byte-lt crc b crc_lt b_lt) xs_ok
+
+pub crc32c_bytes-lt : (xs : List ℕ) → AreBytes xs → crc32c_bytes xs < 2 ^ 32
+crc32c_bytes-lt xs xs_ok =
+    bit_xor-lt-two-pow 32 (crc32c_fold 0xFFFFFFFF xs) 0xFFFFFFFF
+      (crc32c_fold-lt 0xFFFFFFFF xs (omega only) xs_ok) (omega only)
+
+-- ---- Record framing lemmas
+
+pub length-encode_record : (p : List ℕ) → length (encode_record_bytes p) ≡ 8 + length p
+length-encode_record p =
+    omega only (length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+      length-append (record_header p) p, length-le32 (length p), length-le32 (crc32c_bytes p))
+
+pub decode_encode_record : (p tail : List ℕ) → IsValidRecord p
+    → decode_record_spec (encode_record_bytes p ++ tail) ≡ Some (p, tail)
+decode_encode_record p tail (p_bytes, p_len_lt) =
+    let bytes = encode_record_bytes p ++ tail in
+    let assoc1 : bytes ≡ le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)) =
+      grind only append_assoc in
+    let len_eq : length bytes ≡ 8 + length p + length tail =
+      omega only (length-append (encode_record_bytes p) tail, length-encode_record p) in
+    let h_len : take 4 bytes ≡ le32 (length p) =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le32 (length p)))
+      ∙ take_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+    let d4 : drop 4 bytes ≡ le32 (crc32c_bytes p) ++ (p ++ tail) =
+      ap (drop 4) assoc1
+      ∙ ap (λ k. drop k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le32 (length p)))
+      ∙ drop_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+    let h_crc : take 4 (drop 4 bytes) ≡ le32 (crc32c_bytes p) =
+      ap (take 4) d4
+      ∙ ap (λ k. take k (le32 (crc32c_bytes p) ++ (p ++ tail))) (sym (length-le32 (crc32c_bytes p)))
+      ∙ take_left (le32 (crc32c_bytes p)) (p ++ tail) in
+    let d8 : drop 8 bytes ≡ p ++ tail =
+      grind only (assoc1, length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+        length-le32 (length p), length-le32 (crc32c_bytes p),
+        drop_left (le32 (length p) ++ le32 (crc32c_bytes p)) (p ++ tail), append_assoc) in
+    let len_val : of_le32 (take 4 bytes) ≡ length p =
+      ap of_le32 h_len ∙ of_le32-le32 (length p) p_len_lt in
+    let crc_val : of_le32 (take 4 (drop 4 bytes)) ≡ crc32c_bytes p =
+      ap of_le32 h_crc ∙ of_le32-le32 (crc32c_bytes p) (crc32c_bytes-lt p p_bytes) in
+    let p_eq : take (length p) (drop 8 bytes) ≡ p =
+      ap (take (length p)) d8 ∙ take_left p tail in
+    let t_eq : drop (length p) (drop 8 bytes) ≡ tail =
+      ap (drop (length p)) d8 ∙ drop_left p tail in
+    let rest_len : length (drop 8 bytes) ≡ length p + length tail =
+      omega only (ap length d8, length-append p tail) in
+    grind_qf (len_eq, len_val, crc_val, p_eq, t_eq, rest_len)
+
+-- A strict prefix of a framed record never decodes.
+pub decode_torn_prefix_none : (p tail torn rest : List ℕ)
+    → IsValidRecord p
+    → torn ++ rest ≡ encode_record_bytes p ++ tail
+    → length torn < 8 + length p
+    → decode_record_spec torn ≡ None
+decode_torn_prefix_none p tail torn rest (p_bytes, p_len_lt) eq short =
+    let split : (length torn < 8) ⊎ (8 ≤ length torn) = omega only short in
+    elim split [
+      | inl lt8 ↦ grind_qf lt8
+      | inr ge8 ↦
+          let torn_take : torn ≡ take (length torn) (encode_record_bytes p ++ tail) =
+            sym (take_left torn rest) ∙ ap (take (length torn)) eq in
+          let assoc1 : encode_record_bytes p ++ tail ≡ le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)) =
+            grind only append_assoc in
+          let min_eq : min 4 (length torn) ≡ 4 = omega only ge8 in
+          let take4_eq : take 4 torn ≡ le32 (length p) =
+            ap (take 4) torn_take
+            ∙ take-take 4 (length torn) (encode_record_bytes p ++ tail)
+            ∙ ap (λ k. take k (encode_record_bytes p ++ tail)) min_eq
+            ∙ ap (take 4) assoc1
+            ∙ ap (λ k. take k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le32 (length p)))
+            ∙ take_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+          let len_val : of_le32 (take 4 torn) ≡ length p =
+            ap of_le32 take4_eq ∙ of_le32-le32 (length p) p_len_lt in
+          let d8_len : length (drop 8 torn) < length p =
+            omega only (length-drop 8 torn, ge8, short) in
+          grind_qf (ge8, len_val, d8_len)
+    ]
+
+-- A prefix containing at least one full framed record peels off cleanly.
+pub split_torn_prefix : (p tail torn rest : List ℕ)
+    → torn ++ rest ≡ encode_record_bytes p ++ tail
+    → 8 + length p ≤ length torn
+    → (torn ≡ encode_record_bytes p ++ drop (8 + length p) torn)
+      × (drop (8 + length p) torn ++ rest ≡ tail)
+split_torn_prefix p tail torn rest eq ge =
+    let rec_len : length (encode_record_bytes p) ≡ 8 + length p = length-encode_record p in
+    let pref_eq : take (8 + length p) torn ≡ encode_record_bytes p =
+      sym (take-append_of_le (8 + length p) torn rest ge)
+      ∙ ap (take (8 + length p)) eq
+      ∙ ap (λ k. take k (encode_record_bytes p ++ tail)) (sym rec_len)
+      ∙ take_left (encode_record_bytes p) tail in
+    let torn_split : torn ≡ encode_record_bytes p ++ drop (8 + length p) torn =
+      sym (take-append-drop (8 + length p) torn) ∙ ap (λ x. x ++ drop (8 + length p) torn) pref_eq in
+    let rest_split : drop (8 + length p) torn ++ rest ≡ tail =
+      sym (drop-append_of_le (8 + length p) torn rest ge)
+      ∙ ap (drop (8 + length p)) eq
+      ∙ ap (λ k. drop k (encode_record_bytes p ++ tail)) (sym rec_len)
+      ∙ drop_left (encode_record_bytes p) tail in
+    (torn_split, rest_split)
+
+-- ---- Recovery prefix theorem over arbitrary torn prefixes
+
+recover_wal_fuel_pending :
+    (fuel : ℕ) (pending_recs : List (List ℕ)) (torn : List ℕ)
+    → AreValidRecords pending_recs
+    → IsPrefix torn (encode_wal pending_recs)
+    → length torn ≤ fuel
+    → (rec_pending : List (List ℕ))
+      × IsRecordPrefix rec_pending pending_recs
+      × (recover_wal_fuel fuel torn ≡ rec_pending)
+recover_wal_fuel_pending zero pending_recs torn _ _ len_le =
+    let torn_nil : torn ≡ [] = grind only len_le in
+    ([], (pending_recs, refl), refl)
+recover_wal_fuel_pending (suc fuel) [] torn _ (rest, eq) _ =
+    let torn_nil : torn ≡ [] = grind only (eq, length-append torn rest) in
+    ([], ([], refl), ap (recover_wal_fuel (suc fuel)) torn_nil)
+recover_wal_fuel_pending (suc fuel) (p ∷ rest_recs) torn (p_ok, rest_ok) (rest, eq) len_le =
+    let split : (length torn < 8 + length p) ⊎ (8 + length p ≤ length torn) = omega in
+    elim split [
+      | inl short ↦
+          let dec_none : decode_record_spec torn ≡ None =
+            decode_torn_prefix_none p (encode_wal rest_recs) torn rest p_ok eq short in
+          ([], (p ∷ rest_recs, refl), ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_none)
+      | inr ge ↦
+          let (torn_split, rest_split) = split_torn_prefix p (encode_wal rest_recs) torn rest eq ge in
+          let torn' = drop (8 + length p) torn in
+          let dec_some : decode_record_spec torn ≡ Some (p, torn') =
+            ap decode_record_spec torn_split ∙ decode_encode_record p torn' p_ok in
+          let len' : length torn' ≤ fuel =
+            omega only (length-drop (8 + length p) torn, ge, len_le) in
+          let (rec_tail, (dropped, pref_eq), rec_eq) =
+            recover_wal_fuel_pending fuel rest_recs torn' rest_ok (rest, rest_split) len' in
+          (p ∷ rec_tail, (dropped, ap (λ xs. p ∷ xs) pref_eq),
+            ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_some
+            ∙ ap (λ xs. p ∷ xs) rec_eq)
+    ]
+
+recover_wal_fuel_durable :
+    (fuel : ℕ) (durable_recs pending_recs : List (List ℕ)) (torn : List ℕ)
+    → AreValidRecords durable_recs
+    → AreValidRecords pending_recs
+    → IsPrefix torn (encode_wal pending_recs)
+    → length (encode_wal durable_recs ++ torn) ≤ fuel
+    → (rec_pending : List (List ℕ))
+      × IsRecordPrefix rec_pending pending_recs
+      × (recover_wal_fuel fuel (encode_wal durable_recs ++ torn) ≡ durable_recs ++ rec_pending)
+recover_wal_fuel_durable fuel [] pending_recs torn _ pend_ok pref len_le =
+    recover_wal_fuel_pending fuel pending_recs torn pend_ok pref len_le
+recover_wal_fuel_durable zero (d ∷ _) _ _ _ _ _ len_le =
+    absurd (omega only (len_le, length-append (encode_wal (d ∷ _)) _,
+      length-append (encode_record_bytes d) _, length-encode_record d))
+recover_wal_fuel_durable (suc fuel) (d ∷ rest_dur) pending_recs torn (d_ok, dur_ok) pend_ok pref len_le =
+    let tail = encode_wal rest_dur ++ torn in
+    let bytes = encode_wal (d ∷ rest_dur) ++ torn in
+    let bytes_eq : bytes ≡ encode_record_bytes d ++ tail = grind only append_assoc in
+    let dec_some : decode_record_spec bytes ≡ Some (d, tail) =
+      ap decode_record_spec bytes_eq ∙ decode_encode_record d tail d_ok in
+    let len_tail : length tail ≤ fuel =
+      omega only (len_le, ap length bytes_eq, length-append (encode_record_bytes d) tail,
+        length-encode_record d) in
+    let (rec_pending, pref_proof, rec_eq) =
+      recover_wal_fuel_durable fuel rest_dur pending_recs torn dur_ok pend_ok pref len_tail in
+    (rec_pending, pref_proof,
+      ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_some
+      ∙ ap (λ xs. d ∷ xs) rec_eq)
+
+-- Main Theorem: Crash-Recovery Prefix Theorem
+pub crash_recovery_prefix : CrashRecoveryPrefixTheorem
+crash_recovery_prefix s durable_recs pending_recs disk (dur_eq, pend_eq, dur_ok, pend_ok) (torn, (rest, torn_eq), disk_eq) =
+    let bytes_eq : disk ≡ encode_wal durable_recs ++ torn =
+      disk_eq ∙ ap (λ d. d ++ torn) dur_eq in
+    let torn_pref : IsPrefix torn (encode_wal pending_recs) =
+      (rest, torn_eq ∙ pend_eq) in
+    let (rec_pending, pref_proof, rec_eq) =
+      recover_wal_fuel_durable (length disk) durable_recs pending_recs torn dur_ok pend_ok torn_pref
+        (omega only (ap length bytes_eq)) in
+    (rec_pending, pref_proof, ap (recover_wal_fuel (length disk)) bytes_eq ∙ rec_eq)
+
+-- ---- WalStep invariant preservation
+
+pub are_valid_append : (xs ys : List (List ℕ))
+    → AreValidRecords xs → AreValidRecords ys → AreValidRecords (xs ++ ys)
+are_valid_append [] _ _ ok_y = ok_y
+are_valid_append (_ ∷ xs) ys (ok_x, ok_xs) ok_y = (ok_x, are_valid_append xs ys ok_xs ok_y)
+
+pub encode_wal-append : (xs ys : List (List ℕ))
+    → encode_wal (xs ++ ys) ≡ encode_wal xs ++ encode_wal ys
+encode_wal-append [] _ = refl
+encode_wal-append (x ∷ xs) ys =
+    ap (λ rest. encode_record_bytes x ++ rest) (encode_wal-append xs ys)
+    ∙ sym (append_assoc (encode_record_bytes x) (encode_wal xs) (encode_wal ys))
+
+pub wal_step_preserves_invariant :
+    (descriptor : ℕ) (before after : DiskState) (call : Exchange)
+    (d1 p1 d2 p2 : List (List ℕ))
+    → WalDiskInvariant before d1 p1
+    → WalStep descriptor before call after d1 p1 d2 p2
+    → WalDiskInvariant after d2 p2
+wal_step_preserves_invariant _ before after _ d1 p1 d2 p2 (dur_eq, pend_eq, dur_ok, pend_ok)
+    (wal_append batch batch_ok _ _ after_eq d_eq p_eq) =
+    (ap (λ x. x.durable) after_eq ∙ dur_eq ∙ ap encode_wal (sym d_eq),
+      ap (λ x. x.pending) after_eq
+      ∙ ap (λ p. p ++ encode_wal batch) pend_eq
+      ∙ sym (encode_wal-append p1 batch)
+      ∙ ap encode_wal (sym p_eq),
+      subst AreValidRecords (sym d_eq) dur_ok,
+      subst AreValidRecords (sym p_eq) (are_valid_append p1 batch pend_ok batch_ok))
+wal_step_preserves_invariant _ before after _ d1 p1 d2 p2 (dur_eq, pend_eq, dur_ok, pend_ok)
+    (wal_sync_ok _ after_eq d_eq p_eq) =
+    (ap (λ x. x.durable) after_eq
+      ∙ ap₂ ◌++◌ dur_eq pend_eq
+      ∙ sym (encode_wal-append d1 p1)
+      ∙ ap encode_wal (sym d_eq),
+      ap (λ x. x.pending) after_eq ∙ ap encode_wal (sym p_eq),
+      subst AreValidRecords (sym d_eq) (are_valid_append d1 p1 dur_ok pend_ok),
+      subst AreValidRecords (sym p_eq) tt)
+wal_step_preserves_invariant _ before after _ d1 p1 d2 p2 inv (wal_noop _ after_eq d_eq p_eq) =
+    subst (λ s. WalDiskInvariant s d2 p2) (sym after_eq)
+      (subst (λ d. WalDiskInvariant before d p2) (sym d_eq)
+        (subst (λ p. WalDiskInvariant before d1 p) (sym p_eq) inv))

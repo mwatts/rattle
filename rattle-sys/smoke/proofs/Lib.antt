@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.wal_smoke.crate.needs use
+    main-page-requires-goal, main-page_mut-page0-requires-goal
+from RattleGenerated.Prelude use Bool, Some, false, length, true, ◌≢◌
+from native.List use get_elem?, lengths, set
+from std.Bool use false≢true
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    (with_elements, append-nil, append_assoc, at_set_other, at_set_same, false≢true)
+
+pub main-page_mut-page0-requires {𝓁} : main-page_mut-page0-requires-goal {𝓁}
+main-page_mut-page0-requires known =
+    let p0 = known.in-Some-alloc.field-0 in
+    let p1 = known.in-Some-alloc-2.field-0 in
+    let h0 = known.alloc-p0.ensures.ok p0 known.in-Some-alloc.is in
+    let h1 = known.alloc-p1.ensures.ok p1 known.in-Some-alloc-2.is in
+    let p0_lt_alloc : p0 < length known.new-pool.result.allocated =
+      omega only (h0.0, known.new-pool.ensures.value) in
+    let a1_p0 : get_elem? known.borrow-alloc.new.allocated p0 ≡ Some true =
+      ap (λ xs. get_elem? xs p0) h0.2
+      ∙ at_set_same known.new-pool.result.allocated p0 true p0_lt_alloc in
+    let p1_ne_p0 : p1 ≢ p0 =
+      λ eq. false≢true (grind only (subst (λ x. get_elem? known.borrow-alloc.new.allocated x ≡ Some false) eq h1.1, a1_p0)) in
+    let a2_p0 : get_elem? known.borrow-alloc-2.new.allocated p0 ≡ Some true =
+      ap (λ xs. get_elem? xs p0) h1.2
+      ∙ at_set_other known.borrow-alloc.new.allocated p1 p0 true (λ eq. p1_ne_p0 (sym eq))
+      ∙ a1_p0 in
+    (omega only (h0.0, ap length h0.3, ap length h1.3), a2_p0)
+
+pub main-page-requires {𝓁} : main-page-requires-goal {𝓁}
+main-page-requires known =
+    let p0 = known.in-Some-alloc.field-0 in
+    let p1 = known.in-Some-alloc-2.field-0 in
+    let h0 = known.alloc-p0.ensures.ok p0 known.in-Some-alloc.is in
+    let h1 = known.alloc-p1.ensures.ok p1 known.in-Some-alloc-2.is in
+    let p0_lt_alloc : p0 < length known.new-pool.result.allocated =
+      omega only (h0.0, known.new-pool.ensures.value) in
+    let a1_p0 : get_elem? known.borrow-alloc.new.allocated p0 ≡ Some true =
+      ap (λ xs. get_elem? xs p0) h0.2
+      ∙ at_set_same known.new-pool.result.allocated p0 true p0_lt_alloc in
+    let p1_ne_p0 : p1 ≢ p0 =
+      λ eq. false≢true (grind only (subst (λ x. get_elem? known.borrow-alloc.new.allocated x ≡ Some false) eq h1.1, a1_p0)) in
+    let a2_p0 : get_elem? known.borrow-alloc-2.new.allocated p0 ≡ Some true =
+      ap (λ xs. get_elem? xs p0) h1.2
+      ∙ at_set_other known.borrow-alloc.new.allocated p1 p0 true (λ eq. p1_ne_p0 (sym eq))
+      ∙ a1_p0 in
+    (omega only (h0.0, ap length h0.3, ap length h1.3, ap length known.page_mut-page0.ensures.after.0, lengths),
+      ap (λ xs. get_elem? xs p0) known.page_mut-page0.ensures.after.2 ∙ a2_p0)

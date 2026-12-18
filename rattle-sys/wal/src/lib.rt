@@ -1,0 +1,184 @@
+//! Crash-consistent write-ahead log (WAL) framing, recovery, and file-backed durability wrapper.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use rattle_sys::codec::{decode_record, encode_record};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Error, ErrorKind, Read, Seek, SeekFrom, Write};
+
+#[derive(Drop)]
+pub struct RecoveredLog {
+    pub records: Vec<Vec<u8>>,
+    pub valid_bytes: usize,
+}
+
+impl Model for RecoveredLog {
+    ghost Value = { specs.RecoveredModel };
+    ghost RecoveredLog = {
+        λ records valid_bytes. record { records = records; valid_bytes = valid_bytes }
+    };
+}
+
+#[derive(Drop)]
+pub struct RecoveredSummary {
+    pub record_count: usize,
+    pub valid_bytes: usize,
+    pub dropped_bytes: usize,
+}
+
+/// Appends a CRC32C-framed record `[len: u32 LE][crc32c: u32 LE][payload]` to `out`.
+#[total]
+pub fn append_encoded(out: &mut Vec<u8>, payload: &[u8]) -> Option<usize>
+    ensures rejected { result ≡ None → out.new ≡ out.old }
+    ensures appended {
+        (n : ℕ) → result ≡ Some n
+        → (n ≡ 8 + length payload.now)
+          × (length payload.now < 2 ^ 32)
+          × (out.new ≡ out.old ++ specs.encode_record_bytes payload.now)
+    }
+{
+    let plen = payload.len();
+    if plen > (u32::MAX as usize) {
+        return None;
+    }
+    let frame_len = 8 + plen;
+    let mut frame = Vec::new();
+    frame.extend_with_copies(0u8, frame_len);
+    let Some(n) = encode_record(frame.as_mut_slice(), payload) else {
+        return None;
+    };
+    out.extend_from_bytes(frame.as_slice());
+    Some(n)
+}
+
+/// Scans concatenated framed records from `buf`, stopping cleanly at any incomplete or CRC-mismatched tail.
+#[total]
+pub fn recover_log(buf: &[u8]) -> RecoveredLog
+    ensures {
+        (result.records ≡ specs.recover_wal buf.now)
+        × (result.valid_bytes ≤ length buf.now)
+        × (specs.encode_wal result.records ≡ take result.valid_bytes buf.now)
+        × specs.AreValidRecords result.records
+        × (specs.decode_record_spec (drop result.valid_bytes buf.now) ≡ None)
+    }
+{
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut rest: &[u8] = buf;
+    let mut valid_bytes: usize = 0;
+    'scan: loop {
+        let Some((payload, tail)) = decode_record(rest) else {
+            break;
+        };
+        let mut item: Vec<u8> = Vec::new();
+        item.extend_from_bytes(payload);
+        records.push(item);
+        valid_bytes += 8 + payload.len();
+        rest = tail;
+    }
+    RecoveredLog { records, valid_bytes }
+}
+
+/// Returns the recovered record payloads matching `specs.recover_wal buf.now`.
+#[total]
+pub fn recover_bytes(buf: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.recover_wal buf.now }
+{
+    recover_log(buf).records
+}
+
+/// File-backed crash-consistent append-only WAL.
+#[derive(Drop)]
+pub struct Wal {
+    file: File,
+}
+
+impl Wal {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn open(path: &str) -> io::Result<Wal> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        let file = opts.open(path)?;
+        Ok(Wal { file })
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn open_existing(path: &str) -> io::Result<Wal> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        let file = opts.open(path)?;
+        Ok(Wal { file })
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn append(&mut self, payload: &[u8]) -> io::Result<usize> {
+        let mut frame = Vec::new();
+        let Some(n) = append_encoded(&mut frame, payload) else {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        };
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(frame.as_slice())?;
+        self.file.sync_data()?;
+        Ok(n)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read_raw(&mut self) -> io::Result<Vec<u8>> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::new();
+        self.file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn recover(&mut self) -> io::Result<(Vec<Vec<u8>>, RecoveredSummary)> {
+        let buf = self.read_raw()?;
+        let total_len = buf.len();
+        let log = recover_log(buf.as_slice());
+        let valid_bytes = log.valid_bytes;
+        let record_count = log.records.len();
+        Ok((
+            log.records,
+            RecoveredSummary {
+                record_count,
+                valid_bytes,
+                dropped_bytes: total_len - valid_bytes,
+            },
+        ))
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn truncate_torn(&mut self) -> io::Result<RecoveredSummary> {
+        let buf = self.read_raw()?;
+        let total_len = buf.len();
+        let log = recover_log(buf.as_slice());
+        let valid_bytes = log.valid_bytes;
+        let record_count = log.records.len();
+        self.file.set_len(valid_bytes as u64)?;
+        self.file.sync_data()?;
+        Ok(RecoveredSummary {
+            record_count,
+            valid_bytes,
+            dropped_bytes: total_len - valid_bytes,
+        })
+    }
+}

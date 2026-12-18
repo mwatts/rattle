@@ -1,0 +1,81 @@
+-- Pure specifications for little-endian codecs, CRC32C, record framing, and PagePool invariants.
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, take, true
+from native.List use get_elem?, get_or
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- Little-endian u32 and u64
+
+abbrev pub le32 : ℕ → List ℕ
+le32 n = little_endian 4 n
+
+abbrev pub le64 : ℕ → List ℕ
+le64 n = little_endian 8 n
+
+abbrev pub of_le32 : List ℕ → ℕ
+of_le32 = of_little_endian
+
+abbrev pub of_le64 : List ℕ → ℕ
+of_le64 = of_little_endian
+
+-- ---- CRC32C (Castagnoli, reflected polynomial 0x82F63B78)
+
+abbrev pub crc32c_poly : ℕ
+crc32c_poly = 0x82F63B78
+
+abbrev pub crc32c_bit : ℕ → ℕ
+crc32c_bit c = cond (eqb (bit_and c 1) 0) (c / 2) (bit_xor (c / 2) crc32c_poly)
+
+abbrev pub crc32c_bits : ℕ → ℕ → ℕ
+crc32c_bits zero c = c
+crc32c_bits (suc k) c = crc32c_bits k (crc32c_bit c)
+
+abbrev pub crc32c_update_byte : ℕ → ℕ → ℕ
+crc32c_update_byte crc byte = crc32c_bits 8 (bit_xor crc byte)
+
+abbrev pub crc32c_fold : ℕ → List ℕ → ℕ
+crc32c_fold crc [] = crc
+crc32c_fold crc (b ∷ rest) = crc32c_fold (crc32c_update_byte crc b) rest
+
+abbrev pub crc32c_bytes : List ℕ → ℕ
+crc32c_bytes bytes = bit_xor (crc32c_fold 0xFFFFFFFF bytes) 0xFFFFFFFF
+
+-- ---- Record framing: [len: u32 LE][crc32c(payload): u32 LE][payload]
+
+abbrev pub record_header : List ℕ → List ℕ
+record_header payload = le32 (length payload) ++ le32 (crc32c_bytes payload)
+
+abbrev pub encode_record_bytes : List ℕ → List ℕ
+encode_record_bytes payload = record_header payload ++ payload
+
+abbrev pub ValidRecordPrefix : List ℕ → List ℕ → List ℕ → Type 0
+ValidRecordPrefix bytes payload tail =
+    (length payload < 2 ^ 32)
+    × (bytes ≡ encode_record_bytes payload ++ tail)
+
+abbrev pub decode_record_spec : List ℕ → Option (List ℕ × List ℕ)
+decode_record_spec bytes =
+    cond (ltb (length bytes) 8) None
+      (let len = of_le32 (take 4 bytes) in
+       let expected_crc = of_le32 (take 4 (drop 4 bytes)) in
+       let rest = drop 8 bytes in
+       cond (ltb (length rest) len) None
+         (let payload = take len rest in
+          let tail = drop len rest in
+          cond (eqb (crc32c_bytes payload) expected_crc)
+            (Some (payload, tail))
+            None))
+
+-- ---- PagePool helpers
+
+abbrev pub count_true : List Bool → ℕ
+count_true [] = 0
+count_true (b ∷ rest) = cond b 1 0 + count_true rest
+
+pub record PoolModel : Type 0 where
+  pub pages : List (List ℕ)
+  pub free : List ℕ
+  pub allocated : List Bool

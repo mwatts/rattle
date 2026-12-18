@@ -1,0 +1,15 @@
+-- Root specifications module for rattle-sys.
+
+pub mod Records
+pub mod CrashDisk
+
+pub from Rattle.rattle_sys.specs.Records use
+    PoolModel, ValidRecordPrefix, count_true, crc32c_bit, crc32c_bits, crc32c_bytes, crc32c_fold,
+    crc32c_poly, crc32c_update_byte, decode_record_spec, encode_record_bytes, le32, le64, of_le32,
+    of_le64, record_header
+
+pub from Rattle.rattle_sys.specs.CrashDisk use
+    AppendOnlySession, AreBytes, AreValidRecords, CrashOutcome, CrashRecoveryPrefixTheorem,
+    DiskState, DiskStep, DiskTrace, IsPrefix, IsRecordPrefix, IsValidRecord, WalDiskInvariant,
+    WalStep, empty_disk, encode_wal, recover_wal, recover_wal_fuel, visible_bytes, wal_append,
+    wal_noop, wal_sync_ok

@@ -1,0 +1,154 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.rattle_sys.specs use AreBytes, crc32c_bytes, le32, record_header
+from Rattle.rattle_wal.crate.needs use recover_log-scan-preserved-goal
+from Rattle.rattle_wal.specs use
+    AreValidRecords, IsValidRecord, decode_record_spec, encode_record_bytes, encode_wal,
+    recover_wal, recover_wal_fuel
+from RattleChecker.Goals.EachItem use EachItem
+from RattleGenerated.Prelude use
+    None, Option, Some, drop, length, ltb, take, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use
+    drop-drop, drop_left, length-append, length-drop, take-add, take_left
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌ as path_eq
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- Convert Rattle's EachItem (< 256) range fact to AreBytes.
+each_item_are_bytes {𝓁} : (xs : List ℕ) → EachItem {𝓁, 0} ℕ (λ item. item < 256) xs → AreBytes xs
+each_item_are_bytes [] _ = tt
+each_item_are_bytes (x ∷ xs) h = (h 0 x refl, each_item_are_bytes xs (λ i y eq. h (suc i) y eq))
+
+length-little_endian : (k n : ℕ) → length (little_endian k n) ≡ k
+length-little_endian zero _ = refl
+length-little_endian (suc k) n = ap suc (length-little_endian k (n / 256))
+
+length-encode_record : (p : List ℕ) → length (encode_record_bytes p) ≡ 8 + length p
+length-encode_record p =
+    omega only (length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+      length-append (record_header p) p, length-little_endian 4 (length p),
+      length-little_endian 4 (crc32c_bytes p))
+
+are_valid_append : (xs ys : List (List ℕ))
+    → AreValidRecords xs → AreValidRecords ys → AreValidRecords (xs ++ ys)
+are_valid_append [] _ _ ok_y = ok_y
+are_valid_append (_ ∷ xs) ys (ok_x, ok_xs) ok_y = (ok_x, are_valid_append xs ys ok_xs ok_y)
+
+encode_wal-append : (xs ys : List (List ℕ))
+    → encode_wal (xs ++ ys) ≡ encode_wal xs ++ encode_wal ys
+encode_wal-append [] _ = refl
+encode_wal-append (x ∷ xs) ys =
+    ap (λ rest. encode_record_bytes x ++ rest) (encode_wal-append xs ys)
+    ∙ sym (append_assoc (encode_record_bytes x) (encode_wal xs) (encode_wal ys))
+
+-- Extracting the tail length bound from decode_record_spec.
+decode_record_spec-shorter : (bytes p t : List ℕ)
+    → decode_record_spec bytes ≡ Some (p, t)
+    → length t + 8 ≤ length bytes
+decode_record_spec-shorter bytes p t eq =
+    let ge8 : 8 ≤ length bytes = grind_qf eq in
+    let rest = drop 8 bytes in
+    let split : (length rest < Rattle.rattle_sys.specs.of_le32 (take 4 bytes))
+              ⊎ (Rattle.rattle_sys.specs.of_le32 (take 4 bytes) ≤ length rest) = omega in
+    elim split [
+      | inl short ↦ absurd (grind_qf (eq, ge8, short))
+      | inr ge_len ↦
+          let t_eq : t ≡ drop (Rattle.rattle_sys.specs.of_le32 (take 4 bytes)) rest = grind_qf (eq, ge8, ge_len) in
+          omega only (ap length t_eq, length-drop (Rattle.rattle_sys.specs.of_le32 (take 4 bytes)) rest,
+            length-drop 8 bytes, ge8, ge_len)
+    ]
+
+-- Fuel irrelevance whenever fuel >= length bytes.
+recover_wal_fuel_irrel : (f1 f2 : ℕ) (bytes : List ℕ)
+    → length bytes ≤ f1
+    → length bytes ≤ f2
+    → recover_wal_fuel f1 bytes ≡ recover_wal_fuel f2 bytes
+recover_wal_fuel_irrel zero zero _ _ _ = refl
+recover_wal_fuel_irrel zero (suc f2) bytes h1 _ =
+    let nil_eq : bytes ≡ [] = grind only h1 in
+    sym (ap (recover_wal_fuel (suc f2)) nil_eq)
+recover_wal_fuel_irrel (suc f1) zero bytes _ h2 =
+    let nil_eq : bytes ≡ [] = grind only h2 in
+    ap (recover_wal_fuel (suc f1)) nil_eq
+recover_wal_fuel_irrel (suc f1) (suc f2) bytes h1 h2 =
+    go (decode_record_spec bytes) refl (λ xs a b. recover_wal_fuel_irrel f1 f2 xs a b)
+  where
+    go : (r : Option (List ℕ × List ℕ)) → decode_record_spec bytes ≡ r
+        → ((xs : List ℕ) → length xs ≤ f1 → length xs ≤ f2 → recover_wal_fuel f1 xs ≡ recover_wal_fuel f2 xs)
+        → elim r [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel f1 pair.1 ]
+        ≡ elim r [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel f2 pair.1 ]
+    go None _ _ = refl
+    go (Some pair) eq rec =
+        let shorter : length pair.1 + 8 ≤ length bytes =
+          decode_record_spec-shorter bytes pair.0 pair.1 eq in
+        let ih = rec pair.1 (omega only (shorter, h1)) (omega only (shorter, h2)) in
+        ap (λ xs. pair.0 ∷ xs) ih
+
+recover_wal_cons : (p tail : List ℕ)
+    → decode_record_spec (encode_record_bytes p ++ tail) ≡ Some (p, tail)
+    → recover_wal (encode_record_bytes p ++ tail) ≡ p ∷ recover_wal tail
+recover_wal_cons p tail dec_eq =
+    let bytes = encode_record_bytes p ++ tail in
+    let len_eq : length bytes ≡ suc (7 + length p + length tail) =
+      omega only (length-append (encode_record_bytes p) tail, length-encode_record p) in
+    let step1 : recover_wal bytes ≡ p ∷ recover_wal_fuel (7 + length p + length tail) tail =
+      ap (λ f. recover_wal_fuel f bytes) len_eq
+      ∙ ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel (7 + length p + length tail) pair.1 ]) dec_eq in
+    let irrel : recover_wal_fuel (7 + length p + length tail) tail ≡ recover_wal tail =
+      recover_wal_fuel_irrel (7 + length p + length tail) (length tail) tail omega omega in
+    step1 ∙ ap (λ xs. p ∷ xs) irrel
+
+pub recover_log-scan-preserved {𝓁} : recover_log-scan-preserved-goal {𝓁}
+recover_log-scan-preserved known =
+    let ih = known.scan.invariant in
+    let buf = known.args.buf.now in
+    let rest = known.scan.rest.now in
+    let payload = known.in-Some.field-0.0.now in
+    let tail = known.in-Some.field-0.1.now in
+    let dec = known.decode_record-payload.ensures.found known.in-Some.field-0.0 known.in-Some.field-0.1 known.in-Some.is in
+    let item = known.borrow-extend_from_bytes.new in
+    let item_eq : item ≡ payload = known.extend_from_bytes.ensures.value ∙ ap (λ xs. xs ++ payload) known.new-item.ensures.value in
+    let new_records = known.borrow-push.new in
+    let rec_eq : new_records ≡ known.scan.records ++ [ payload ] =
+      known.push.ensures.value ∙ ap (λ x. known.scan.records ++ [ x ]) item_eq in
+    let v_new = known.valid_bytes.result in
+    let v_eq : v_new ≡ known.scan.valid_bytes + (8 + length payload) =
+      known.valid_bytes.is ∙ ap (λ k. known.scan.valid_bytes + (8 + k)) known.len.ensures.value in
+    let len_rest : length rest ≡ 8 + length payload + length tail =
+      omega only (ap length dec.2, length-append (encode_record_bytes payload) tail, length-encode_record payload) in
+    let part0 : v_new + length tail ≡ length buf = omega only (ih.0, v_eq, len_rest) in
+    let part1 : tail ≡ drop v_new buf =
+      sym (ap (λ k. drop k (encode_record_bytes payload ++ tail)) (sym (length-encode_record payload))
+           ∙ drop_left (encode_record_bytes payload) tail)
+      ∙ ap (drop (8 + length payload)) (sym dec.2 ∙ ih.1)
+      ∙ drop-drop (8 + length payload) known.scan.valid_bytes buf
+      ∙ ap (λ k. drop k buf) (sym v_eq) in
+    let part2 : new_records ++ recover_wal tail ≡ recover_wal buf =
+      ap (λ rs. rs ++ recover_wal tail) rec_eq
+      ∙ append_assoc known.scan.records [ payload ] (recover_wal tail)
+      ∙ ap (λ rs. known.scan.records ++ rs)
+          (sym (ap recover_wal dec.2 ∙ recover_wal_cons payload tail (ap decode_record_spec (sym dec.2) ∙ dec.0)))
+      ∙ ih.2 in
+    let enc_pref : encode_record_bytes payload ≡ take (8 + length payload) rest =
+      sym (ap (λ k. take k (encode_record_bytes payload ++ tail)) (sym (length-encode_record payload))
+           ∙ take_left (encode_record_bytes payload) tail)
+      ∙ ap (take (8 + length payload)) (sym dec.2) in
+    let part3 : encode_wal new_records ≡ take v_new buf =
+      ap encode_wal rec_eq
+      ∙ encode_wal-append known.scan.records [ payload ]
+      ∙ ap (λ x. encode_wal known.scan.records ++ x) (append-nil (encode_record_bytes payload))
+      ∙ ap₂ ◌++◌ ih.3 (enc_pref ∙ ap (take (8 + length payload)) ih.1)
+      ∙ sym (take-add known.scan.valid_bytes (8 + length payload) buf)
+      ∙ ap (λ k. take k buf) (sym v_eq) in
+    let payload_ok : IsValidRecord payload =
+      (each_item_are_bytes {𝓁} payload known.ranges-payload.payload-items, dec.1) in
+    let part4 : AreValidRecords new_records =
+      subst AreValidRecords (sym rec_eq)
+        (are_valid_append known.scan.records [ payload ] ih.4 (payload_ok, tt)) in
+    (part0, part1, part2, part3, part4)

@@ -1,0 +1,58 @@
+-- Helper lemmas for PagePool invariants.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_sys.specs use count_true
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, false, length, take, true, ◌≢◌
+from native.List use
+    drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-set, set,
+    set_of_length-le, take-append-drop, take_of_length-le
+from std.Bool use false≢true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub count_true-append : (xs ys : List Bool) → count_true (xs ++ ys) ≡ count_true xs + count_true ys
+count_true-append [] ys = omega
+count_true-append (x ∷ xs) ys = omega (count_true-append xs ys)
+
+pub count_true-pos : (xs : List Bool) (i : ℕ) → get_elem? xs i ≡ Some true → 0 < count_true xs
+count_true-pos [] _ h = absurd (grind only (h, get_elem?-eq-none))
+count_true-pos (false ∷ xs) zero h = absurd (grind only h)
+count_true-pos (true ∷ xs) zero _ = omega
+count_true-pos (x ∷ xs) (suc i) h = omega (count_true-pos xs i h)
+
+pub count_true-set-true : (xs : List Bool) (i : ℕ)
+    → get_elem? xs i ≡ Some false
+    → count_true (set xs i true) ≡ count_true xs + 1
+count_true-set-true [] _ h = absurd (grind only (h, get_elem?-eq-none))
+count_true-set-true (false ∷ xs) zero _ = omega
+count_true-set-true (true ∷ xs) zero h = absurd (grind only h)
+count_true-set-true (x ∷ xs) (suc i) h = omega (count_true-set-true xs i h)
+
+pub count_true-set-false : (xs : List Bool) (i : ℕ)
+    → get_elem? xs i ≡ Some true
+    → count_true (set xs i false) + 1 ≡ count_true xs
+count_true-set-false [] _ h = absurd (grind only (h, get_elem?-eq-none))
+count_true-set-false (false ∷ xs) zero h = absurd (grind only h)
+count_true-set-false (true ∷ xs) zero _ = omega
+count_true-set-false (x ∷ xs) (suc i) h = omega (count_true-set-false xs i h)
+
+pub pop-take-last : {A : Type 0} (xs : List A) (v : A)
+    → 0 < length xs
+    → get_elem? xs (length xs - 1) ≡ Some v
+    → take (length xs - 1) xs ++ [ v ] ≡ xs
+pop-take-last [] _ pos _ = absurd omega
+pop-take-last [ x ] v _ h = grind only h
+pop-take-last (x ∷ y ∷ xs) v _ h =
+    let idx_eq : length (x ∷ y ∷ xs) - 1 ≡ suc (length (y ∷ xs) - 1) = omega in
+    let h' : get_elem? (y ∷ xs) (length (y ∷ xs) - 1) ≡ Some v =
+      subst (λ k. get_elem? (x ∷ y ∷ xs) k ≡ Some v) idx_eq h in
+    let ih = pop-take-last (y ∷ xs) v omega h' in
+    let take_eq : take (length (x ∷ y ∷ xs) - 1) (x ∷ y ∷ xs) ≡ x ∷ take (length (y ∷ xs) - 1) (y ∷ xs) =
+      ap (λ k. take k (x ∷ y ∷ xs)) idx_eq in
+    ap (λ pref. pref ++ [ v ]) take_eq ∙ ap (λ rest. x ∷ rest) ih
+
+pub get_elem?-nonempty-of-some : {A : Type 0} (xs : List A) (i : ℕ) (v : A)
+    → get_elem? xs i ≡ Some v → i < length xs
+get_elem?-nonempty-of-some [] _ _ h = absurd (grind only (h, get_elem?-eq-none))
+get_elem?-nonempty-of-some (_ ∷ _) zero _ _ = omega
+get_elem?-nonempty-of-some (_ ∷ xs) (suc i) v h = omega (get_elem?-nonempty-of-some xs i v h)

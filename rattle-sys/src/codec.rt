@@ -1,0 +1,94 @@
+//! Verified little-endian u32/u64 codecs and length+CRC32C record framing.
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use crate::crc32c::crc32c;
+
+pub fn encode_u32(dst: &mut [u8], offset: usize, val: u32)
+    requires { offset + 4 ≤ length dst.old }
+    ensures { dst.new ≡ take offset dst.old ++ specs.le32 val ++ drop (offset + 4) dst.old }
+{
+    let slot = chunk_at_mut::<u8, 4>(dst, offset);
+    *slot = val.to_le_bytes();
+}
+
+pub fn decode_u32(src: &[u8], offset: usize) -> u32
+    requires { offset + 4 ≤ length src.now }
+    ensures {
+        (result ≡ specs.of_le32 (take 4 (drop offset src.now)))
+        × (specs.le32 result ≡ take 4 (drop offset src.now))
+    }
+{
+    let bytes: [u8; 4] = copy_chunk_at::<u8, 4>(src, offset);
+    u32::from_le_bytes(bytes)
+}
+
+pub fn encode_u64(dst: &mut [u8], offset: usize, val: u64)
+    requires { offset + 8 ≤ length dst.old }
+    ensures { dst.new ≡ take offset dst.old ++ specs.le64 val ++ drop (offset + 8) dst.old }
+{
+    let slot = chunk_at_mut::<u8, 8>(dst, offset);
+    *slot = val.to_le_bytes();
+}
+
+pub fn decode_u64(src: &[u8], offset: usize) -> u64
+    requires { offset + 8 ≤ length src.now }
+    ensures {
+        (result ≡ specs.of_le64 (take 8 (drop offset src.now)))
+        × (specs.le64 result ≡ take 8 (drop offset src.now))
+    }
+{
+    let bytes: [u8; 8] = copy_chunk_at::<u8, 8>(src, offset);
+    u64::from_le_bytes(bytes)
+}
+
+pub fn encode_record(dst: &mut [u8], payload: &[u8]) -> Option<usize>
+    ensures rejected { result ≡ None → dst.new ≡ dst.old }
+    ensures written {
+        (n : ℕ) → result ≡ Some n
+        → (n ≡ 8 + length payload.now)
+          × (length payload.now < 2 ^ 32)
+          × (n ≤ length dst.old)
+          × (dst.new ≡ specs.encode_record_bytes payload.now ++ drop n dst.old)
+    }
+{
+    let plen = payload.len();
+    if plen > (u32::MAX as usize) {
+        return None;
+    }
+    let total = 8 + plen;
+    if dst.len() < total {
+        return None;
+    }
+    let checksum = crc32c(payload);
+    encode_u32(dst, 0, plen as u32);
+    encode_u32(dst, 4, checksum);
+    let (_, rest) = dst.split_at_mut(8);
+    let (slot, _) = rest.split_at_mut(plen);
+    slot.copy_from_slice(payload);
+    Some(total)
+}
+
+pub fn decode_record<'a>(src: &'a [u8]) -> Option<(&'a [u8], &'a [u8])>
+    ensures missing { result ≡ None → specs.decode_record_spec src.now ≡ None }
+    ensures found {
+        (p : _) (t : _) → result ≡ Some (p, t)
+        → (specs.decode_record_spec src.now ≡ Some (p.now, t.now))
+          × (length p.now < 2 ^ 32)
+          × (src.now ≡ specs.encode_record_bytes p.now ++ t.now)
+    }
+{
+    if src.len() < 8 {
+        return None;
+    }
+    let plen = decode_u32(src, 0) as usize;
+    let expected_crc = decode_u32(src, 4);
+    let (_, rest) = src.split_at(8);
+    if rest.len() < plen {
+        return None;
+    }
+    let (payload, tail) = rest.split_at(plen);
+    if crc32c(payload) != expected_crc {
+        return None;
+    }
+    Some((payload, tail))
+}

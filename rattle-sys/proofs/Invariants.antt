@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.rattle_sys.crate.given use
+    crc32c-crc32c_byte-given, crc32c-crc32c_update-given, pool-impl-PagePool-new-given
+from Rattle.rattle_sys.specs use count_true, crc32c_bits, crc32c_fold
+from RattleGenerated.Prelude use Bool, Some, bit_xor, false, length, ◌++◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or
+
+abbrev pub crc32c-crc32c_byte {𝓁} : crc32c-crc32c_byte-given {𝓁, _}
+crc32c-crc32c_byte = record {
+  loop-bit = λ now.
+      (now.bit ≤ 8)
+      × (now.c < 2 ^ 32)
+      × (crc32c_bits (8 - now.bit) now.c ≡ crc32c_bits 8 (bit_xor now.args.crc now.args.byte));
+  loop-bit-measure = λ now. 8 - now.bit;
+}
+
+abbrev pub crc32c-crc32c_update {𝓁} : crc32c-crc32c_update-given {𝓁, _}
+crc32c-crc32c_update = record {
+  loop-b = λ now.
+      (now.acc < 2 ^ 32)
+      × (crc32c_fold now.acc now.b-iterator ≡ crc32c_fold now.args.crc now.args.data.now);
+}
+
+abbrev pub pool-impl-PagePool-new {𝓁} : pool-impl-PagePool-new-given {𝓁, _}
+pool-impl-PagePool-new = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.cap)
+      × (length now.pages ≡ now.i)
+      × (length now.allocated ≡ now.i)
+      × (length now.free ≡ now.i)
+      × (count_true now.allocated ≡ 0)
+      × ((j : ℕ) → j < now.i → get_elem? now.allocated j ≡ Some false)
+      × ((j : ℕ) → j < now.i → get_or now.free j 0 ≡ now.args.cap - 1 - j);
+  loop-i-measure = λ now. now.args.cap - now.i;
+}
