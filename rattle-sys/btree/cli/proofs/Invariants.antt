@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.btree_cli.crate.given use find_eq-given, is_sorted_keys-given
+from Rattle.rattle_btree.specs use SortedKeys
+from RattleGenerated.Prelude use length, take, ◌≡◌
+
+abbrev pub find_eq {𝓁} : find_eq-given {𝓁, _}
+find_eq = record {
+  loop-i = λ now. now.i ≤ length now.args.bytes.now;
+  loop-i-measure = λ now. length now.args.bytes - now.i;
+}
+
+abbrev pub is_sorted_keys {𝓁} : is_sorted_keys-given {𝓁, _}
+is_sorted_keys = record {
+  chk = λ now.
+      (now.i < now.n)
+      × (now.n ≡ length now.args.keys.now)
+      × SortedKeys (take (suc now.i) now.args.keys.now);
+  chk-measure = λ now. now.n - now.i;
+}

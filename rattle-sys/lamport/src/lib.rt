@@ -1,0 +1,46 @@
+//! Verified Lamport logical clock enforcing causal ordering across distributed nodes.
+
+#![targets("x86_64-linux")]
+
+/// Returns the initial logical clock value (`0`).
+#[total]
+pub fn clock_init() -> u64
+    ensures { result ≡ specs.clock_init_spec }
+{
+    0
+}
+
+/// Advances the logical clock by 1 on a local event.
+/// Returns `None` on `u64::MAX` overflow.
+#[total]
+pub fn clock_tick(c: u64) -> Option<u64>
+    ensures some_case {
+        (next : ℕ) → result ≡ Some next
+        → (next ≡ specs.clock_tick_spec c) × (c < next)
+    }
+{
+    c.checked_add(1)
+}
+
+/// Updates the logical clock on receiving a message timestamped with `msg`:
+/// returns `max(local, msg) + 1`, or `None` on overflow.
+#[total]
+pub fn clock_recv(local: u64, msg: u64) -> Option<u64>
+    ensures some_case {
+        (next : ℕ) → result ≡ Some next
+        → (next ≡ specs.clock_recv_spec local msg)
+          × (local < next)
+          × (msg < next)
+    }
+{
+    let m = if local > msg { local } else { msg };
+    m.checked_add(1)
+}
+
+/// Returns `true` if timestamp `a` strictly precedes timestamp `b` (`a < b`).
+#[total]
+pub fn clock_happens_before(a: u64, b: u64) -> bool
+    ensures { result ≡ specs.happens_before_spec a b }
+{
+    a < b
+}

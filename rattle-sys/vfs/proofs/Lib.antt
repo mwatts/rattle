@@ -1,0 +1,227 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.rattle_vfs.crate.needs use
+    vfs_create-returns-clause-ok-goal,
+    vfs_lookup-lk-preserved-goal, vfs_lookup-returns-goal,
+    vfs_lookup-returns-then-name-name-goal,
+    vfs_unlink-returns-clause-exact-goal, vfs_unlink-un-preserved-goal,
+    vfs_write-returns-clause-exact-goal,
+    vfs_write-returns-then-name-name-clause-exact-goal,
+    vfs_write-wr-preserved-goal
+from Rattle.rattle_vfs.specs use
+    NoDupNames, VfsEntrySpec, contains_name, lookup_spec, unlink_spec, write_spec
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop_of_length-le, get_elem?, set, take-length
+from std.List use List, [], append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named VFS Safety Theorems
+
+contains_snoc_false : (x y : ℕ) (val : ℕ) (xs : List VfsEntrySpec)
+    → contains_name x xs ≡ false
+    → eqb x y ≡ false
+    → contains_name x (xs ++ [ (y, val) ]) ≡ false
+contains_snoc_false _ _ _ [] _ ne = grind_qf ne
+contains_snoc_false x y val (e ∷ rest) hx ne =
+    grind_qf (hx, contains_snoc_false x y val rest (grind_qf hx) ne)
+
+contains_unlink_false : (x name : ℕ) (xs : List VfsEntrySpec)
+    → contains_name x xs ≡ false
+    → contains_name x (unlink_spec name xs) ≡ false
+contains_unlink_false _ _ [] _ = refl
+contains_unlink_false x name (e ∷ rest) h =
+    let hr : contains_name x rest ≡ false = grind_qf h in
+    elim (eqb e.0 name) as (λ f. contains_name x (cond f rest (e ∷ unlink_spec name rest)) ≡ false) [
+      | true ↦ hr
+      | false ↦ grind_qf (h, contains_unlink_false x name rest hr)
+    ]
+
+pub unique_filenames_create : (fs : List VfsEntrySpec) (name val : ℕ)
+    → NoDupNames fs
+    → contains_name name fs ≡ false
+    → NoDupNames (fs ++ [ (name, val) ])
+unique_filenames_create [] _ _ _ _ = (refl, tt)
+unique_filenames_create (e ∷ rest) name val (he, nd) hmiss =
+    let ne : eqb e.0 name ≡ false = grind_qf hmiss in
+    let hrest : contains_name name rest ≡ false = grind_qf hmiss in
+    (contains_snoc_false e.0 name val rest he ne, unique_filenames_create rest name val nd hrest)
+
+pub unique_filenames_unlink : (fs : List VfsEntrySpec) (name : ℕ)
+    → NoDupNames fs
+    → NoDupNames (unlink_spec name fs)
+unique_filenames_unlink [] _ _ = tt
+unique_filenames_unlink (e ∷ rest) name (he, nd) =
+    elim (eqb e.0 name) as (λ f. NoDupNames (cond f rest (e ∷ unlink_spec name rest))) [
+      | true ↦ nd
+      | false ↦ (contains_unlink_false e.0 name rest he, unique_filenames_unlink rest name nd)
+    ]
+
+pub lookup_after_create : (fs : List VfsEntrySpec) (name val : ℕ)
+    → contains_name name fs ≡ false
+    → lookup_spec (fs ++ [ (name, val) ]) name ≡ Some val
+lookup_after_create [] _ _ _ = grind_qf
+lookup_after_create (e ∷ rest) name val hmiss =
+    let ne : eqb e.0 name ≡ false = grind_qf hmiss in
+    let hrest : contains_name name rest ≡ false = grind_qf hmiss in
+    grind_qf (ne, lookup_after_create rest name val hrest)
+
+pub unlink_removes_entry : (fs : List VfsEntrySpec) (name : ℕ)
+    → NoDupNames fs
+    → lookup_spec (unlink_spec name fs) name ≡ None
+unlink_removes_entry [] _ _ = refl
+unlink_removes_entry (e ∷ rest) name (he, nd) =
+    let miss_none : (xs : List VfsEntrySpec) → contains_name name xs ≡ false → lookup_spec xs name ≡ None =
+      λ xs. elim xs as (λ ys. contains_name name ys ≡ false → lookup_spec ys name ≡ None) [
+        | [] ↦ λ _. refl
+        | (a ∷ (rs → go)) ↦ λ h. grind_qf (h, go (grind_qf h))
+      ] in
+    elim (eqb e.0 name) as (λ f.
+        eqb e.0 name ≡ f →
+        lookup_spec (cond f rest (e ∷ unlink_spec name rest)) name ≡ None) [
+      | true ↦ λ eq. miss_none rest (subst (λ x. contains_name x rest ≡ false) (grind_qf eq) he)
+      | false ↦ λ ne. grind_qf (ne, unlink_removes_entry rest name nd)
+    ] refl
+
+pub other_files_preserved_create : (fs : List VfsEntrySpec) (name val other : ℕ)
+    → name ≢ other
+    → lookup_spec (fs ++ [ (name, val) ]) other ≡ lookup_spec fs other
+other_files_preserved_create [] name val other ne = grind_qf ne
+other_files_preserved_create (e ∷ rest) name val other ne =
+    grind_qf (ne, other_files_preserved_create rest name val other ne)
+
+pub other_files_preserved_unlink : (fs : List VfsEntrySpec) (name other : ℕ)
+    → name ≢ other
+    → lookup_spec (unlink_spec name fs) other ≡ lookup_spec fs other
+other_files_preserved_unlink [] _ _ _ = refl
+other_files_preserved_unlink (e ∷ rest) name other ne =
+    grind_qf (ne, other_files_preserved_unlink rest name other ne)
+
+-- ---- Crate goal proofs
+
+pub vfs_lookup-lk-preserved {𝓁} : vfs_lookup-lk-preserved-goal {𝓁}
+vfs_lookup-lk-preserved known =
+    let ih = known.lk.invariant in
+    let xs = known.args.fs.now in
+    let i = known.lk.i in
+    let d_step : drop i xs ≡ known.element-fs.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-fs.is in
+    (omega only (known.lk-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.if-name-name.is))
+
+pub vfs_lookup-returns-then-name-name {𝓁} : vfs_lookup-returns-then-name-name-goal {𝓁}
+vfs_lookup-returns-then-name-name known =
+    let ih = known.lk.invariant in
+    let xs = known.args.fs.now in
+    let i = known.lk.i in
+    let d_step : drop i xs ≡ known.element-fs.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-fs.is in
+    sym (sym ih.2 ∙ ap (λ ys. lookup_spec ys known.args.name) d_step ∙ grind_qf (known.fields_of-e.is, known.if-name-name.is))
+
+pub vfs_lookup-returns {𝓁} : vfs_lookup-returns-goal {𝓁}
+vfs_lookup-returns known =
+    let ih = known.lk.invariant in
+    let xs = known.args.fs.now in
+    let i_eq : known.lk.i ≡ length xs = omega only (known.lk-test.is, ih.0, ih.1) in
+    let d_nil : drop known.lk.i xs ≡ [] = drop_of_length-le xs {i = known.lk.i} (omega only i_eq) in
+    sym (sym ih.2 ∙ ap (λ ys. lookup_spec ys known.args.name) d_nil)
+
+contains_of_lookup_none : (xs : List VfsEntrySpec) (name : ℕ)
+    → lookup_spec xs name ≡ None
+    → contains_name name xs ≡ false
+contains_of_lookup_none [] _ _ = refl
+contains_of_lookup_none (e ∷ rest) name h =
+    elim (eqb e.0 name) as (λ f. eqb e.0 name ≡ f → lookup_spec (e ∷ rest) name ≡ None → contains_name name (e ∷ rest) ≡ false) [
+      | true ↦ λ eq hl. absurd (grind only (eq, hl))
+      | false ↦ λ ne hl.
+          let hrest : lookup_spec rest name ≡ None = grind_qf (ne, hl) in
+          grind_qf (ne, contains_of_lookup_none rest name hrest)
+    ] refl h
+
+pub vfs_create-returns-clause-ok {𝓁} : vfs_create-returns-clause-ok-goal {𝓁}
+vfs_create-returns-clause-ok known _ =
+    let lk_none : lookup_spec known.args.fs.old known.args.name ≡ None =
+      elim known.vfs_lookup.result as (λ r.
+          known.vfs_lookup.result ≡ r →
+          elim r as (λ _. Bool) [ Some _ ↦ true | None ↦ false ] ≡ false →
+          lookup_spec known.args.fs.old known.args.name ≡ None) [
+        | None ↦ λ eq _. sym (ap (λ s. lookup_spec s known.args.name) known.as_slice.ensures.value) ∙ sym known.vfs_lookup.ensures.value ∙ eq
+        | Some _ ↦ λ _ hf. absurd (grind only hf)
+      ] refl (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    (contains_of_lookup_none known.args.fs.old known.args.name lk_none,
+     known.push.ensures.value)
+
+pub vfs_write-wr-preserved {𝓁} : vfs_write-wr-preserved-goal {𝓁}
+vfs_write-wr-preserved known =
+    let ih = known.wr.invariant in
+    let xs = known.args.fs.old in
+    let i = known.wr.i in
+    let elem = known.element-value.value in
+    let is_el : get_elem? xs i ≡ Some elem =
+      subst (λ ys. get_elem? ys i ≡ Some elem) known.deref.ensures.value known.element-value.is in
+    let tk_step : take known.i.result xs ≡ take i xs ++ [ elem ] =
+      ap (λ m. take m xs) known.i.is ∙ take_next xs i is_el in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs = drop_next xs i is_el in
+    (omega only (known.wr-test.is, known.i.is), ih.1,
+      grind (ih.2, tk_step, d_step, known.i.is, known.fields_of-value.is, known.if-name-name.is, append_assoc))
+
+set_eq_take_drop : (xs : List VfsEntrySpec) (i : ℕ) (v : VfsEntrySpec)
+    → i < length xs
+    → set xs i v ≡ take i xs ++ v ∷ drop (i + 1) xs
+set_eq_take_drop [] _ _ h = absurd (omega only h)
+set_eq_take_drop (_ ∷ rest) zero _ _ = refl
+set_eq_take_drop (x ∷ rest) (suc i) v h =
+    let m_eq : suc (i + 1) ≡ suc i + 1 = omega only in
+    let d_eq : drop (i + 1) rest ≡ drop (suc i + 1) (x ∷ rest) =
+      ap (λ m. drop m (x ∷ rest)) m_eq in
+    ap (λ t. x ∷ t) (set_eq_take_drop rest i v (omega only h) ∙ ap (λ d. take i rest ++ v ∷ d) d_eq)
+
+pub vfs_write-returns-then-name-name-clause-exact {𝓁} : vfs_write-returns-then-name-name-clause-exact-goal {𝓁}
+vfs_write-returns-then-name-name-clause-exact known =
+    let ih = known.wr.invariant in
+    let xs = known.args.fs.old in
+    let i = known.wr.i in
+    let elem = known.element-value.value in
+    let is_el : get_elem? xs i ≡ Some elem =
+      subst (λ ys. get_elem? ys i ≡ Some elem) known.deref.ensures.value known.element-value.is in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs = drop_next xs i is_el in
+    let s_eq : set xs i (known.args.name, known.args.val) ≡ take i xs ++ (known.args.name, known.args.val) ∷ drop (i + 1) xs =
+      set_eq_take_drop xs i (known.args.name, known.args.val) (omega only (known.wr-test.is, ih.1)) in
+    let new_eq : known.args.fs.new ≡ set xs i (known.args.name, known.args.val) =
+      grind (known.end-value, known.deref_mut.ensures.before, known.deref_mut.ensures.after) in
+    let rhs_eq : write_spec known.args.name known.args.val xs ≡ take i xs ++ (known.args.name, known.args.val) ∷ drop (i + 1) xs =
+      sym ih.2 ∙ ap (λ d. take i xs ++ write_spec known.args.name known.args.val d) d_step ∙ grind_qf (known.fields_of-value.is, known.if-name-name.is) in
+    new_eq ∙ s_eq ∙ sym rhs_eq
+
+pub vfs_write-returns-clause-exact {𝓁} : vfs_write-returns-clause-exact-goal {𝓁}
+vfs_write-returns-clause-exact known =
+    let ih = known.wr.invariant in
+    let xs = known.args.fs.old in
+    let i_eq : known.wr.i ≡ length xs = omega only (known.wr-test.is, ih.0, ih.1) in
+    let d_nil : drop known.wr.i xs ≡ [] = drop_of_length-le xs {i = known.wr.i} (omega only i_eq) in
+    let t_all : take known.wr.i xs ≡ xs = ap (λ m. take m xs) i_eq ∙ take-length xs in
+    grind (known.end-fs, ih.2, d_nil, t_all, append-nil)
+
+pub vfs_unlink-un-preserved {𝓁} : vfs_unlink-un-preserved-goal {𝓁}
+vfs_unlink-un-preserved known =
+    let ih = known.un.invariant in
+    let xs = known.args.fs.old in
+    let i = known.un.i in
+    let elem = known.element-value.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref-e.ensures.value known.element-value.is) in
+    (omega only (known.un-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.after-if-not-removed, append_assoc, append-nil))
+
+pub vfs_unlink-returns-clause-exact {𝓁} : vfs_unlink-returns-clause-exact-goal {𝓁}
+vfs_unlink-returns-clause-exact known =
+    let ih = known.un.invariant in
+    let xs = known.args.fs.old in
+    let i_eq : known.un.i ≡ length xs = omega only (known.un-test.is, ih.0, ih.1) in
+    let d_nil : drop known.un.i xs ≡ [] = drop_of_length-le xs {i = known.un.i} (omega only i_eq) in
+    grind (known.end-fs, ih.2, d_nil, append-nil)

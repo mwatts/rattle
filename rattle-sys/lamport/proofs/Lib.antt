@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.rattle_lamport.specs use clock_recv_spec, clock_tick_spec
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named Lamport Logical Clock Safety Theorems
+
+pub tick_strict_monotone : (c : ℕ) → c < clock_tick_spec c
+tick_strict_monotone _ = omega only
+
+pub recv_gt_local : (local msg : ℕ) → local < clock_recv_spec local msg
+recv_gt_local _ _ = omega only
+
+pub recv_gt_msg : (local msg : ℕ) → msg < clock_recv_spec local msg
+recv_gt_msg _ _ = omega only
+
+pub happens_before_transitive : (a b c : ℕ) → a < b → b < c → a < c
+happens_before_transitive _ _ _ ab bc = omega only (ab, bc)
+
+pub happens_before_irrefl : (a : ℕ) → a < a → ⊥
+happens_before_irrefl _ h = omega only h

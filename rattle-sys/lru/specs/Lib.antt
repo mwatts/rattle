@@ -1,0 +1,57 @@
+-- Specifications for a verified fixed-capacity LRU page-cache eviction policy (LRU_CAP = 4).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, take, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub LRU_CAP : ℕ
+LRU_CAP = 4
+
+abbrev pub EntrySpec : Type 0
+EntrySpec = ℕ × ℕ
+
+abbrev pub contains_key : ℕ → List EntrySpec → Bool
+contains_key _ [] = false
+contains_key k (e ∷ rest) = cond (eqb e.0 k) true (contains_key k rest)
+
+abbrev pub NoDupKeys : List EntrySpec → Type 0
+NoDupKeys [] = Unit {0}
+NoDupKeys (e ∷ rest) = (contains_key e.0 rest ≡ false) × NoDupKeys rest
+
+abbrev pub lookup_val : ℕ → List EntrySpec → Option ℕ
+lookup_val _ [] = None
+lookup_val k (e ∷ rest) = cond (eqb e.0 k) (Some e.1) (lookup_val k rest)
+
+abbrev pub remove_key : ℕ → List EntrySpec → List EntrySpec
+remove_key _ [] = []
+remove_key k (e ∷ rest) = cond (eqb e.0 k) rest (e ∷ remove_key k rest)
+
+abbrev pub last_key : List EntrySpec → Option ℕ
+last_key [] = None
+last_key (e ∷ []) = Some e.0
+last_key (_ ∷ rest) = last_key rest
+
+abbrev pub drop_last : List EntrySpec → List EntrySpec
+drop_last [] = []
+drop_last (_ ∷ []) = []
+drop_last (e ∷ rest) = e ∷ drop_last rest
+
+abbrev pub head_key : List EntrySpec → Option ℕ
+head_key [] = None
+head_key (e ∷ _) = Some e.0
+
+abbrev pub lru_get_spec : List EntrySpec → ℕ → (List EntrySpec × Option ℕ)
+lru_get_spec cache k =
+    elim (lookup_val k cache) [
+      | None ↦ (cache, None)
+      | Some v ↦ ((k, v) ∷ remove_key k cache, Some v)
+    ]
+
+abbrev pub lru_put_spec : List EntrySpec → ℕ → ℕ → (List EntrySpec × Option ℕ)
+lru_put_spec cache k v =
+    cond (contains_key k cache)
+      ((k, v) ∷ remove_key k cache, None)
+      (cond (ltb (length cache) LRU_CAP)
+        ((k, v) ∷ cache, None)
+        ((k, v) ∷ drop_last cache, last_key cache))

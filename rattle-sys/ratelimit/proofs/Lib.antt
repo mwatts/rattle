@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_ratelimit.specs use
+    BucketSpec, tb_init_spec, tb_refill_spec, tb_take_spec
+from RattleGenerated.Prelude use false, true, ◌≡◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named Token-Bucket Rate Limiter Theorems
+
+pub tokens_le_cap_init : (cap : ℕ) → (tb_init_spec cap).0 ≤ (tb_init_spec cap).1
+tokens_le_cap_init _ = omega only
+
+pub tokens_le_cap_refill : (b : BucketSpec) (add : ℕ)
+    → b.0 ≤ b.1
+    → (tb_refill_spec b add).0 ≤ (tb_refill_spec b add).1
+tokens_le_cap_refill (tokens, cap) add le = grind_qf le
+
+pub tokens_le_cap_take : (b : BucketSpec) (cost : ℕ)
+    → b.0 ≤ b.1
+    → (tb_take_spec b cost).0.0 ≤ (tb_take_spec b cost).0.1
+tokens_le_cap_take (tokens, cap) cost le = grind_qf le
+
+pub refill_monotone : (b : BucketSpec) (add : ℕ)
+    → b.0 ≤ b.1
+    → b.0 ≤ (tb_refill_spec b add).0
+refill_monotone (tokens, cap) add le = grind_qf le
+
+pub take_deducts_exact : (tokens cap cost : ℕ)
+    → cost ≤ tokens
+    → tb_take_spec (tokens, cap) cost ≡ ((tokens - cost, cap), true)
+take_deducts_exact tokens cap cost le = grind_qf le
+
+pub insufficient_rejects : (tokens cap cost : ℕ)
+    → tokens < cost
+    → tb_take_spec (tokens, cap) cost ≡ ((tokens, cap), false)
+insufficient_rejects tokens cap cost lt = grind_qf lt

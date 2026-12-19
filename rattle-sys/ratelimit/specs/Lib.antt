@@ -1,0 +1,21 @@
+-- Specifications for a verified token-bucket rate limiter.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, false, ltb, min, true
+from std.Path use ◌≡◌
+
+-- Bucket state: (tokens, cap).
+abbrev pub BucketSpec : Type 0
+BucketSpec = ℕ × ℕ
+
+abbrev pub tb_init_spec : ℕ → BucketSpec
+tb_init_spec cap = (cap, cap)
+
+abbrev pub tb_refill_spec : BucketSpec → ℕ → BucketSpec
+tb_refill_spec (tokens, cap) add = (min (tokens + add) cap, cap)
+
+abbrev pub tb_take_spec : BucketSpec → ℕ → (BucketSpec × Bool)
+tb_take_spec (tokens, cap) cost =
+    cond (ltb tokens cost)
+      ((tokens, cap), false)
+      ((tokens - cost, cap), true)

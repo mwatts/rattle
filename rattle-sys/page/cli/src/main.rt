@@ -1,0 +1,285 @@
+//! CLI driver for the verified 4 KiB slotted page library (`rattle_page`).
+
+#![targets("x86_64-linux")]
+
+use rattle_page::{
+    PAGE_SIZE, page_compact, page_delete, page_free_end, page_get, page_init, page_insert,
+    page_is_valid, page_slot_count, page_verify_checksum,
+};
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+#[total]
+fn parse_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: usize = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as usize;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return None;
+        };
+        acc = sum;
+    }
+    Some(acc)
+}
+
+#[unconfined]
+fn read_page_file(path: &str) -> io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut file = opts.open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[unconfined]
+fn write_page_file(path: &str, buf: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    let mut file = opts.open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(buf)?;
+    file.set_len(buf.len() as u64)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+#[unconfined]
+fn run_init(path: &str) -> u8 {
+    let mut page = [0u8; 4096];
+    page_init(&mut page);
+    if write_page_file(path, &page).is_err() {
+        eprintln!("page_cli: failed to write {}", path);
+        return 1;
+    }
+    println!("initialized");
+    0
+}
+
+#[unconfined]
+fn load_checked(path: &str) -> Option<Vec<u8>> {
+    let Ok(buf) = read_page_file(path) else {
+        return None;
+    };
+    if buf.len() != PAGE_SIZE {
+        return None;
+    }
+    if !page_verify_checksum(buf.as_slice()) {
+        return None;
+    }
+    if !page_is_valid(buf.as_slice()) {
+        return None;
+    }
+    Some(buf)
+}
+
+#[unconfined]
+fn run_verify(path: &str) -> u8 {
+    match load_checked(path) {
+        Some(_) => {
+            println!("OK");
+            0
+        }
+        None => {
+            println!("CORRUPT");
+            1
+        }
+    }
+}
+
+#[unconfined]
+fn run_insert(path: &str, payload: &[u8]) -> u8 {
+    let Some(mut buf) = load_checked(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let slice = buf.as_mut_slice();
+    if slice.len() != PAGE_SIZE || !page_is_valid(slice) {
+        println!("CORRUPT");
+        return 1;
+    }
+    match page_insert(slice, payload) {
+        Some(slot) => {
+            if write_page_file(path, buf.as_slice()).is_err() {
+                eprintln!("page_cli: failed to write {}", path);
+                return 1;
+            }
+            println!("inserted slot={}", slot);
+            0
+        }
+        None => {
+            println!("FULL");
+            0
+        }
+    }
+}
+
+#[unconfined]
+fn run_get(path: &str, slot_bytes: &[u8]) -> u8 {
+    let Some(slot) = parse_usize(slot_bytes) else {
+        eprintln!("page_cli: invalid slot index");
+        return 2;
+    };
+    let Some(buf) = load_checked(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let slice = buf.as_slice();
+    if slice.len() != PAGE_SIZE || !page_is_valid(slice) {
+        println!("CORRUPT");
+        return 1;
+    }
+    match page_get(slice, slot) {
+        Some(payload) => {
+            match core::str::from_utf8(payload) {
+                Ok(s) => println!("{}", s),
+                Err(_) => println!("<binary len={}>", payload.len()),
+            }
+            0
+        }
+        None => {
+            println!("NOT_FOUND");
+            0
+        }
+    }
+}
+
+#[unconfined]
+fn run_delete(path: &str, slot_bytes: &[u8]) -> u8 {
+    let Some(slot) = parse_usize(slot_bytes) else {
+        eprintln!("page_cli: invalid slot index");
+        return 2;
+    };
+    let Some(mut buf) = load_checked(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let slice = buf.as_mut_slice();
+    if slice.len() != PAGE_SIZE || !page_is_valid(slice) {
+        println!("CORRUPT");
+        return 1;
+    }
+    if page_delete(slice, slot) {
+        if write_page_file(path, buf.as_slice()).is_err() {
+            eprintln!("page_cli: failed to write {}", path);
+            return 1;
+        }
+        println!("deleted slot={}", slot);
+    } else {
+        println!("NOT_FOUND");
+    }
+    0
+}
+
+#[unconfined]
+fn run_compact(path: &str) -> u8 {
+    let Some(mut buf) = load_checked(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let slice = buf.as_mut_slice();
+    if slice.len() != PAGE_SIZE || !page_is_valid(slice) {
+        println!("CORRUPT");
+        return 1;
+    }
+    page_compact(slice);
+    let slots = page_slot_count(slice);
+    let free_end = page_free_end(slice);
+    if write_page_file(path, buf.as_slice()).is_err() {
+        eprintln!("page_cli: failed to write {}", path);
+        return 1;
+    }
+    println!("compacted slots={} free_end={}", slots, free_end);
+    0
+}
+
+#[unconfined]
+fn run_dump(path: &str) -> u8 {
+    let Some(buf) = load_checked(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let slice = buf.as_slice();
+    if slice.len() != PAGE_SIZE || !page_is_valid(slice) {
+        println!("CORRUPT");
+        return 1;
+    }
+    let slots = page_slot_count(slice);
+    let free_end = page_free_end(slice);
+    println!("header slots={} free_end={}", slots, free_end);
+    let mut i: usize = 0;
+    while i < slots {
+        if let Some(payload) = page_get(slice, i) {
+            match core::str::from_utf8(payload) {
+                Ok(s) => println!("{}={}", i, s),
+                Err(_) => println!("{}=<binary len={}>", i, payload.len()),
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: page_cli <init|insert|get|delete|compact|verify|dump> <path> ...");
+        return 2;
+    };
+    let Some(path_bytes) = args.next_bytes() else {
+        eprintln!("page_cli: missing <path>");
+        return 2;
+    };
+    let Ok(path) = core::str::from_utf8(path_bytes) else {
+        eprintln!("page_cli: path must be valid UTF-8");
+        return 2;
+    };
+    if cmd == b"init" {
+        return run_init(path);
+    }
+    if cmd == b"verify" {
+        return run_verify(path);
+    }
+    if cmd == b"insert" {
+        let Some(payload) = args.next_bytes() else {
+            eprintln!("page_cli: insert requires <payload>");
+            return 2;
+        };
+        return run_insert(path, payload);
+    }
+    if cmd == b"get" {
+        let Some(slot) = args.next_bytes() else {
+            eprintln!("page_cli: get requires <slot>");
+            return 2;
+        };
+        return run_get(path, slot);
+    }
+    if cmd == b"delete" {
+        let Some(slot) = args.next_bytes() else {
+            eprintln!("page_cli: delete requires <slot>");
+            return 2;
+        };
+        return run_delete(path, slot);
+    }
+    if cmd == b"compact" {
+        return run_compact(path);
+    }
+    if cmd == b"dump" {
+        return run_dump(path);
+    }
+    eprintln!("page_cli: unknown command");
+    2
+}

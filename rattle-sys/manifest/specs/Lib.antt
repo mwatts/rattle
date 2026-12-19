@@ -1,0 +1,123 @@
+-- Specifications for a verified LSM Manifest / VersionSet backed by rattle_wal.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.rattle_sys.specs use
+    AreBytes, AreValidRecords, CrashOutcome, DiskState, IsPrefix, IsRecordPrefix, IsValidRecord,
+    WalDiskInvariant, encode_record_bytes, encode_wal, le32, le64, of_le32, of_le64, recover_wal,
+    recover_wal_fuel
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, take, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub data EditSpec : Type 0 where
+  edit_add : ℕ → ℕ → EditSpec
+  edit_compact : List ℕ → ℕ → ℕ → EditSpec
+
+abbrev pub TAG_ADD : ℕ
+TAG_ADD = 1
+
+abbrev pub TAG_COMPACT : ℕ
+TAG_COMPACT = 2
+
+abbrev pub encode_u64_list : List ℕ → List ℕ
+encode_u64_list [] = []
+encode_u64_list (x ∷ xs) = le64 x ++ encode_u64_list xs
+
+abbrev pub encode_edit_spec : EditSpec → List ℕ
+encode_edit_spec (edit_add rid lvl) = [ TAG_ADD ] ++ le64 rid ++ le32 lvl
+encode_edit_spec (edit_compact rems new_id new_lvl) =
+    [ TAG_COMPACT ] ++ le32 (length rems) ++ encode_u64_list rems ++ le64 new_id ++ le32 new_lvl
+
+abbrev pub decode_u64_list : ℕ → List ℕ → Option (List ℕ × List ℕ)
+decode_u64_list zero bytes = Some ([], bytes)
+decode_u64_list (suc k) bytes =
+    cond (ltb (length bytes) 8) None
+      (let id = of_le64 (take 8 bytes) in
+       elim (decode_u64_list k (drop 8 bytes)) [
+         | None ↦ None
+         | Some pair ↦ Some (id ∷ pair.0, pair.1)
+       ])
+
+abbrev pub decode_edit_spec : List ℕ → Option EditSpec
+decode_edit_spec [] = None
+decode_edit_spec (tag ∷ rest) =
+    cond (eqb tag TAG_ADD)
+      (cond (eqb (length rest) 12)
+        (Some (edit_add (of_le64 (take 8 rest)) (of_le32 (take 4 (drop 8 rest)))))
+        None)
+      (cond (eqb tag TAG_COMPACT)
+        (cond (ltb (length rest) 4) None
+          (let count = of_le32 (take 4 rest) in
+           elim (decode_u64_list count (drop 4 rest)) [
+             | None ↦ None
+             | Some pair ↦
+                 cond (eqb (length pair.1) 12)
+                   (Some (edit_compact pair.0 (of_le64 (take 8 pair.1)) (of_le32 (take 4 (drop 8 pair.1)))))
+                   None
+           ]))
+        None)
+
+abbrev pub remove_run_spec : ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+remove_run_spec _ [] = []
+remove_run_spec rid (entry ∷ rest) =
+    cond (eqb entry.0 rid) (remove_run_spec rid rest) (entry ∷ remove_run_spec rid rest)
+
+abbrev pub remove_runs_spec : List ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+remove_runs_spec [] vs = vs
+remove_runs_spec (rid ∷ rids) vs = remove_runs_spec rids (remove_run_spec rid vs)
+
+abbrev pub add_run_spec : ℕ → ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+add_run_spec rid lvl vs = remove_run_spec rid vs ++ [ (rid, lvl) ]
+
+abbrev pub apply_edit_spec : EditSpec → List (ℕ × ℕ) → List (ℕ × ℕ)
+apply_edit_spec (edit_add rid lvl) vs = add_run_spec rid lvl vs
+apply_edit_spec (edit_compact rems new_id new_lvl) vs =
+    add_run_spec new_id new_lvl (remove_runs_spec rems vs)
+
+abbrev pub eval_edit_record : List ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+eval_edit_record rec vs =
+    elim (decode_edit_spec rec) [
+      | None ↦ vs
+      | Some e ↦ apply_edit_spec e vs
+    ]
+
+abbrev pub eval_edit_records : List (List ℕ) → List (ℕ × ℕ) → List (ℕ × ℕ)
+eval_edit_records [] vs = vs
+eval_edit_records (rec ∷ rest) vs = eval_edit_records rest (eval_edit_record rec vs)
+
+abbrev pub eval_edits : List EditSpec → List (ℕ × ℕ) → List (ℕ × ℕ)
+eval_edits [] vs = vs
+eval_edits (e ∷ rest) vs = eval_edits rest (apply_edit_spec e vs)
+
+abbrev pub encode_edit_records : List EditSpec → List (List ℕ)
+encode_edit_records [] = []
+encode_edit_records (e ∷ rest) = encode_edit_spec e ∷ encode_edit_records rest
+
+abbrev pub AllU64 : List ℕ → Type 0
+AllU64 [] = Unit {0}
+AllU64 (x ∷ xs) = (x < 2 ^ 64) × AllU64 xs
+
+abbrev pub ValidEdit : EditSpec → Type 0
+ValidEdit (edit_add rid lvl) = (rid < 2 ^ 64) × (lvl < 2 ^ 32)
+ValidEdit (edit_compact rems new_id new_lvl) =
+    AllU64 rems × (length rems < 2 ^ 32) × (new_id < 2 ^ 64) × (new_lvl < 2 ^ 32)
+    × (length (encode_edit_spec (edit_compact rems new_id new_lvl)) < 2 ^ 32)
+
+abbrev pub ValidEditList : List EditSpec → Type 0
+ValidEditList [] = Unit {0}
+ValidEditList (e ∷ rest) = ValidEdit e × ValidEditList rest
+
+abbrev pub IsEditPrefix : List EditSpec → List EditSpec → Type 0
+IsEditPrefix pref whole = (rest : List EditSpec) × (pref ++ rest ≡ whole)
+
+abbrev pub ManifestCrashRecoveryTheorem : Type 0
+ManifestCrashRecoveryTheorem =
+    (s : DiskState) (durable pending : List EditSpec) (disk : List ℕ)
+    → ValidEditList durable
+    → ValidEditList pending
+    → WalDiskInvariant s (encode_edit_records durable) (encode_edit_records pending)
+    → CrashOutcome s disk
+    → (recovered_pending : List EditSpec)
+      × IsEditPrefix recovered_pending pending
+      × (eval_edit_records (recover_wal disk) []
+         ≡ eval_edits (durable ++ recovered_pending) [])

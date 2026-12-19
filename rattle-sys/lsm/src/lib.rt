@@ -1,0 +1,190 @@
+//! Verified immutable sorted LSM runs with CRC32C trailer checksums
+//! and 2-way merge compaction (newer run wins on duplicate keys).
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use rattle_sys::codec::{decode_u32, decode_u64, encode_u32, encode_u64};
+use rattle_sys::crc32c::crc32c;
+
+pub const RUN_MAGIC: u32 = 0x524C_534D;
+
+/// Decoded or merged immutable sorted run of `(key, val)` pairs.
+#[derive(Drop)]
+pub struct RunData {
+    pub keys: Vec<u64>,
+    pub vals: Vec<u64>,
+}
+
+impl Model for RunData {
+    ghost Value = { (List ℕ) × (List ℕ) };
+    ghost RunData = { λ keys vals. (keys, vals) };
+}
+
+/// Checks strictly ascending key order in `O(n)`.
+#[total]
+pub fn is_sorted_keys(keys: &[u64]) -> bool
+    ensures { result ≡ specs.is_sorted_bool keys.now }
+    ensures ok { result ≡ true → specs.SortedKeys keys.now }
+{
+    let n = keys.len();
+    if n <= 1 {
+        return true;
+    }
+    let mut i: usize = 0;
+    'chk: while i + 1 < n {
+        if keys[i] >= keys[i + 1] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Encodes parallel strictly-sorted `(keys, vals)` into an immutable LSM run:
+/// `[magic: u32 LE][count: u32 LE][k_0: u64 LE][v_0: u64 LE]...[crc32c: u32 LE]`.
+#[total]
+pub fn run_encode(keys: &[u64], vals: &[u64]) -> Vec<u8>
+    requires {
+        specs.SortedKeys keys.now
+        × (length keys.now ≡ length vals.now)
+        × (length keys.now < 2 ^ 32)
+    }
+    ensures { result ≡ specs.encode_run_spec keys.now vals.now }
+{
+    let n = keys.len();
+    let mut out: Vec<u8> = Vec::with_capacity(12 + n * 16);
+    let mut hdr = [0u8; 8];
+    encode_u32(&mut hdr, 0, RUN_MAGIC);
+    encode_u32(&mut hdr, 4, n as u32);
+    out.extend_from_bytes(&hdr);
+    let mut i: usize = 0;
+    'enc: while i < n {
+        let mut entry = [0u8; 16];
+        encode_u64(&mut entry, 0, keys[i]);
+        encode_u64(&mut entry, 8, vals[i]);
+        out.extend_from_bytes(&entry);
+        i += 1;
+    }
+    let sum = crc32c(out.as_slice());
+    let mut trailer = [0u8; 4];
+    encode_u32(&mut trailer, 0, sum);
+    out.extend_from_bytes(&trailer);
+    out
+}
+
+/// Verifies the run magic word and trailing CRC32C checksum over bytes `[0 .. len - 4)`.
+#[total]
+pub fn run_verify_checksum(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.verify_run_checksum_spec bytes.now }
+{
+    let total = bytes.len();
+    if total < 12 {
+        return false;
+    }
+    let body_len = total - 4;
+    let (body, trailer) = bytes.split_at(body_len);
+    let magic = decode_u32(bytes, 0);
+    let stored = decode_u32(trailer, 0);
+    let computed = crc32c(body);
+    magic == RUN_MAGIC && stored == computed
+}
+
+/// Decodes and validates an immutable sorted LSM run from `bytes`.
+/// Returns `None` if truncated, magic/checksum mismatched, length invalid, or unsorted.
+#[total]
+pub fn run_decode(bytes: &[u8]) -> Option<RunData>
+    ensures none_case { result ≡ None → specs.decode_run_spec bytes.now ≡ None }
+    ensures some_case {
+        (rd : _) → result ≡ Some rd
+        → specs.SortedKeys rd.0
+          × (length rd.0 ≡ length rd.1)
+          × (specs.decode_run_spec bytes.now ≡ Some rd)
+    }
+{
+    if !run_verify_checksum(bytes) {
+        return None;
+    }
+    let count = decode_u32(bytes, 4) as usize;
+    let expected = 12usize.checked_add(count.checked_mul(16)?)?;
+    if expected != bytes.len() {
+        return None;
+    }
+    let (_, after_hdr) = bytes.split_at(8);
+    let mut keys: Vec<u64> = Vec::with_capacity(count);
+    let mut vals: Vec<u64> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    'dec: while i < count {
+        let off = i * 16;
+        let k = decode_u64(after_hdr, off);
+        let v = decode_u64(after_hdr, off + 8);
+        keys.push(k);
+        vals.push(v);
+        i += 1;
+    }
+    if !is_sorted_keys(keys.as_slice()) {
+        return None;
+    }
+    Some(RunData { keys, vals })
+}
+
+/// 2-way merge of two strictly sorted runs where `newer` wins on duplicate keys.
+#[total]
+pub fn merge_runs(older_k: &[u64], older_v: &[u64], newer_k: &[u64], newer_v: &[u64]) -> RunData
+    requires {
+        specs.SortedKeys older_k.now
+        × (length older_k.now ≡ length older_v.now)
+        × specs.SortedKeys newer_k.now
+        × (length newer_k.now ≡ length newer_v.now)
+    }
+    ensures keys_eq { result.0 ≡ specs.merge_keys older_k.now newer_k.now }
+    ensures vals_eq {
+        result.1 ≡ specs.merge_vals older_k.now older_v.now newer_k.now newer_v.now
+    }
+    ensures sorted { specs.SortedKeys result.0 }
+    ensures same_len { length result.0 ≡ length result.1 }
+    ensures latest {
+        (k : ℕ) → specs.lookup_spec result.0 result.1 k
+                  ≡ specs.lookup_latest older_k.now older_v.now newer_k.now newer_v.now k
+    }
+{
+    let n_old = older_k.len();
+    let n_new = newer_k.len();
+    let mut out_k: Vec<u64> = Vec::new();
+    let mut out_v: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    'merge: while i < n_old || j < n_new {
+        if i >= n_old {
+            out_k.push(newer_k[j]);
+            out_v.push(newer_v[j]);
+            j += 1;
+        } else if j >= n_new {
+            out_k.push(older_k[i]);
+            out_v.push(older_v[i]);
+            i += 1;
+        } else {
+            let ok = older_k[i];
+            let nk = newer_k[j];
+            if ok < nk {
+                out_k.push(ok);
+                out_v.push(older_v[i]);
+                i += 1;
+            } else if nk < ok {
+                out_k.push(nk);
+                out_v.push(newer_v[j]);
+                j += 1;
+            } else {
+                // Duplicate key: newer wins.
+                out_k.push(nk);
+                out_v.push(newer_v[j]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    RunData {
+        keys: out_k,
+        vals: out_v,
+    }
+}

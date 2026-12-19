@@ -1,0 +1,50 @@
+-- Specifications for a verified ordered B-Tree node.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, leb, length, ltb, take, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+abbrev pub SortedKeys : List ℕ → Type 0
+SortedKeys [] = Unit {0}
+SortedKeys (_ ∷ []) = Unit {0}
+SortedKeys (x ∷ y ∷ rest) = (x < y) × SortedKeys (y ∷ rest)
+
+abbrev pub lookup_spec : List ℕ → List ℕ → ℕ → Option ℕ
+lookup_spec [] _ _ = None
+lookup_spec (_ ∷ _) [] _ = None
+lookup_spec (k ∷ ks) (v ∷ vs) target =
+    cond (eqb k target) (Some v) (lookup_spec ks vs target)
+
+abbrev pub lookup_split : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → Option ℕ
+lookup_split lk lv pk pv rk rv target =
+    elim (lookup_spec lk lv target) [
+      | Some v ↦ Some v
+      | None ↦ cond (eqb pk target) (Some pv) (lookup_spec rk rv target)
+    ]
+
+abbrev pub range_spec_keys : List ℕ → ℕ → ℕ → List ℕ
+range_spec_keys [] _ _ = []
+range_spec_keys (k ∷ ks) lo hi =
+    cond (leb lo k && leb k hi) (k ∷ range_spec_keys ks lo hi) (range_spec_keys ks lo hi)
+
+abbrev pub range_spec_vals : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+range_spec_vals [] _ _ _ = []
+range_spec_vals (_ ∷ _) [] _ _ = []
+range_spec_vals (k ∷ ks) (v ∷ vs) lo hi =
+    cond (leb lo k && leb k hi) (v ∷ range_spec_vals ks vs lo hi) (range_spec_vals ks vs lo hi)
+
+abbrev pub AllLt : ℕ → List ℕ → Type 0
+AllLt _ [] = Unit {0}
+AllLt bound (x ∷ xs) = (x < bound) × AllLt bound xs
+
+abbrev pub AllGt : ℕ → List ℕ → Type 0
+AllGt _ [] = Unit {0}
+AllGt bound (x ∷ xs) = (bound < x) × AllGt bound xs
+
+abbrev pub insert_pos_keys : List ℕ → ℕ → ℕ → List ℕ
+insert_pos_keys ks pos key = take pos ks ++ [ key ] ++ drop pos ks
+
+abbrev pub insert_pos_vals : List ℕ → ℕ → ℕ → List ℕ
+insert_pos_vals vs pos val = take pos vs ++ [ val ] ++ drop pos vs

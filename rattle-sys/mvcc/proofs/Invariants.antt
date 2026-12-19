@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_mvcc.crate.given use mvcc_gc-given, mvcc_put-given, mvcc_read-given
+from Rattle.rattle_mvcc.specs use gc_spec, insert_step_spec, insert_ver_spec, read_spec
+from RattleGenerated.Prelude use drop, length, ◌++◌, ◌≡◌
+
+abbrev pub mvcc_put {𝓁} : mvcc_put-given {𝓁, _}
+mvcc_put = record {
+  ins = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.chain.old)
+      × (now.out ++ insert_step_spec now.inserted now.args.ts now.args.val (drop now.i now.args.chain.old)
+         ≡ insert_ver_spec now.args.ts now.args.val now.args.chain.old);
+  ins-measure = λ now. now.n - now.i;
+}
+
+abbrev pub mvcc_read {𝓁} : mvcc_read-given {𝓁, _}
+mvcc_read = record {
+  rd = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.chain.now)
+      × (read_spec (drop now.i now.args.chain.now) now.args.read_ts
+         ≡ read_spec now.args.chain.now now.args.read_ts);
+  rd-measure = λ now. now.n - now.i;
+}
+
+abbrev pub mvcc_gc {𝓁} : mvcc_gc-given {𝓁, _}
+mvcc_gc = record {
+  gc = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.chain.old)
+      × (now.out ++ gc_spec now.args.min_active_ts (drop now.i now.args.chain.old)
+         ≡ gc_spec now.args.min_active_ts now.args.chain.old);
+  gc-measure = λ now. now.n - now.i;
+}

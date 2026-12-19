@@ -1,0 +1,221 @@
+//! CLI driver for verified immutable sorted LSM runs and 2-way merge compaction.
+
+#![targets("x86_64-linux")]
+
+use rattle_lsm::{is_sorted_keys, merge_runs, run_decode, run_encode, run_verify_checksum};
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+ghost { from Rattle.rattle_lsm.specs use SortedKeys };
+
+#[total]
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return None;
+        };
+        acc = sum;
+    }
+    Some(acc)
+}
+
+#[total]
+fn find_eq(bytes: &[u8]) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Some i → i < length bytes.now }
+{
+    let mut i: usize = 0;
+    'fe: while i < bytes.len() {
+        if bytes[i] == b'=' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn parse_pair(arg: &[u8]) -> Option<(u64, u64)> {
+    let pos = find_eq(arg)?;
+    let (k_bytes, rest) = arg.split_at(pos);
+    let v_bytes = rest.split_at(1).1;
+    Some((parse_u64(k_bytes)?, parse_u64(v_bytes)?))
+}
+
+#[unconfined]
+fn read_file_bytes(path: &str) -> io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut file = opts.open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[unconfined]
+fn write_file_bytes(path: &str, buf: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    let mut file = opts.open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(buf)?;
+    file.set_len(buf.len() as u64)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+#[unconfined]
+fn run_encode_cmd(path: &str, args: &mut env::Args) -> u8 {
+    let mut keys: Vec<u64> = Vec::new();
+    let mut vals: Vec<u64> = Vec::new();
+    while let Some(arg) = args.next_bytes() {
+        let Some((k, v)) = parse_pair(arg) else {
+            eprintln!("lsm_cli: invalid pair");
+            return 2;
+        };
+        keys.push(k);
+        vals.push(v);
+    }
+    let ks = keys.as_slice();
+    let vs = vals.as_slice();
+    if ks.len() != vs.len() || ks.len() > (u32::MAX as usize) || !is_sorted_keys(ks) {
+        eprintln!("lsm_cli: input keys must be strictly sorted");
+        return 1;
+    }
+    let encoded = run_encode(ks, vs);
+    if write_file_bytes(path, encoded.as_slice()).is_err() {
+        eprintln!("lsm_cli: write failed");
+        return 1;
+    }
+    println!("encoded count={} bytes={}", ks.len(), encoded.len());
+    0
+}
+
+#[unconfined]
+fn run_verify_cmd(path: &str) -> u8 {
+    let Ok(raw) = read_file_bytes(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    if run_verify_checksum(raw.as_slice()) {
+        println!("OK");
+        0
+    } else {
+        println!("CORRUPT");
+        1
+    }
+}
+
+#[unconfined]
+fn run_dump_cmd(path: &str) -> u8 {
+    let Ok(raw) = read_file_bytes(path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let Some(rd) = run_decode(raw.as_slice()) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let ks = rd.keys.as_slice();
+    let vs = rd.vals.as_slice();
+    let mut i: usize = 0;
+    while i < ks.len() && i < vs.len() {
+        println!("{}={}", ks[i], vs[i]);
+        i += 1;
+    }
+    0
+}
+
+#[unconfined]
+fn run_merge_cmd(older_path: &str, newer_path: &str, out_path: &str) -> u8 {
+    let Ok(old_raw) = read_file_bytes(older_path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let Ok(new_raw) = read_file_bytes(newer_path) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let Some(old_rd) = run_decode(old_raw.as_slice()) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let Some(new_rd) = run_decode(new_raw.as_slice()) else {
+        println!("CORRUPT");
+        return 1;
+    };
+    let ok = old_rd.keys.as_slice();
+    let ov = old_rd.vals.as_slice();
+    let nk = new_rd.keys.as_slice();
+    let nv = new_rd.vals.as_slice();
+    if ok.len() != ov.len() || nk.len() != nv.len() || !is_sorted_keys(ok) || !is_sorted_keys(nk) {
+        println!("CORRUPT");
+        return 1;
+    }
+    let merged = merge_runs(ok, ov, nk, nv);
+    let mk = merged.keys.as_slice();
+    let mv = merged.vals.as_slice();
+    if mk.len() != mv.len() || mk.len() > (u32::MAX as usize) || !is_sorted_keys(mk) {
+        eprintln!("lsm_cli: merged run invariant error");
+        return 1;
+    }
+    let encoded = run_encode(mk, mv);
+    if write_file_bytes(out_path, encoded.as_slice()).is_err() {
+        eprintln!("lsm_cli: write failed");
+        return 1;
+    }
+    println!("merged count={} bytes={}", mk.len(), encoded.len());
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: lsm_cli <encode|verify|dump|merge> ...");
+        return 2;
+    };
+    if cmd == b"encode" {
+        let Some(pb) = args.next_bytes() else { return 2; };
+        let Ok(path) = core::str::from_utf8(pb) else { return 2; };
+        return run_encode_cmd(path, &mut args);
+    }
+    if cmd == b"verify" {
+        let Some(pb) = args.next_bytes() else { return 2; };
+        let Ok(path) = core::str::from_utf8(pb) else { return 2; };
+        return run_verify_cmd(path);
+    }
+    if cmd == b"dump" {
+        let Some(pb) = args.next_bytes() else { return 2; };
+        let Ok(path) = core::str::from_utf8(pb) else { return 2; };
+        return run_dump_cmd(path);
+    }
+    if cmd == b"merge" {
+        let Some(op) = args.next_bytes() else { return 2; };
+        let Some(np) = args.next_bytes() else { return 2; };
+        let Some(outp) = args.next_bytes() else { return 2; };
+        let (Ok(older), Ok(newer), Ok(out)) = (
+            core::str::from_utf8(op),
+            core::str::from_utf8(np),
+            core::str::from_utf8(outp),
+        ) else {
+            return 2;
+        };
+        return run_merge_cmd(older, newer, out);
+    }
+    eprintln!("lsm_cli: unknown command");
+    2
+}

@@ -1,0 +1,94 @@
+//! Interactive CLI driver for the verified group-commit WAL batcher.
+//!
+//! Protocol (whitespace-separated lines on stdin):
+//!   INIT
+//!   ENQUEUE
+//!   FLUSH
+//!   RESTART
+//!   STATE
+//!   QUIT
+
+#![targets("x86_64-linux")]
+
+use rattle_wal_group::{gc_enqueue, gc_flush, gc_init, GroupCommitState};
+use std::io::stdin;
+
+#[total]
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+#[total]
+fn split_tokens(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &b in bytes {
+        if is_ws(b) {
+            if !cur.is_empty() {
+                out.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(b);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[unconfined]
+fn main() {
+    let mut s = GroupCommitState {
+        committed_lsn: 0,
+        next_lsn: 1,
+        pending: Vec::new(),
+    };
+    gc_init(&mut s);
+
+    let mut inp = stdin();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        if inp.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        let toks = split_tokens(line.as_bytes());
+        if toks.is_empty() {
+            continue;
+        }
+        let cmd = toks[0].as_slice();
+        if cmd == b"QUIT" {
+            break;
+        } else if cmd == b"INIT" {
+            gc_init(&mut s);
+            println!("OK");
+        } else if cmd == b"ENQUEUE" {
+            match gc_enqueue(&mut s) {
+                Some(lsn) => println!("LSN {}", lsn),
+                None => println!("FULL"),
+            }
+        } else if cmd == b"FLUSH" {
+            let n = gc_flush(&mut s);
+            println!("FLUSHED {} COMMIT {}", n, s.committed_lsn);
+        } else if cmd == b"RESTART" {
+            // Unflushed volatile pending entries are dropped; committed_lsn is durable.
+            s.pending.clear();
+            if s.committed_lsn < u64::MAX {
+                s.next_lsn = s.committed_lsn + 1;
+            }
+            println!("RESTARTED COMMIT {} NEXT {}", s.committed_lsn, s.next_lsn);
+        } else if cmd == b"STATE" {
+            println!(
+                "C {} N {} P {}",
+                s.committed_lsn,
+                s.next_lsn,
+                s.pending.len()
+            );
+        } else {
+            println!("ERR");
+        }
+    }
+}

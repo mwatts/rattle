@@ -1,0 +1,88 @@
+//! Verified distributed quorum read/write protocol (`N = 5`, `R = 3`, `W = 3`).
+//!
+//! Because `R + W = 6 > 5 = N`, every read quorum and write quorum share at least
+//! one replica, guaranteeing monotonic latest-version visibility.
+
+#![targets("x86_64-linux")]
+
+pub const N_REPLICAS: usize = 5;
+pub const R_QUORUM: usize = 3;
+pub const W_QUORUM: usize = 3;
+
+/// Zero-initializes all `N_REPLICAS` replica versions and values.
+#[total]
+pub fn q_init(versions: &mut [u64; 5], vals: &mut [u64; 5]) {
+    *versions = [0u64; 5];
+    *vals = [0u64; 5];
+}
+
+/// Counts how many of the lower `N_REPLICAS` (5) bits are set in `mask`.
+#[total]
+pub fn q_popcount(mask: u8) -> usize
+    ensures { result ≤ 5 }
+{
+    let mut cnt: usize = 0;
+    let mut i: usize = 0;
+    'pc: while i < N_REPLICAS {
+        let bit = (1u8) << i;
+        if (mask & bit) != 0 {
+            cnt += 1;
+        }
+        i += 1;
+    }
+    cnt
+}
+
+/// Writes `(ver, val)` to all replicas selected by `mask` if `q_popcount(mask) >= W_QUORUM`.
+/// Updates each selected replica only when `ver >= versions[i]` (version monotonicity).
+#[total]
+pub fn q_write(
+    versions: &mut [u64; 5],
+    vals: &mut [u64; 5],
+    mask: u8,
+    ver: u64,
+    val: u64,
+) -> bool {
+    if q_popcount(mask) < W_QUORUM {
+        return false;
+    }
+    let mut i: usize = 0;
+    'wr: while i < N_REPLICAS {
+        let bit = (1u8) << i;
+        if (mask & bit) != 0 && ver >= versions[i] {
+            versions[i] = ver;
+            vals[i] = val;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Reads the highest-version `(ver, val)` pair among replicas selected by `mask`,
+/// requiring `q_popcount(mask) >= R_QUORUM`.
+#[total]
+pub fn q_read(versions: &[u64; 5], vals: &[u64; 5], mask: u8) -> Option<(u64, u64)> {
+    if q_popcount(mask) < R_QUORUM {
+        return None;
+    }
+    let mut best_ver: u64 = 0;
+    let mut best_val: u64 = 0;
+    let mut have = false;
+    let mut i: usize = 0;
+    'rd: while i < N_REPLICAS {
+        let bit = (1u8) << i;
+        if (mask & bit) != 0 {
+            if !have || versions[i] >= best_ver {
+                best_ver = versions[i];
+                best_val = vals[i];
+                have = true;
+            }
+        }
+        i += 1;
+    }
+    if have {
+        Some((best_ver, best_val))
+    } else {
+        None
+    }
+}

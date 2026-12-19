@@ -1,0 +1,270 @@
+//! Unified verified mini-DB engine combining:
+//! - `rattle_lsm` (CRC32C-framed immutable sorted runs + 2-way merge compaction)
+//! - `rattle_bloom` (256-bit CRC32C Bloom filters with zero false negatives)
+//! - `rattle_manifest` (atomic `AddRun` / `Compact` edits over `rattle_wal`)
+//! - `rattle_mvcc` (descending snapshot version chain + safe GC)
+
+#![targets("x86_64-linux")]
+
+use rattle_bloom::{bloom_init, bloom_insert, bloom_may_contain, bloom_union};
+use rattle_lsm::{merge_runs, run_decode, run_encode, RunData};
+use rattle_manifest::{encode_edit, replay_manifest, RunMeta, VersionEdit};
+use rattle_mvcc::{mvcc_gc, mvcc_put, mvcc_read, Version};
+use rattle_sys::codec::encode_u64;
+
+/// A single flushed immutable LSM run with its CRC32C bytes and 256-bit Bloom filter.
+#[derive(Drop)]
+pub struct FlushedRun {
+    pub id: u64,
+    pub level: u32,
+    pub bytes: Vec<u8>,
+    pub bloom: Vec<u8>,
+}
+
+/// Inserts `(key, val)` into strictly-sorted parallel memtable slices `(keys, vals)`.
+#[total]
+pub fn db_put(keys: &mut Vec<u64>, vals: &mut Vec<u64>, key: u64, val: u64)
+    requires { length keys.old ≡ length vals.old }
+    ensures {
+        (keys.new ≡ specs.put_keys_spec key keys.old)
+        × (vals.new ≡ specs.put_vals_spec key val keys.old vals.old)
+    }
+{
+    let n = keys.len();
+    let mut nk: Vec<u64> = Vec::new();
+    let mut nv: Vec<u64> = Vec::new();
+    let mut inserted = false;
+    let mut i: usize = 0;
+    'ins: while i < n {
+        let k = keys[i];
+        let v = vals[i];
+        if !inserted && key < k {
+            nk.push(key);
+            nv.push(val);
+            nk.push(k);
+            nv.push(v);
+            inserted = true;
+        } else if !inserted && key == k {
+            nk.push(k);
+            nv.push(val);
+            inserted = true;
+        } else {
+            nk.push(k);
+            nv.push(v);
+        }
+        i += 1;
+    }
+    if !inserted {
+        nk.push(key);
+        nv.push(val);
+    }
+    *keys = nk;
+    *vals = nv;
+}
+
+/// Linear lookup in parallel `(keys, vals)` slices.
+#[total]
+pub fn lookup_mem(keys: &[u64], vals: &[u64], target: u64) -> Option<u64>
+    requires { length keys.now ≡ length vals.now }
+    ensures { result ≡ specs.lookup_spec keys.now vals.now target }
+{
+    let n = keys.len();
+    let mut i: usize = 0;
+    'lk: while i < n {
+        if keys[i] == target {
+            return Some(vals[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Encodes a `u64` key into its 8-byte little-endian Bloom filter key.
+#[total]
+pub fn key_to_bytes(key: u64) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    encode_u64(&mut buf, 0, key);
+    buf
+}
+
+/// Builds a 32-byte Bloom filter for all keys in `keys`.
+#[total]
+pub fn build_bloom(keys: &[u64]) -> Vec<u8> {
+    let mut buf = [0u8; 32];
+    bloom_init(&mut buf);
+    let mut i: usize = 0;
+    while i < keys.len() {
+        let kb = key_to_bytes(keys[i]);
+        bloom_insert(&mut buf, &kb);
+        i += 1;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(32);
+    out.extend_from_bytes(&buf);
+    out
+}
+
+/// Looks up `key` in a flushed run, using the Bloom filter to short-circuit definite misses.
+#[total]
+pub fn lookup_run(run: &FlushedRun, key: u64) -> Option<u64> {
+    let kb = key_to_bytes(key);
+    if run.bloom.len() == 32 && !bloom_may_contain(run.bloom.as_slice(), &kb) {
+        return None;
+    }
+    let Some(decoded) = run_decode(run.bytes.as_slice()) else {
+        return None;
+    };
+    if decoded.keys.len() != decoded.vals.len() {
+        return None;
+    }
+    lookup_mem(decoded.keys.as_slice(), decoded.vals.as_slice(), key)
+}
+
+/// Full DB read: checks memtable first, then scans flushed LSM runs from newest to oldest.
+#[total]
+pub fn db_get_at(
+    mem_keys: &[u64],
+    mem_vals: &[u64],
+    runs: &[FlushedRun],
+    key: u64,
+) -> Option<u64>
+    requires { length mem_keys.now ≡ length mem_vals.now }
+{
+    if let Some(v) = lookup_mem(mem_keys, mem_vals, key) {
+        return Some(v);
+    }
+    let mut i = runs.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(v) = lookup_run(&runs[i], key) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Records an MVCC snapshot write `(ts, val)` into `chain`.
+#[total]
+pub fn db_snapshot_put(chain: &mut Vec<Version>, ts: u64, val: u64) {
+    mvcc_put(chain, ts, val);
+}
+
+/// Reads the newest MVCC snapshot value visible at `read_ts`.
+#[total]
+pub fn db_snapshot_read(chain: &[Version], read_ts: u64) -> Option<u64> {
+    mvcc_read(chain, read_ts)
+}
+
+/// Garbage-collects MVCC versions strictly superseded at or below `min_active_ts`.
+#[total]
+pub fn db_snapshot_gc(chain: &mut Vec<Version>, min_active_ts: u64) {
+    mvcc_gc(chain, min_active_ts);
+}
+
+/// Encodes a `VersionEdit::AddRun` manifest edit into `manifest_payload`.
+#[total]
+pub fn encode_add_manifest(run_id: u64, level: u32, out: &mut Vec<u8>) -> bool {
+    let edit = VersionEdit::AddRun(run_id, level);
+    encode_edit(&edit, out)
+}
+
+/// Encodes a `VersionEdit::Compact` manifest edit into `manifest_payload`.
+#[total]
+pub fn encode_compact_manifest(
+    old_id: u64,
+    new_id: u64,
+    merged_id: u64,
+    level: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    let mut rems: Vec<u64> = Vec::new();
+    rems.push(old_id);
+    rems.push(new_id);
+    let edit = VersionEdit::Compact(rems, merged_id, level);
+    encode_edit(&edit, out)
+}
+
+/// Replays a raw manifest WAL buffer into the recovered live `VersionSet`.
+#[total]
+pub fn db_recover(manifest_wal: &[u8]) -> Vec<RunMeta> {
+    replay_manifest(manifest_wal)
+}
+
+/// Flushes sorted parallel memtable vectors into a new CRC32C-framed LSM run + Bloom filter.
+#[total]
+pub fn db_flush_run(
+    run_id: u64,
+    level: u32,
+    keys: &[u64],
+    vals: &[u64],
+) -> Option<FlushedRun> {
+    if keys.len() != vals.len() || keys.len() >= 0xFFFF_FFFF {
+        return None;
+    }
+    if !rattle_lsm::is_sorted_keys(keys) {
+        return None;
+    }
+    let bytes = run_encode(keys, vals);
+    let bloom = build_bloom(keys);
+    Some(FlushedRun {
+        id: run_id,
+        level,
+        bytes,
+        bloom,
+    })
+}
+
+/// Merges two immutable flushed runs (`older`, `newer`) via `rattle_lsm::merge_runs`
+/// and unions their Bloom filters via `rattle_bloom::bloom_union`.
+#[total]
+pub fn db_compact_pair(
+    merged_id: u64,
+    level: u32,
+    older: &FlushedRun,
+    newer: &FlushedRun,
+) -> Option<FlushedRun> {
+    let o_dec: RunData = run_decode(older.bytes.as_slice())?;
+    let n_dec: RunData = run_decode(newer.bytes.as_slice())?;
+    let Some(total_len) = o_dec.keys.len().checked_add(n_dec.keys.len()) else {
+        return None;
+    };
+    if !rattle_lsm::is_sorted_keys(o_dec.keys.as_slice())
+        || !rattle_lsm::is_sorted_keys(n_dec.keys.as_slice())
+        || o_dec.keys.len() != o_dec.vals.len()
+        || n_dec.keys.len() != n_dec.vals.len()
+        || total_len >= 0xFFFF_FFFF
+    {
+        return None;
+    }
+    let merged = merge_runs(
+        o_dec.keys.as_slice(),
+        o_dec.vals.as_slice(),
+        n_dec.keys.as_slice(),
+        n_dec.vals.as_slice(),
+    );
+    if !rattle_lsm::is_sorted_keys(merged.keys.as_slice())
+        || merged.keys.len() != merged.vals.len()
+        || merged.keys.len() >= 0xFFFF_FFFF
+    {
+        return None;
+    }
+    let bytes = run_encode(merged.keys.as_slice(), merged.vals.as_slice());
+    let mut bloom_buf = [0u8; 32];
+    if older.bloom.len() == 32 && newer.bloom.len() == 32 {
+        let mut bi: usize = 0;
+        while bi < 32 {
+            bloom_buf[bi] = older.bloom[bi];
+            bi += 1;
+        }
+        bloom_union(&mut bloom_buf, newer.bloom.as_slice());
+    } else {
+        bloom_init(&mut bloom_buf);
+    }
+    let mut bloom: Vec<u8> = Vec::with_capacity(32);
+    bloom.extend_from_bytes(&bloom_buf);
+    Some(FlushedRun {
+        id: merged_id,
+        level,
+        bytes,
+        bloom,
+    })
+}

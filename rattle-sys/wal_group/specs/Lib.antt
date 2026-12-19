@@ -1,0 +1,31 @@
+-- Specifications for a verified group-commit WAL batcher.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub MAX_LSN : ℕ
+MAX_LSN = 2 ^ 64 - 1
+
+-- State: (committed_lsn, (next_lsn, pending_lsns)).
+abbrev pub GcSpec : Type 0
+GcSpec = ℕ × (ℕ × List ℕ)
+
+abbrev pub CommittedLeNext : GcSpec → Type 0
+CommittedLeNext (committed, (next, _)) = committed < next
+
+abbrev pub gc_init_spec : GcSpec
+gc_init_spec = (0, (1, []))
+
+abbrev pub gc_enqueue_spec : GcSpec → (GcSpec × Option ℕ)
+gc_enqueue_spec (committed, (next, pending)) =
+    cond (ltb next MAX_LSN)
+      ((committed, (next + 1, pending ++ [ next ])), Some next)
+      ((committed, (next, pending)), None)
+
+abbrev pub gc_flush_spec : GcSpec → (GcSpec × ℕ)
+gc_flush_spec (committed, (next, pending)) =
+    cond (eqb (length pending) 0)
+      ((committed, (next, [])), 0)
+      ((next - 1, (next, [])), length pending)

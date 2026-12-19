@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "ringbuf_cli",
+    deps = [
+        "//:rattle_sys",
+        "//ringbuf:rattle_ringbuf",
+        "@rattle//library/std",
+    ],
+)

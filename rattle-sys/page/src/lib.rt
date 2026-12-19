@@ -1,0 +1,270 @@
+//! Verified 4 KiB slotted page with CRC32C checksum, forward-growing slot directory,
+//! and backward-growing variable-length record payload area.
+
+#![targets("x86_64-linux")]
+
+use rattle_sys::codec::{decode_u32, encode_u32};
+use rattle_sys::crc32c::crc32c;
+
+ghost { from Prim.Native.Nat use suc };
+
+pub const PAGE_SIZE: usize = 4096;
+pub const HEADER_SIZE: usize = 16;
+pub const SLOT_SIZE: usize = 8;
+pub const PAGE_MAGIC: u32 = 0x5250_4147;
+
+/// Writes a byte slice into `dst` starting at `offset`.
+#[total]
+fn write_bytes_at(dst: &mut [u8], offset: usize, src: &[u8])
+    requires { offset + length src.now ≤ length dst.old }
+    ensures { dst.new ≡ specs.write_bytes_spec dst.old offset src.now }
+{
+    let (_, rest) = dst.split_at_mut(offset);
+    let (slot, _) = rest.split_at_mut(src.len());
+    slot.copy_from_slice(src);
+}
+
+/// Recomputes and stores the CRC32C checksum covering bytes `[8..4096)`.
+#[total]
+pub fn page_update_checksum(page: &mut [u8])
+    requires { length page.old ≡ 4096 }
+    ensures { page.new ≡ specs.with_checksum page.old }
+{
+    let (_, body) = page.split_at(8);
+    let sum = crc32c(body);
+    encode_u32(page, 4, sum);
+}
+
+/// Verifies the page magic word and CRC32C checksum covering bytes `[8..4096)`.
+#[total]
+pub fn page_verify_checksum(page: &[u8]) -> bool
+    requires { length page.now ≡ 4096 }
+    ensures { result ≡ specs.verify_checksum_spec page.now }
+{
+    let magic = decode_u32(page, 0);
+    let stored = decode_u32(page, 4);
+    let (_, body) = page.split_at(8);
+    let computed = crc32c(body);
+    magic == PAGE_MAGIC && stored == computed
+}
+
+/// Initializes a 4 KiB buffer as an empty valid slotted page with a valid CRC32C checksum.
+#[total]
+pub fn page_init(page: &mut [u8])
+    requires { length page.old ≡ 4096 }
+    ensures {
+        (page.new ≡ specs.init_page_spec page.old)
+        × specs.PageBoundsValid page.new
+        × (specs.slot_count_of page.new ≡ 0)
+        × (specs.free_end_of page.new ≡ 4096)
+        × (specs.verify_checksum_spec page.new ≡ true)
+    }
+{
+    encode_u32(page, 0, PAGE_MAGIC);
+    encode_u32(page, 8, 0);
+    encode_u32(page, 12, PAGE_SIZE as u32);
+    page_update_checksum(page);
+}
+
+/// Inserts a variable-length record payload into the page, returning its slot index
+/// or `None` if there is insufficient free space between the slot directory and payloads.
+#[total]
+pub fn page_insert(page: &mut [u8], payload: &[u8]) -> Option<usize>
+    requires { (length page.old ≡ 4096) × specs.PageBoundsValid page.old }
+    ensures full { result ≡ None → page.new ≡ page.old }
+    ensures ok {
+        (slot : ℕ) → result ≡ Some slot
+        → (page.new ≡ specs.insert_page_spec page.old payload.now)
+          × specs.PageBoundsValid page.new
+          × (slot ≡ specs.slot_count_of page.old)
+          × (specs.slot_count_of page.new ≡ suc (specs.slot_count_of page.old))
+          × (specs.page_get_spec page.new slot ≡ Some payload.now)
+          × (specs.verify_checksum_spec page.new ≡ true)
+    }
+{
+    let count = decode_u32(page, 8) as usize;
+    let free_end = decode_u32(page, 12) as usize;
+    let dir_end = HEADER_SIZE + count * SLOT_SIZE;
+    let need_dir = dir_end + SLOT_SIZE;
+    let plen = payload.len();
+    if plen > free_end {
+        return None;
+    }
+    let new_free_end = free_end - plen;
+    if new_free_end < need_dir {
+        return None;
+    }
+    write_bytes_at(page, new_free_end, payload);
+    encode_u32(page, dir_end, new_free_end as u32);
+    encode_u32(page, dir_end + 4, plen as u32);
+    encode_u32(page, 8, (count + 1) as u32);
+    encode_u32(page, 12, new_free_end as u32);
+    page_update_checksum(page);
+    Some(count)
+}
+
+/// Returns a borrowed slice of the payload stored at `slot`, or `None` if out of bounds or deleted.
+#[total]
+pub fn page_get<'a>(page: &'a [u8], slot: usize) -> Option<&'a [u8]>
+    requires { (length page.now ≡ 4096) × specs.PageBoundsValid page.now }
+    ensures none_case { result ≡ None → specs.page_get_spec page.now slot ≡ None }
+    ensures some_case {
+        (s : _) → result ≡ Some s → specs.page_get_spec page.now slot ≡ Some s.now
+    }
+{
+    let count = decode_u32(page, 8) as usize;
+    if slot >= count {
+        return None;
+    }
+    let pos = HEADER_SIZE + slot * SLOT_SIZE;
+    let off = decode_u32(page, pos) as usize;
+    if off == 0 {
+        return None;
+    }
+    let len = decode_u32(page, pos + 4) as usize;
+    let (_, after_off) = page.split_at(off);
+    let (payload, _) = after_off.split_at(len);
+    Some(payload)
+}
+
+/// Marks `slot` as deleted (tombstone `(0, 0)`) and updates the checksum.
+/// Returns `false` and leaves `page` untouched if `slot` is out of bounds or already deleted.
+#[total]
+pub fn page_delete(page: &mut [u8], slot: usize) -> bool
+    requires { (length page.old ≡ 4096) × specs.PageBoundsValid page.old }
+    ensures unchanged { result ≡ false → page.new ≡ page.old }
+    ensures deleted {
+        result ≡ true
+        → (page.new ≡ specs.delete_page_spec page.old slot)
+          × specs.PageBoundsValid page.new
+          × (specs.slot_count_of page.new ≡ specs.slot_count_of page.old)
+          × (specs.free_end_of page.new ≡ specs.free_end_of page.old)
+          × (specs.page_get_spec page.new slot ≡ None)
+          × (specs.verify_checksum_spec page.new ≡ true)
+    }
+{
+    let count = decode_u32(page, 8) as usize;
+    if slot >= count {
+        return false;
+    }
+    let pos = HEADER_SIZE + slot * SLOT_SIZE;
+    let off = decode_u32(page, pos) as usize;
+    if off == 0 {
+        return false;
+    }
+    encode_u32(page, pos, 0);
+    encode_u32(page, pos + 4, 0);
+    page_update_checksum(page);
+    true
+}
+
+/// Compacts all live record payloads toward byte 4096, preserving every live slot index
+/// and payload intact while reclaiming space from deleted slots.
+#[total]
+pub fn page_compact(page: &mut [u8])
+    requires { (length page.old ≡ 4096) × specs.PageBoundsValid page.old }
+    ensures bounds { specs.PageBoundsValid page.new }
+    ensures count { specs.slot_count_of page.new ≡ specs.slot_count_of page.old }
+    ensures checksum { specs.verify_checksum_spec page.new ≡ true }
+    ensures live {
+        (i : ℕ) → i < specs.slot_count_of page.old
+        → specs.page_get_spec page.new i ≡ specs.page_get_spec page.old i
+    }
+{
+    let count = decode_u32(page, 8) as usize;
+    let mut dst = [0u8; 4096];
+    encode_u32(&mut dst, 0, PAGE_MAGIC);
+    encode_u32(&mut dst, 8, count as u32);
+    let mut cur_free: usize = PAGE_SIZE;
+    let mut i: usize = 0;
+    'compact: while i < count {
+        let pos = HEADER_SIZE + i * SLOT_SIZE;
+        let off = decode_u32(page, pos) as usize;
+        let len = decode_u32(page, pos + 4) as usize;
+        if off == 0 {
+            encode_u32(&mut dst, pos, 0);
+            encode_u32(&mut dst, pos + 4, 0);
+        } else {
+            cur_free -= len;
+            let (_, after_off) = page.split_at(off);
+            let (payload, _) = after_off.split_at(len);
+            write_bytes_at(&mut dst, cur_free, payload);
+            encode_u32(&mut dst, pos, cur_free as u32);
+            encode_u32(&mut dst, pos + 4, len as u32);
+        }
+        i += 1;
+    }
+    encode_u32(&mut dst, 12, cur_free as u32);
+    page_update_checksum(&mut dst);
+    page.copy_from_slice(&dst);
+}
+
+/// Returns the number of slots in the directory header.
+#[total]
+pub fn page_slot_count(page: &[u8]) -> usize
+    requires { length page.now ≡ 4096 }
+    ensures { result ≡ specs.slot_count_of page.now }
+{
+    decode_u32(page, 8) as usize
+}
+
+/// Returns the current payload free-space boundary (`free_end`) from the header.
+#[total]
+pub fn page_free_end(page: &[u8]) -> usize
+    requires { length page.now ≡ 4096 }
+    ensures { result ≡ specs.free_end_of page.now }
+{
+    decode_u32(page, 12) as usize
+}
+
+/// Validates all structural bounds invariants of a 4 KiB slotted page loaded from disk.
+#[total]
+pub fn page_is_valid(page: &[u8]) -> bool
+    requires { length page.now ≡ 4096 }
+    ensures { result ≡ true → specs.PageBoundsValid page.now }
+{
+    let magic = decode_u32(page, 0);
+    if magic != PAGE_MAGIC {
+        return false;
+    }
+    let count = decode_u32(page, 8) as usize;
+    let free_end = decode_u32(page, 12) as usize;
+    if free_end > PAGE_SIZE {
+        return false;
+    }
+    if count > (PAGE_SIZE - HEADER_SIZE) / SLOT_SIZE {
+        return false;
+    }
+    let dir_end = HEADER_SIZE + count * SLOT_SIZE;
+    if dir_end > free_end {
+        return false;
+    }
+    let mut sum_live: usize = 0;
+    let mut i: usize = 0;
+    'check: while i < count {
+        let pos = HEADER_SIZE + i * SLOT_SIZE;
+        let off = decode_u32(page, pos) as usize;
+        let len = decode_u32(page, pos + 4) as usize;
+        if off == 0 {
+            if len != 0 {
+                return false;
+            }
+        } else {
+            if off < free_end {
+                return false;
+            }
+            if off > PAGE_SIZE {
+                return false;
+            }
+            if len > PAGE_SIZE - off {
+                return false;
+            }
+            if len > (PAGE_SIZE - free_end) - sum_live {
+                return false;
+            }
+            sum_live += len;
+        }
+        i += 1;
+    }
+    true
+}

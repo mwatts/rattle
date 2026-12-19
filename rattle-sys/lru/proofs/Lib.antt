@@ -1,0 +1,217 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.rattle_lru.crate.needs use
+    lru_get-find-preserved-goal, lru_get-move_mru-preserved-goal, lru_get-returns-goal
+from Rattle.rattle_lru.specs use
+    EntrySpec, LRU_CAP, NoDupKeys, contains_key, drop_last, head_key,
+    last_key, lookup_val, lru_get_spec, lru_put_spec, remove_key
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, take, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?, take-length
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Named LRU Cache Safety Theorems
+
+contains_remove_false : (x k : ℕ) (xs : List EntrySpec)
+    → contains_key x xs ≡ false
+    → contains_key x (remove_key k xs) ≡ false
+contains_remove_false _ _ [] _ = refl
+contains_remove_false x k (e ∷ rest) h =
+    let hrest : contains_key x rest ≡ false = grind_qf h in
+    elim (eqb e.0 k) as (λ flag.
+        contains_key x (cond flag rest (e ∷ remove_key k rest)) ≡ false) [
+      | true ↦ hrest
+      | false ↦ grind_qf (h, contains_remove_false x k rest hrest)
+    ]
+
+nodup_remove : (k : ℕ) (xs : List EntrySpec) → NoDupKeys xs → NoDupKeys (remove_key k xs)
+nodup_remove _ [] _ = tt
+nodup_remove k (e ∷ rest) (he, nd) =
+    elim (eqb e.0 k) as (λ flag.
+        NoDupKeys (cond flag rest (e ∷ remove_key k rest))) [
+      | true ↦ nd
+      | false ↦ (contains_remove_false e.0 k rest he, nodup_remove k rest nd)
+    ]
+
+contains_remove_self : (k : ℕ) (xs : List EntrySpec)
+    → NoDupKeys xs
+    → contains_key k (remove_key k xs) ≡ false
+contains_remove_self _ [] _ = refl
+contains_remove_self k (e ∷ rest) (he, nd) =
+    elim (eqb e.0 k) as (λ flag.
+        eqb e.0 k ≡ flag →
+        contains_key k (cond flag rest (e ∷ remove_key k rest)) ≡ false) [
+      | true ↦ λ eq. subst (λ x. contains_key x rest ≡ false) (grind_qf eq) he
+      | false ↦ λ ne. grind_qf (ne, contains_remove_self k rest nd)
+    ] refl
+
+contains_drop_last_false : (k : ℕ) (xs : List EntrySpec)
+    → contains_key k xs ≡ false
+    → contains_key k (drop_last xs) ≡ false
+contains_drop_last_false _ [] _ = refl
+contains_drop_last_false _ (_ ∷ []) _ = refl
+contains_drop_last_false k (e ∷ x ∷ xs) h =
+    grind_qf (h, contains_drop_last_false k (x ∷ xs) (grind_qf h))
+
+nodup_drop_last : (xs : List EntrySpec) → NoDupKeys xs → NoDupKeys (drop_last xs)
+nodup_drop_last [] _ = tt
+nodup_drop_last (_ ∷ []) _ = tt
+nodup_drop_last (e ∷ x ∷ xs) (he, nd) =
+    (contains_drop_last_false e.0 (x ∷ xs) he, nodup_drop_last (x ∷ xs) nd)
+
+pub unique_keys_get : (cache : List EntrySpec) (k : ℕ)
+    → NoDupKeys cache
+    → NoDupKeys (lru_get_spec cache k).0
+unique_keys_get cache k nd =
+    elim (lookup_val k cache) as (λ r.
+        NoDupKeys (elim r as (λ _. List EntrySpec × Option ℕ) [ None ↦ (cache, None) | Some v ↦ ((k, v) ∷ remove_key k cache, Some v) ]).0) [
+      | None ↦ nd
+      | Some _ ↦ (contains_remove_self k cache nd, nodup_remove k cache nd)
+    ]
+
+pub unique_keys_put : (cache : List EntrySpec) (k v : ℕ)
+    → NoDupKeys cache
+    → NoDupKeys (lru_put_spec cache k v).0
+unique_keys_put cache k v nd =
+    elim (contains_key k cache) as (λ flag.
+        contains_key k cache ≡ flag →
+        NoDupKeys
+          (cond {A = List EntrySpec × Option ℕ} flag
+            ((k, v) ∷ remove_key k cache, None)
+            (cond {A = List EntrySpec × Option ℕ} (ltb (length cache) LRU_CAP)
+              ((k, v) ∷ cache, None)
+              ((k, v) ∷ drop_last cache, last_key cache))).0) [
+      | true ↦ λ _. (contains_remove_self k cache nd, nodup_remove k cache nd)
+      | false ↦ λ hmiss.
+          elim (ltb (length cache) LRU_CAP) as (λ f2.
+              NoDupKeys (cond {A = List EntrySpec × Option ℕ} f2 ((k, v) ∷ cache, None) ((k, v) ∷ drop_last cache, last_key cache)).0) [
+            | true ↦ (hmiss, nd)
+            | false ↦ (contains_drop_last_false k cache hmiss, nodup_drop_last cache nd)
+          ]
+    ] refl
+
+length_remove_le : (k : ℕ) (xs : List EntrySpec) → length (remove_key k xs) ≤ length xs
+length_remove_le _ [] = omega only
+length_remove_le k (e ∷ rest) =
+    elim (eqb e.0 k) as (λ flag. length (cond flag rest (e ∷ remove_key k rest)) ≤ suc (length rest)) [
+      | true ↦ omega only
+      | false ↦ omega only (length_remove_le k rest)
+    ]
+
+length_drop_last : (xs : List EntrySpec) → length (drop_last xs) ≡ length xs - 1
+length_drop_last [] = refl
+length_drop_last (_ ∷ []) = refl
+length_drop_last (_ ∷ x ∷ xs) = omega only (length_drop_last (x ∷ xs))
+
+pub capacity_bounded_put : (cache : List EntrySpec) (k v : ℕ)
+    → length cache ≤ LRU_CAP
+    → length (lru_put_spec cache k v).0 ≤ LRU_CAP
+capacity_bounded_put cache k v bounded =
+    elim (contains_key k cache) as (λ flag.
+        contains_key k cache ≡ flag →
+        length
+          (cond {A = List EntrySpec × Option ℕ} flag
+            ((k, v) ∷ remove_key k cache, None)
+            (cond {A = List EntrySpec × Option ℕ} (ltb (length cache) LRU_CAP)
+              ((k, v) ∷ cache, None)
+              ((k, v) ∷ drop_last cache, last_key cache))).0 ≤ LRU_CAP) [
+      | true ↦ λ hc.
+          let len_lt : length (remove_key k cache) < length cache =
+            elim cache as (λ ys. contains_key k ys ≡ true → length (remove_key k ys) < length ys) [
+              | [] ↦ λ h. absurd (grind only h)
+              | e ∷ (rest → ih) ↦ λ h.
+                  elim (eqb e.0 k) as (λ f. eqb e.0 k ≡ f → contains_key k (e ∷ rest) ≡ true → length (cond f rest (e ∷ remove_key k rest)) < suc (length rest)) [
+                    | true ↦ λ _ _. omega only
+                    | false ↦ λ ne hc2.
+                        let hrest : contains_key k rest ≡ true = grind_qf (ne, hc2) in
+                        omega only (ih hrest)
+                  ] refl h
+            ] hc in
+          omega only (len_lt, bounded)
+      | false ↦ λ _.
+          elim (ltb (length cache) LRU_CAP) as (λ f2.
+              ltb (length cache) LRU_CAP ≡ f2 →
+              length (cond {A = List EntrySpec × Option ℕ} f2 ((k, v) ∷ cache, None) ((k, v) ∷ drop_last cache, last_key cache)).0 ≤ LRU_CAP) [
+            | true ↦ λ hlt. grind_qf hlt
+            | false ↦ λ _. omega only (bounded, length_drop_last cache)
+          ] refl
+    ] refl
+
+pub mru_on_access_put : (cache : List EntrySpec) (k v : ℕ)
+    → head_key (lru_put_spec cache k v).0 ≡ Some k
+mru_on_access_put cache k v =
+    elim (contains_key k cache) as (λ flag.
+        head_key
+          (cond {A = List EntrySpec × Option ℕ} flag
+            ((k, v) ∷ remove_key k cache, None)
+            (cond {A = List EntrySpec × Option ℕ} (ltb (length cache) LRU_CAP)
+              ((k, v) ∷ cache, None)
+              ((k, v) ∷ drop_last cache, last_key cache))).0 ≡ Some k) [
+      | true ↦ refl
+      | false ↦
+          elim (ltb (length cache) LRU_CAP) as (λ f2.
+              head_key (cond {A = List EntrySpec × Option ℕ} f2 ((k, v) ∷ cache, None) ((k, v) ∷ drop_last cache, last_key cache)).0 ≡ Some k) [
+            | true ↦ refl
+            | false ↦ refl
+          ]
+    ]
+
+pub mru_on_access_get : (cache : List EntrySpec) (k v : ℕ)
+    → lookup_val k cache ≡ Some v
+    → head_key (lru_get_spec cache k).0 ≡ Some k
+mru_on_access_get cache k v hit =
+    ap (λ r. head_key (elim r as (λ _. List EntrySpec × Option ℕ) [ None ↦ (cache, None) | Some x ↦ ((k, x) ∷ remove_key k cache, Some x) ]).0) hit
+
+pub lru_evicts_oldest : (cache : List EntrySpec) (k v : ℕ)
+    → contains_key k cache ≡ false
+    → length cache ≡ LRU_CAP
+    → (lru_put_spec cache k v).1 ≡ last_key cache
+lru_evicts_oldest cache k v miss full =
+    grind_qf (miss, full)
+
+-- ---- Crate goal proofs for lru_get
+
+pub lru_get-find-preserved {𝓁} : lru_get-find-preserved-goal {𝓁}
+lru_get-find-preserved known =
+    let ih = known.find.invariant in
+    let xs = known.args.cache.old in
+    let i = known.find.i in
+    let d_step : drop i xs ≡ known.element-value.value ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some known.element-value.value) known.deref-e.ensures.value known.element-value.is) in
+    (omega only (known.find-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.if-key-key.is))
+
+pub lru_get-move_mru-preserved {𝓁} : lru_get-move_mru-preserved-goal {𝓁}
+lru_get-move_mru-preserved known =
+    let ih = known.move_mru.invariant in
+    let xs = known.args.cache.old in
+    let j = known.move_mru.j in
+    let d_step : drop j xs ≡ known.element-value.value ∷ drop (j + 1) xs =
+      drop_next xs j (subst (λ ys. get_elem? ys j ≡ Some known.element-value.value) known.deref-e-2.ensures.value known.element-value.is) in
+    (omega only (known.move_mru-test.is, known.j.is), ih.1,
+      grind (ih.2, d_step, known.j.is, known.fields_of-e.is, known.after-if-not-skipped, append_assoc, append-nil))
+
+pub lru_get-returns {𝓁} : lru_get-returns-goal {𝓁}
+lru_get-returns known =
+    let ih = known.move_mru.invariant in
+    let xs = known.args.cache.old in
+    let j_eq : known.move_mru.j ≡ length xs = omega only (known.move_mru-test.is, ih.0, ih.1) in
+    let d_nil : drop known.move_mru.j xs ≡ [] = drop_of_length-le xs {i = known.move_mru.j} (omega only j_eq) in
+    let c_eq : known.args.cache.new ≡ (known.args.key, known.after-find.val) ∷ remove_key known.args.key xs =
+      grind (known.end-cache, ih.2, d_nil, append-nil) in
+    let lk_eq : lookup_val known.args.key xs ≡ Some known.after-find.val =
+      elim known.after-find.branch [
+        | inl w ↦
+            let d_f : drop known.find.i xs ≡ w.element-value.value ∷ drop (known.find.i + 1) xs =
+              drop_next xs known.find.i (subst (λ ys. get_elem? ys known.find.i ≡ Some w.element-value.value) w.deref-e.ensures.value w.element-value.is) in
+            sym known.find.invariant.2 ∙ ap (lookup_val known.args.key) d_f ∙ grind_qf (w.fields_of-e.is, w.if-key-key.is, w.val-is)
+        | inr w ↦ absurd (grind only (known.if-not-found.is, w.found-is))
+      ] in
+    grind (c_eq, lk_eq)

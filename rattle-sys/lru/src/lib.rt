@@ -1,0 +1,124 @@
+//! Verified fixed-capacity LRU page-cache eviction policy (`LRU_CAP = 4`).
+//!
+//! Entries are kept in recency order: index `0` is MRU, index `len - 1` is LRU.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+pub const LRU_CAP: usize = 4;
+
+/// A single cached `(key, val)` page entry.
+#[derive(Copy, Clone, Drop)]
+pub struct LruEntry {
+    pub key: u64,
+    pub val: u64,
+}
+
+impl Model for LruEntry {
+    ghost Value = { ℕ × ℕ };
+    ghost LruEntry = { λ key val. (key, val) };
+}
+
+/// Clears all entries from the cache.
+#[total]
+pub fn lru_init(cache: &mut Vec<LruEntry>)
+    ensures { cache.new ≡ [] }
+{
+    cache.clear();
+}
+
+/// Looks up `key`. On hit, promotes its entry to MRU (index `0`) and returns `Some(val)`.
+/// On miss, leaves `cache` unchanged and returns `None`.
+#[total]
+pub fn lru_get(cache: &mut Vec<LruEntry>, key: u64) -> Option<u64>
+    ensures { (cache.new, result) ≡ specs.lru_get_spec cache.old key }
+{
+    let n = cache.len();
+    let mut i: usize = 0;
+    let mut found = false;
+    let mut val: u64 = 0;
+    'find: while i < n {
+        let e = cache[i];
+        if e.key == key {
+            found = true;
+            val = e.val;
+            break;
+        }
+        i += 1;
+    }
+    if !found {
+        return None;
+    }
+    let mut out: Vec<LruEntry> = Vec::new();
+    out.push(LruEntry { key, val });
+    let mut j: usize = 0;
+    let mut skipped = false;
+    'move_mru: while j < n {
+        let e = cache[j];
+        if !skipped && e.key == key {
+            skipped = true;
+        } else {
+            out.push(e);
+        }
+        j += 1;
+    }
+    *cache = out;
+    Some(val)
+}
+
+/// Inserts or updates `(key, val)` at MRU (index `0`).
+/// If `key` is new and `cache.len() == LRU_CAP`, evicts the LRU tail entry and returns its key.
+#[total]
+pub fn lru_put(cache: &mut Vec<LruEntry>, key: u64, val: u64) -> Option<u64>
+    requires { length cache.old ≤ 4 }
+    ensures { (cache.new, result) ≡ specs.lru_put_spec cache.old key val }
+{
+    let n = cache.len();
+    let mut i: usize = 0;
+    let mut found = false;
+    'chk: while i < n {
+        if cache[i].key == key {
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    if found {
+        let mut out: Vec<LruEntry> = Vec::new();
+        out.push(LruEntry { key, val });
+        let mut j: usize = 0;
+        let mut skipped = false;
+        'upd: while j < n {
+            let e = cache[j];
+            if !skipped && e.key == key {
+                skipped = true;
+            } else {
+                out.push(e);
+            }
+            j += 1;
+        }
+        *cache = out;
+        return None;
+    }
+    let mut out: Vec<LruEntry> = Vec::new();
+    out.push(LruEntry { key, val });
+    if n < LRU_CAP {
+        let mut j: usize = 0;
+        'copy_all: while j < n {
+            out.push(cache[j]);
+            j += 1;
+        }
+        *cache = out;
+        return None;
+    }
+    // Full (n == LRU_CAP == 4): drop tail entry and return its key.
+    let evicted = cache[n - 1].key;
+    let mut j: usize = 0;
+    'copy_trunc: while j < n - 1 {
+        out.push(cache[j]);
+        j += 1;
+    }
+    *cache = out;
+    Some(evicted)
+}

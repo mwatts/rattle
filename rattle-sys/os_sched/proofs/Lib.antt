@@ -1,0 +1,212 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rattle_os_sched.crate.needs use
+    contains_pid-chk-preserved-goal, contains_pid-returns-goal,
+    contains_pid-returns-then-list-pid-goal,
+    remove_pid-rem-preserved-goal, remove_pid-returns-clause-exact-goal,
+    remove_pid-returns-clause-found_iff-goal,
+    sched_block-returns-then-not-remove_pid-clause-err-goal,
+    sched_tick_rr-returns-clause-exact-goal, sched_tick_rr-returns-clause-some_case-goal,
+    sched_tick_rr-rot-preserved-goal,
+    sched_wake-returns-then-not-remove_pid-clause-err-goal
+from Rattle.rattle_os_sched.specs use
+    NoDup, contains_spec, remove_spec, tick_rr_spec, total_tasks
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?, length-append
+from std.List use List, [], append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Named OS Scheduler Safety Theorems
+
+contains_append_false : (x : ℕ) (xs ys : List ℕ)
+    → contains_spec x xs ≡ false
+    → contains_spec x ys ≡ false
+    → contains_spec x (xs ++ ys) ≡ false
+contains_append_false _ [] _ _ hy = hy
+contains_append_false x (a ∷ xs) ys hax hy =
+    let ne : eqb x a ≡ false = grind_qf hax in
+    let hxs : contains_spec x xs ≡ false = grind_qf hax in
+    grind_qf (ne, contains_append_false x xs ys hxs hy)
+
+contains_snoc_false : (x y : ℕ) (xs : List ℕ)
+    → contains_spec x xs ≡ false
+    → eqb x y ≡ false
+    → contains_spec x (xs ++ [ y ]) ≡ false
+contains_snoc_false x y xs hxs ne =
+    contains_append_false x xs [ y ] hxs (grind_qf ne)
+
+pub unique_pids_spawn : (xs : List ℕ) (pid : ℕ)
+    → NoDup xs
+    → contains_spec pid xs ≡ false
+    → NoDup (xs ++ [ pid ])
+unique_pids_spawn [] _ _ _ = (refl, tt)
+unique_pids_spawn (a ∷ xs) pid (ha, nd) hp =
+    let ne : eqb a pid ≡ false = grind_qf hp in
+    let hp_xs : contains_spec pid xs ≡ false = grind_qf hp in
+    (contains_snoc_false a pid xs ha ne, unique_pids_spawn xs pid nd hp_xs)
+
+pub unique_pids_tick_rr : (ready : List ℕ)
+    → NoDup ready
+    → NoDup (tick_rr_spec ready)
+unique_pids_tick_rr [] _ = tt
+unique_pids_tick_rr (p ∷ rest) (hp, nd) = unique_pids_spawn rest p nd hp
+
+length_remove_hit : (pid : ℕ) (xs : List ℕ)
+    → contains_spec pid xs ≡ true
+    → suc (length (remove_spec pid xs)) ≡ length xs
+length_remove_hit _ [] h = absurd (grind only h)
+length_remove_hit pid (x ∷ xs) h =
+    elim (eqb x pid) as (λ flag.
+        eqb x pid ≡ flag →
+        contains_spec pid (x ∷ xs) ≡ true →
+        suc (length (cond flag xs (x ∷ remove_spec pid xs))) ≡ suc (length xs)) [
+      | true ↦ λ _ _. refl
+      | false ↦ λ he hc.
+          let hxs : contains_spec pid xs ≡ true = grind_qf (he, hc) in
+          ap suc (length_remove_hit pid xs hxs)
+    ] refl h
+
+pub task_conservation_spawn : (ready blocked : List ℕ) (pid : ℕ)
+    → total_tasks (ready ++ [ pid ]) blocked ≡ suc (total_tasks ready blocked)
+task_conservation_spawn ready blocked pid =
+    omega only (length-append ready [ pid ])
+
+pub task_conservation_tick_rr : (ready blocked : List ℕ)
+    → total_tasks (tick_rr_spec ready) blocked ≡ total_tasks ready blocked
+task_conservation_tick_rr [] _ = refl
+task_conservation_tick_rr (p ∷ rest) blocked =
+    omega only (length-append rest [ p ])
+
+pub task_conservation_block : (ready blocked : List ℕ) (pid : ℕ)
+    → contains_spec pid ready ≡ true
+    → total_tasks (remove_spec pid ready) (blocked ++ [ pid ]) ≡ total_tasks ready blocked
+task_conservation_block ready blocked pid hit =
+    omega only (length_remove_hit pid ready hit, length-append blocked [ pid ])
+
+pub task_conservation_wake : (ready blocked : List ℕ) (pid : ℕ)
+    → contains_spec pid blocked ≡ true
+    → total_tasks (ready ++ [ pid ]) (remove_spec pid blocked) ≡ total_tasks ready blocked
+task_conservation_wake ready blocked pid hit =
+    omega only (length_remove_hit pid blocked hit, length-append ready [ pid ])
+
+pub fifo_order_preserved : (p : ℕ) (rest : List ℕ)
+    → tick_rr_spec (p ∷ rest) ≡ rest ++ [ p ]
+fifo_order_preserved _ _ = refl
+
+-- ---- Crate goal proofs
+
+pub contains_pid-chk-preserved {𝓁} : contains_pid-chk-preserved-goal {𝓁}
+contains_pid-chk-preserved known =
+    let ih = known.chk.invariant in
+    let xs = known.args.list.now in
+    let i = known.chk.i in
+    let d_step : drop i xs ≡ known.element-list.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-list.is in
+    (omega only (known.chk-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.if-list-pid.is))
+
+pub contains_pid-returns-then-list-pid {𝓁} : contains_pid-returns-then-list-pid-goal {𝓁}
+contains_pid-returns-then-list-pid known =
+    let ih = known.chk.invariant in
+    let xs = known.args.list.now in
+    let i = known.chk.i in
+    let d_step : drop i xs ≡ known.element-list.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-list.is in
+    sym (sym ih.2 ∙ ap (contains_spec known.args.pid) d_step ∙ grind_qf known.if-list-pid.is)
+
+pub contains_pid-returns {𝓁} : contains_pid-returns-goal {𝓁}
+contains_pid-returns known =
+    let ih = known.chk.invariant in
+    let xs = known.args.list.now in
+    let i_eq : known.chk.i ≡ length xs = omega only (known.chk-test.is, ih.0, ih.1) in
+    let d_nil : drop known.chk.i xs ≡ [] = drop_of_length-le xs {i = known.chk.i} (omega only i_eq) in
+    sym (sym ih.2 ∙ ap (contains_spec known.args.pid) d_nil)
+
+pub remove_pid-rem-preserved {𝓁} : remove_pid-rem-preserved-goal {𝓁}
+remove_pid-rem-preserved known =
+    let ih = known.rem.invariant in
+    let xs = known.args.list.old in
+    let i = known.rem.i in
+    let elem = known.element-value.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref-cur.ensures.value known.element-value.is) in
+    (omega only (known.rem-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, append_assoc, append-nil),
+      grind (ih.3, d_step, known.i.is))
+
+pub remove_pid-returns-clause-exact {𝓁} : remove_pid-returns-clause-exact-goal {𝓁}
+remove_pid-returns-clause-exact known =
+    let ih = known.rem.invariant in
+    let xs = known.args.list.old in
+    let i_eq : known.rem.i ≡ length xs = omega only (known.rem-test.is, ih.0, ih.1) in
+    let d_nil : drop known.rem.i xs ≡ [] = drop_of_length-le xs {i = known.rem.i} (omega only i_eq) in
+    grind (known.end-list, ih.2, d_nil, append-nil)
+
+pub remove_pid-returns-clause-found_iff {𝓁} : remove_pid-returns-clause-found_iff-goal {𝓁}
+remove_pid-returns-clause-found_iff known =
+    let ih = known.rem.invariant in
+    let xs = known.args.list.old in
+    let i_eq : known.rem.i ≡ length xs = omega only (known.rem-test.is, ih.0, ih.1) in
+    let d_nil : drop known.rem.i xs ≡ [] = drop_of_length-le xs {i = known.rem.i} (omega only i_eq) in
+    grind (ih.3, d_nil)
+
+remove_spec_miss : (pid : ℕ) (xs : List ℕ)
+    → contains_spec pid xs ≡ false
+    → remove_spec pid xs ≡ xs
+remove_spec_miss _ [] _ = refl
+remove_spec_miss pid (x ∷ xs) h =
+    let ne : eqb x pid ≡ false = grind_qf h in
+    let hxs : contains_spec pid xs ≡ false = grind_qf h in
+    grind_qf (ne, remove_spec_miss pid xs hxs)
+
+pub sched_block-returns-then-not-remove_pid-clause-err {𝓁} : sched_block-returns-then-not-remove_pid-clause-err-goal {𝓁}
+sched_block-returns-then-not-remove_pid-clause-err known _ =
+    let miss : contains_spec known.args.pid known.args.ready.old ≡ false =
+      sym known.remove_pid.ensures.found_iff ∙ known.if-not-remove_pid.is in
+    (known.remove_pid.ensures.exact ∙ remove_spec_miss known.args.pid known.args.ready.old miss,
+     known.end-blocked)
+
+pub sched_wake-returns-then-not-remove_pid-clause-err {𝓁} : sched_wake-returns-then-not-remove_pid-clause-err-goal {𝓁}
+sched_wake-returns-then-not-remove_pid-clause-err known _ =
+    let miss : contains_spec known.args.pid known.args.blocked.old ≡ false =
+      sym known.remove_pid.ensures.found_iff ∙ known.if-not-remove_pid.is in
+    (known.end-ready,
+     known.remove_pid.ensures.exact ∙ remove_spec_miss known.args.pid known.args.blocked.old miss)
+
+pub sched_tick_rr-rot-preserved {𝓁} : sched_tick_rr-rot-preserved-goal {𝓁}
+sched_tick_rr-rot-preserved known =
+    let ih = known.rot.invariant in
+    let xs = known.args.ready.old in
+    let i = known.rot.i in
+    let elem = known.element-value-2.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref.ensures.value known.element-value-2.is) in
+    (omega only (ih.0, known.i.is), omega only (known.rot-test.is, known.i.is), ih.2,
+      grind (known.push.ensures.value, ih.3, d_step, known.i.is, append_assoc))
+
+pub sched_tick_rr-returns-clause-exact {𝓁} : sched_tick_rr-returns-clause-exact-goal {𝓁}
+sched_tick_rr-returns-clause-exact known =
+    let ih = known.rot.invariant in
+    let xs = known.args.ready.old in
+    let i_eq : known.rot.i ≡ length xs = omega only (known.rot-test.is, ih.1, ih.2) in
+    let d_nil : drop known.rot.i xs ≡ [] = drop_of_length-le xs {i = known.rot.i} (omega only i_eq) in
+    let d0 : drop 0 xs ≡ known.element-value.value ∷ drop 1 xs =
+      drop_next xs 0 (subst (λ ys. get_elem? ys 0 ≡ Some known.element-value.value) known.deref-head.ensures.value known.element-value.is) in
+    grind (known.end-ready, known.push-2.ensures.value, ih.3, d_nil, d0, append-nil)
+
+pub sched_tick_rr-returns-clause-some_case {𝓁} : sched_tick_rr-returns-clause-some_case-goal {𝓁}
+sched_tick_rr-returns-clause-some_case known _ eq =
+    let ih = known.rot.invariant in
+    let xs = known.args.ready.old in
+    let i_eq : known.rot.i ≡ length xs = omega only (known.rot-test.is, ih.1, ih.2) in
+    let d_nil : drop known.rot.i xs ≡ [] = drop_of_length-le xs {i = known.rot.i} (omega only i_eq) in
+    let h_is : get_elem? xs 0 ≡ Some known.element-value.value =
+      subst (λ ys. get_elem? ys 0 ≡ Some known.element-value.value) known.deref-head.ensures.value known.element-value.is in
+    (grind (known.end-ready, known.push-2.ensures.value, ih.3, d_nil, eq, append-nil),
+     grind (h_is, eq))

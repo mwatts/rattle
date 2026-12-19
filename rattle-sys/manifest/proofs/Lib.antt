@@ -1,0 +1,598 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.rattle_manifest.crate.needs use
+    apply_edit-comp-preserved-goal, apply_edit-returns-goal, apply_edit_record-returns-goal,
+    decode_edit-dec-preserved-goal, encode_edit-enc-preserved-goal,
+    encode_edit-returns-clause-ok-goal, remove_run-rem-preserved-goal,
+    remove_run-returns-goal, replay_edit_records-replay-preserved-goal
+from Rattle.rattle_manifest.specs use
+    AllU64, EditSpec, IsEditPrefix, ManifestCrashRecoveryTheorem, TAG_ADD, TAG_COMPACT,
+    ValidEdit, ValidEditList, add_run_spec, apply_edit_spec, decode_edit_spec, decode_u64_list,
+    edit_add, edit_compact, encode_edit_records, encode_edit_spec, encode_u64_list,
+    eval_edit_record, eval_edit_records, eval_edits, remove_run_spec, remove_runs_spec
+from Rattle.rattle_sys.specs use
+    AreBytes, AreValidRecords, CrashOutcome, DiskState, IsPrefix, IsRecordPrefix, IsValidRecord,
+    WalDiskInvariant, crc32c_bit, crc32c_bits, crc32c_bytes, crc32c_fold, crc32c_poly,
+    crc32c_update_byte, decode_record_spec, encode_record_bytes, encode_wal, le32, le64, of_le32,
+    of_le64, record_header, recover_wal, recover_wal_fuel
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, bit_xor, cond, drop, eqb, false, length, ltb, min, take, true,
+    ◌++◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_xor-lt-two-pow
+from native.List use
+    drop-append_of_le, drop_left, drop_of_length-le, get_elem?, length-append, length-drop,
+    replicate, take-append-drop, take-append_of_le, take-length, take-take, take_left,
+    take_of_length-le
+from native.Nat use pow-add
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Codec & byte helpers
+
+pub length-le : (k n : ℕ) → length (little_endian k n) ≡ k
+length-le zero _ = refl
+length-le (suc k) n = ap suc (length-le k (n / 256))
+
+pub of_le-le : (k n : ℕ) → n < 2 ^ (8 * k) → of_little_endian (little_endian k n) ≡ n
+of_le-le zero n fits = omega only fits
+of_le-le (suc k) n fits =
+    let exp_eq : 8 * suc k ≡ 8 + 8 * k = omega only in
+    let split : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+      ap (λ e. 2 ^ e) exp_eq ∙ pow-add 2 8 (8 * k) in
+    let ih = of_le-le k (n / 256) (omega only (fits, split)) in
+    omega only ih
+
+are_bytes_append : (xs ys : List ℕ) → AreBytes xs → AreBytes ys → AreBytes (xs ++ ys)
+are_bytes_append [] _ _ yb = yb
+are_bytes_append (_ ∷ xs) ys (xb, xsb) yb = (xb, are_bytes_append xs ys xsb yb)
+
+are_bytes_le : (k n : ℕ) → AreBytes (little_endian k n)
+are_bytes_le zero _ = tt
+are_bytes_le (suc k) n = (omega, are_bytes_le k (n / 256))
+
+are_bytes_u64_list : (xs : List ℕ) → AreBytes (encode_u64_list xs)
+are_bytes_u64_list [] = tt
+are_bytes_u64_list (x ∷ xs) = are_bytes_append (le64 x) (encode_u64_list xs) (are_bytes_le 8 x) (are_bytes_u64_list xs)
+
+are_bytes_edit : (e : EditSpec) → AreBytes (encode_edit_spec e)
+are_bytes_edit (edit_add rid lvl) =
+    (omega, are_bytes_append (le64 rid) (le32 lvl) (are_bytes_le 8 rid) (are_bytes_le 4 lvl))
+are_bytes_edit (edit_compact rems new_id new_lvl) =
+    (omega, are_bytes_append (le32 (length rems)) ((encode_u64_list rems ++ le64 new_id) ++ le32 new_lvl)
+      (are_bytes_le 4 (length rems))
+      (are_bytes_append (encode_u64_list rems ++ le64 new_id) (le32 new_lvl)
+        (are_bytes_append (encode_u64_list rems) (le64 new_id) (are_bytes_u64_list rems) (are_bytes_le 8 new_id))
+        (are_bytes_le 4 new_lvl)))
+
+length-encode_u64_list : (xs : List ℕ) → length (encode_u64_list xs) ≡ 8 * length xs
+length-encode_u64_list [] = refl
+length-encode_u64_list (x ∷ xs) =
+    omega only (length-append (le64 x) (encode_u64_list xs), length-le 8 x, length-encode_u64_list xs)
+
+valid_edit_record : (e : EditSpec) → ValidEdit e → IsValidRecord (encode_edit_spec e)
+valid_edit_record (edit_add rid lvl) _ =
+    (are_bytes_edit (edit_add rid lvl), omega only (length-append (le64 rid) (le32 lvl), length-le 8 rid, length-le 4 lvl))
+valid_edit_record (edit_compact rems new_id new_lvl) (_, _, _, _, total_lt) =
+    (are_bytes_edit (edit_compact rems new_id new_lvl), total_lt)
+
+valid_edit_records : (es : List EditSpec) → ValidEditList es → AreValidRecords (encode_edit_records es)
+valid_edit_records [] _ = tt
+valid_edit_records (e ∷ rest) (e_ok, rest_ok) =
+    (valid_edit_record e e_ok, valid_edit_records rest rest_ok)
+
+-- ---- Codec round-trip
+
+encode_u64_list-append : (xs ys : List ℕ)
+    → encode_u64_list (xs ++ ys) ≡ encode_u64_list xs ++ encode_u64_list ys
+encode_u64_list-append [] _ = refl
+encode_u64_list-append (x ∷ xs) ys =
+    ap (λ r. le64 x ++ r) (encode_u64_list-append xs ys)
+    ∙ sym (append_assoc (le64 x) (encode_u64_list xs) (encode_u64_list ys))
+
+decode_encode_u64_list : (xs tail : List ℕ) → AllU64 xs
+    → decode_u64_list (length xs) (encode_u64_list xs ++ tail) ≡ Some (xs, tail)
+decode_encode_u64_list [] _ _ = refl
+decode_encode_u64_list (x ∷ xs) tail (x_lt, xs_ok) =
+    let rest = encode_u64_list xs ++ tail in
+    let assoc1 : encode_u64_list (x ∷ xs) ++ tail ≡ le64 x ++ rest = append_assoc (le64 x) (encode_u64_list xs) tail in
+    let l8 : length (le64 x) ≡ 8 = length-le 8 x in
+    let ge8 : 8 ≤ length (encode_u64_list (x ∷ xs) ++ tail) =
+      omega only (ap length assoc1, length-append (le64 x) rest, l8) in
+    let t8 : take 8 (encode_u64_list (x ∷ xs) ++ tail) ≡ le64 x =
+      ap (take 8) assoc1 ∙ ap (λ k. take k (le64 x ++ rest)) (sym l8) ∙ take_left (le64 x) rest in
+    let d8 : drop 8 (encode_u64_list (x ∷ xs) ++ tail) ≡ rest =
+      ap (drop 8) assoc1 ∙ ap (λ k. drop k (le64 x ++ rest)) (sym l8) ∙ drop_left (le64 x) rest in
+    let x_eq : of_le64 (take 8 (encode_u64_list (x ∷ xs) ++ tail)) ≡ x =
+      ap of_le64 t8 ∙ of_le-le 8 x x_lt in
+    let ih = decode_encode_u64_list xs tail xs_ok in
+    grind_qf (ge8, x_eq, d8, ih)
+
+pub decode_encode_edit : (e : EditSpec) → ValidEdit e → decode_edit_spec (encode_edit_spec e) ≡ Some e
+decode_encode_edit (edit_add rid lvl) (r_lt, l_lt) =
+    let rest = le64 rid ++ le32 lvl in
+    let l8 = length-le 8 rid in
+    let l4 = length-le 4 lvl in
+    let len_eq : length rest ≡ 12 = omega only (length-append (le64 rid) (le32 lvl), l8, l4) in
+    let t8 : take 8 rest ≡ le64 rid = ap (λ k. take k rest) (sym l8) ∙ take_left (le64 rid) (le32 lvl) in
+    let d8 : drop 8 rest ≡ le32 lvl = ap (λ k. drop k rest) (sym l8) ∙ drop_left (le64 rid) (le32 lvl) in
+    let rid_eq : of_le64 (take 8 rest) ≡ rid = ap of_le64 t8 ∙ of_le-le 8 rid r_lt in
+    let lvl_eq : of_le32 (take 4 (drop 8 rest)) ≡ lvl =
+      ap (λ x. of_le32 (take 4 x)) d8 ∙ ap of_le32 (take_of_length-le (le32 lvl) {i = 4} (omega only l4)) ∙ of_le-le 4 lvl l_lt in
+    grind_qf (len_eq, rid_eq, lvl_eq)
+decode_encode_edit (edit_compact rems new_id new_lvl) (all_ok, cnt_lt, id_lt, lvl_lt, _) =
+    let tail = le64 new_id ++ le32 new_lvl in
+    let body = encode_u64_list rems ++ tail in
+    let rest = le32 (length rems) ++ body in
+    let assoc1 : le32 (length rems) ++ encode_u64_list rems ++ le64 new_id ++ le32 new_lvl ≡ rest =
+      grind only append_assoc in
+    let l4c = length-le 4 (length rems) in
+    let l8i = length-le 8 new_id in
+    let l4l = length-le 4 new_lvl in
+    let ge4 : 4 ≤ length rest = omega only (length-append (le32 (length rems)) body, l4c) in
+    let t4 : take 4 rest ≡ le32 (length rems) = ap (λ k. take k rest) (sym l4c) ∙ take_left (le32 (length rems)) body in
+    let d4 : drop 4 rest ≡ body = ap (λ k. drop k rest) (sym l4c) ∙ drop_left (le32 (length rems)) body in
+    let cnt_eq : of_le32 (take 4 rest) ≡ length rems = ap of_le32 t4 ∙ of_le-le 4 (length rems) cnt_lt in
+    let dec_l : decode_u64_list (of_le32 (take 4 rest)) (drop 4 rest) ≡ Some (rems, tail) =
+      ap₂ decode_u64_list cnt_eq d4 ∙ decode_encode_u64_list rems tail all_ok in
+    let l_tail : length tail ≡ 12 = omega only (length-append (le64 new_id) (le32 new_lvl), l8i, l4l) in
+    let t8 : take 8 tail ≡ le64 new_id = ap (λ k. take k tail) (sym l8i) ∙ take_left (le64 new_id) (le32 new_lvl) in
+    let d8 : drop 8 tail ≡ le32 new_lvl = ap (λ k. drop k tail) (sym l8i) ∙ drop_left (le64 new_id) (le32 new_lvl) in
+    let id_eq : of_le64 (take 8 tail) ≡ new_id = ap of_le64 t8 ∙ of_le-le 8 new_id id_lt in
+    let lv_eq : of_le32 (take 4 (drop 8 tail)) ≡ new_lvl =
+      ap (λ x. of_le32 (take 4 x)) d8 ∙ ap of_le32 (take_of_length-le (le32 new_lvl) {i = 4} (omega only l4l)) ∙ of_le-le 4 new_lvl lvl_lt in
+    ap (λ x. decode_edit_spec (TAG_COMPACT ∷ x)) assoc1
+    ∙ grind_qf (ge4, dec_l, l_tail, id_eq, lv_eq)
+
+-- ---- Standalone atomicity theorem
+
+pub compact_edit_atomic : (rec : List ℕ) (vs : List (ℕ × ℕ))
+    → (eval_edit_record rec vs ≡ vs)
+      ⊎ ((e : EditSpec) × (decode_edit_spec rec ≡ Some e) × (eval_edit_record rec vs ≡ apply_edit_spec e vs))
+compact_edit_atomic rec vs =
+    elim (decode_edit_spec rec) as (λ r. (decode_edit_spec rec ≡ r) → (elim r [ None ↦ vs | Some e ↦ apply_edit_spec e vs ] ≡ vs) ⊎ ((e : EditSpec) × (decode_edit_spec rec ≡ Some e) × (elim r [ None ↦ vs | Some e ↦ apply_edit_spec e vs ] ≡ apply_edit_spec e vs))) [
+      | None ↦ λ _. inl refl
+      | Some e ↦ λ eq. inr (e, eq, refl)
+    ] refl
+
+-- ---- WAL Crash-Recovery Theorem
+
+crc32c_bit-lt : (c : ℕ) → c < 2 ^ 32 → crc32c_bit c < 2 ^ 32
+crc32c_bit-lt c c_lt =
+    let xor_lt : bit_xor (c / 2) crc32c_poly < 2 ^ 32 =
+      bit_xor-lt-two-pow 32 (c / 2) crc32c_poly (omega only c_lt) (omega only) in
+    grind only (c_lt, xor_lt)
+
+crc32c_bits-lt : (k c : ℕ) → c < 2 ^ 32 → crc32c_bits k c < 2 ^ 32
+crc32c_bits-lt zero c c_lt = c_lt
+crc32c_bits-lt (suc k) c c_lt = crc32c_bits-lt k (crc32c_bit c) (crc32c_bit-lt c c_lt)
+
+crc32c_update_byte-lt : (crc b : ℕ) → crc < 2 ^ 32 → b < 256 → crc32c_update_byte crc b < 2 ^ 32
+crc32c_update_byte-lt crc b crc_lt b_lt =
+    crc32c_bits-lt 8 (bit_xor crc b) (bit_xor-lt-two-pow 32 crc b crc_lt (omega only b_lt))
+
+crc32c_fold-lt : (crc : ℕ) (xs : List ℕ) → crc < 2 ^ 32 → AreBytes xs → crc32c_fold crc xs < 2 ^ 32
+crc32c_fold-lt crc [] crc_lt _ = crc_lt
+crc32c_fold-lt crc (b ∷ xs) crc_lt (b_lt, xs_ok) =
+    crc32c_fold-lt (crc32c_update_byte crc b) xs (crc32c_update_byte-lt crc b crc_lt b_lt) xs_ok
+
+crc32c_bytes-lt : (xs : List ℕ) → AreBytes xs → crc32c_bytes xs < 2 ^ 32
+crc32c_bytes-lt xs xs_ok =
+    bit_xor-lt-two-pow 32 (crc32c_fold 0xFFFFFFFF xs) 0xFFFFFFFF
+      (crc32c_fold-lt 0xFFFFFFFF xs (omega only) xs_ok) (omega only)
+
+length-encode_record : (p : List ℕ) → length (encode_record_bytes p) ≡ 8 + length p
+length-encode_record p =
+    omega only (length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+      length-append (record_header p) p, length-le 4 (length p), length-le 4 (crc32c_bytes p))
+
+decode_encode_record : (p tail : List ℕ) → IsValidRecord p
+    → decode_record_spec (encode_record_bytes p ++ tail) ≡ Some (p, tail)
+decode_encode_record p tail (p_bytes, p_len_lt) =
+    let bytes = encode_record_bytes p ++ tail in
+    let assoc1 : bytes ≡ le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)) =
+      grind only append_assoc in
+    let len_eq : length bytes ≡ 8 + length p + length tail =
+      omega only (length-append (encode_record_bytes p) tail, length-encode_record p) in
+    let h_len : take 4 bytes ≡ le32 (length p) =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le 4 (length p)))
+      ∙ take_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+    let d4 : drop 4 bytes ≡ le32 (crc32c_bytes p) ++ (p ++ tail) =
+      ap (drop 4) assoc1
+      ∙ ap (λ k. drop k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le 4 (length p)))
+      ∙ drop_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+    let h_crc : take 4 (drop 4 bytes) ≡ le32 (crc32c_bytes p) =
+      ap (take 4) d4
+      ∙ ap (λ k. take k (le32 (crc32c_bytes p) ++ (p ++ tail))) (sym (length-le 4 (crc32c_bytes p)))
+      ∙ take_left (le32 (crc32c_bytes p)) (p ++ tail) in
+    let d8 : drop 8 bytes ≡ p ++ tail =
+      grind only (assoc1, length-append (le32 (length p)) (le32 (crc32c_bytes p)),
+        length-le 4 (length p), length-le 4 (crc32c_bytes p),
+        drop_left (le32 (length p) ++ le32 (crc32c_bytes p)) (p ++ tail), append_assoc) in
+    let len_val : of_le32 (take 4 bytes) ≡ length p =
+      ap of_le32 h_len ∙ of_le-le 4 (length p) p_len_lt in
+    let crc_val : of_le32 (take 4 (drop 4 bytes)) ≡ crc32c_bytes p =
+      ap of_le32 h_crc ∙ of_le-le 4 (crc32c_bytes p) (crc32c_bytes-lt p p_bytes) in
+    let p_eq : take (length p) (drop 8 bytes) ≡ p =
+      ap (take (length p)) d8 ∙ take_left p tail in
+    let t_eq : drop (length p) (drop 8 bytes) ≡ tail =
+      ap (drop (length p)) d8 ∙ drop_left p tail in
+    let rest_len : length (drop 8 bytes) ≡ length p + length tail =
+      omega only (ap length d8, length-append p tail) in
+    grind_qf (len_eq, len_val, crc_val, p_eq, t_eq, rest_len)
+
+decode_torn_prefix_none : (p tail torn rest : List ℕ)
+    → IsValidRecord p
+    → torn ++ rest ≡ encode_record_bytes p ++ tail
+    → length torn < 8 + length p
+    → decode_record_spec torn ≡ None
+decode_torn_prefix_none p tail torn rest (_, p_len_lt) eq short =
+    let split : (length torn < 8) ⊎ (8 ≤ length torn) = omega only short in
+    elim split [
+      | inl lt8 ↦ grind_qf lt8
+      | inr ge8 ↦
+          let torn_take : torn ≡ take (length torn) (encode_record_bytes p ++ tail) =
+            sym (take_left torn rest) ∙ ap (take (length torn)) eq in
+          let assoc1 : encode_record_bytes p ++ tail ≡ le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)) =
+            grind only append_assoc in
+          let min_eq : min 4 (length torn) ≡ 4 = omega only ge8 in
+          let take4_eq : take 4 torn ≡ le32 (length p) =
+            ap (take 4) torn_take
+            ∙ take-take 4 (length torn) (encode_record_bytes p ++ tail)
+            ∙ ap (λ k. take k (encode_record_bytes p ++ tail)) min_eq
+            ∙ ap (take 4) assoc1
+            ∙ ap (λ k. take k (le32 (length p) ++ (le32 (crc32c_bytes p) ++ (p ++ tail)))) (sym (length-le 4 (length p)))
+            ∙ take_left (le32 (length p)) (le32 (crc32c_bytes p) ++ (p ++ tail)) in
+          let len_val : of_le32 (take 4 torn) ≡ length p =
+            ap of_le32 take4_eq ∙ of_le-le 4 (length p) p_len_lt in
+          let d8_len : length (drop 8 torn) < length p =
+            omega only (length-drop 8 torn, ge8, short) in
+          grind_qf (ge8, len_val, d8_len)
+    ]
+
+split_torn_prefix : (p tail torn rest : List ℕ)
+    → torn ++ rest ≡ encode_record_bytes p ++ tail
+    → 8 + length p ≤ length torn
+    → (torn ≡ encode_record_bytes p ++ drop (8 + length p) torn)
+      × (drop (8 + length p) torn ++ rest ≡ tail)
+split_torn_prefix p tail torn rest eq ge =
+    let rec_len : length (encode_record_bytes p) ≡ 8 + length p = length-encode_record p in
+    let pref_eq : take (8 + length p) torn ≡ encode_record_bytes p =
+      sym (take-append_of_le (8 + length p) torn rest ge)
+      ∙ ap (take (8 + length p)) eq
+      ∙ ap (λ k. take k (encode_record_bytes p ++ tail)) (sym rec_len)
+      ∙ take_left (encode_record_bytes p) tail in
+    let torn_split : torn ≡ encode_record_bytes p ++ drop (8 + length p) torn =
+      sym (take-append-drop (8 + length p) torn) ∙ ap (λ x. x ++ drop (8 + length p) torn) pref_eq in
+    let rest_split : drop (8 + length p) torn ++ rest ≡ tail =
+      sym (drop-append_of_le (8 + length p) torn rest ge)
+      ∙ ap (drop (8 + length p)) eq
+      ∙ ap (λ k. drop k (encode_record_bytes p ++ tail)) (sym rec_len)
+      ∙ drop_left (encode_record_bytes p) tail in
+    (torn_split, rest_split)
+
+recover_wal_fuel_pending :
+    (fuel : ℕ) (pending_recs : List (List ℕ)) (torn : List ℕ)
+    → AreValidRecords pending_recs
+    → IsPrefix torn (encode_wal pending_recs)
+    → length torn ≤ fuel
+    → (rec_pending : List (List ℕ))
+      × IsRecordPrefix rec_pending pending_recs
+      × (recover_wal_fuel fuel torn ≡ rec_pending)
+recover_wal_fuel_pending zero pending_recs torn _ _ len_le =
+    let torn_nil : torn ≡ [] = grind only len_le in
+    ([], (pending_recs, refl), refl)
+recover_wal_fuel_pending (suc fuel) [] torn _ (rest, eq) _ =
+    let torn_nil : torn ≡ [] = grind only (eq, length-append torn rest) in
+    ([], ([], refl), ap (recover_wal_fuel (suc fuel)) torn_nil)
+recover_wal_fuel_pending (suc fuel) (p ∷ rest_recs) torn (p_ok, rest_ok) (rest, eq) len_le =
+    let split : (length torn < 8 + length p) ⊎ (8 + length p ≤ length torn) = omega in
+    elim split [
+      | inl short ↦
+          let dec_none : decode_record_spec torn ≡ None =
+            decode_torn_prefix_none p (encode_wal rest_recs) torn rest p_ok eq short in
+          ([], (p ∷ rest_recs, refl), ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_none)
+      | inr ge ↦
+          let (torn_split, rest_split) = split_torn_prefix p (encode_wal rest_recs) torn rest eq ge in
+          let torn' = drop (8 + length p) torn in
+          let dec_some : decode_record_spec torn ≡ Some (p, torn') =
+            ap decode_record_spec torn_split ∙ decode_encode_record p torn' p_ok in
+          let len' : length torn' ≤ fuel =
+            omega only (length-drop (8 + length p) torn, ge, len_le) in
+          let (rec_tail, (dropped, pref_eq), rec_eq) =
+            recover_wal_fuel_pending fuel rest_recs torn' rest_ok (rest, rest_split) len' in
+          (p ∷ rec_tail, (dropped, ap (λ xs. p ∷ xs) pref_eq),
+            ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_some
+            ∙ ap (λ xs. p ∷ xs) rec_eq)
+    ]
+
+recover_wal_fuel_durable :
+    (fuel : ℕ) (durable_recs pending_recs : List (List ℕ)) (torn : List ℕ)
+    → AreValidRecords durable_recs
+    → AreValidRecords pending_recs
+    → IsPrefix torn (encode_wal pending_recs)
+    → length (encode_wal durable_recs ++ torn) ≤ fuel
+    → (rec_pending : List (List ℕ))
+      × IsRecordPrefix rec_pending pending_recs
+      × (recover_wal_fuel fuel (encode_wal durable_recs ++ torn) ≡ durable_recs ++ rec_pending)
+recover_wal_fuel_durable fuel [] pending_recs torn _ pend_ok pref len_le =
+    recover_wal_fuel_pending fuel pending_recs torn pend_ok pref len_le
+recover_wal_fuel_durable zero (d ∷ _) _ _ _ _ _ len_le =
+    absurd (omega only (len_le, length-append (encode_wal (d ∷ _)) _,
+      length-append (encode_record_bytes d) _, length-encode_record d))
+recover_wal_fuel_durable (suc fuel) (d ∷ rest_dur) pending_recs torn (d_ok, dur_ok) pend_ok pref len_le =
+    let tail = encode_wal rest_dur ++ torn in
+    let bytes = encode_wal (d ∷ rest_dur) ++ torn in
+    let bytes_eq : bytes ≡ encode_record_bytes d ++ tail = grind only append_assoc in
+    let dec_some : decode_record_spec bytes ≡ Some (d, tail) =
+      ap decode_record_spec bytes_eq ∙ decode_encode_record d tail d_ok in
+    let len_tail : length tail ≤ fuel =
+      omega only (len_le, ap length bytes_eq, length-append (encode_record_bytes d) tail,
+        length-encode_record d) in
+    let (rec_pending, pref_proof, rec_eq) =
+      recover_wal_fuel_durable fuel rest_dur pending_recs torn dur_ok pend_ok pref len_tail in
+    (rec_pending, pref_proof,
+      ap (elim [ None ↦ [] | Some pair ↦ pair.0 ∷ recover_wal_fuel fuel pair.1 ]) dec_some
+      ∙ ap (λ xs. d ∷ xs) rec_eq)
+
+record_prefix_of_encode_edits :
+    (rec_pend : List (List ℕ)) (p_edits : List EditSpec)
+    → IsRecordPrefix rec_pend (encode_edit_records p_edits)
+    → (rec_edits : List EditSpec)
+      × IsEditPrefix rec_edits p_edits
+      × (rec_pend ≡ encode_edit_records rec_edits)
+record_prefix_of_encode_edits [] p_edits _ = ([], (p_edits, refl), refl)
+record_prefix_of_encode_edits (_ ∷ _) [] (_, eq) = absurd (omega only (ap length eq))
+record_prefix_of_encode_edits (r ∷ rs) (e ∷ rest_e) (dropped, eq) =
+    let r_eq : r ≡ encode_edit_spec e = grind only eq in
+    let rs_pref : IsRecordPrefix rs (encode_edit_records rest_e) = (dropped, grind only eq) in
+    let (tail_e, (rem, pref_eq), enc_eq) = record_prefix_of_encode_edits rs rest_e rs_pref in
+    (e ∷ tail_e, (rem, ap (λ xs. e ∷ xs) pref_eq), ap₂ ◌∷◌ r_eq enc_eq)
+
+encode_edit_records-append : (xs ys : List EditSpec)
+    → encode_edit_records (xs ++ ys) ≡ encode_edit_records xs ++ encode_edit_records ys
+encode_edit_records-append [] _ = refl
+encode_edit_records-append (e ∷ xs) ys =
+    ap (λ r. encode_edit_spec e ∷ r) (encode_edit_records-append xs ys)
+
+eval_edit_records-encode_edit_records : (es : List EditSpec) (init : List (ℕ × ℕ))
+    → ValidEditList es
+    → eval_edit_records (encode_edit_records es) init ≡ eval_edits es init
+eval_edit_records-encode_edit_records [] _ _ = refl
+eval_edit_records-encode_edit_records (e ∷ rest) init (e_ok, rest_ok) =
+    let dec_eq = decode_encode_edit e e_ok in
+    let step_eq : eval_edit_record (encode_edit_spec e) init ≡ apply_edit_spec e init =
+      ap (elim [ None ↦ init | Some ed ↦ apply_edit_spec ed init ]) dec_eq in
+    ap (eval_edit_records (encode_edit_records rest)) step_eq
+    ∙ eval_edit_records-encode_edit_records rest (apply_edit_spec e init) rest_ok
+
+valid_edit_list_append : (xs ys : List EditSpec)
+    → ValidEditList xs → ValidEditList ys → ValidEditList (xs ++ ys)
+valid_edit_list_append [] _ _ ys_ok = ys_ok
+valid_edit_list_append (_ ∷ xs) ys (x_ok, xs_ok) ys_ok = (x_ok, valid_edit_list_append xs ys xs_ok ys_ok)
+
+valid_edit_list_prefix : (pref rest whole : List EditSpec)
+    → pref ++ rest ≡ whole → ValidEditList whole → ValidEditList pref
+valid_edit_list_prefix [] _ _ _ _ = tt
+valid_edit_list_prefix (_ ∷ _) _ [] eq _ = absurd (omega only (ap length eq))
+valid_edit_list_prefix (_ ∷ pref) rest (_ ∷ whole) eq (w_ok, ws_ok) =
+    (subst ValidEdit (sym (grind only eq)) w_ok, valid_edit_list_prefix pref rest whole (grind only eq) ws_ok)
+
+pub manifest_crash_recovery : ManifestCrashRecoveryTheorem
+manifest_crash_recovery _ durable pending disk dur_ok pend_ok
+    (dur_eq, pend_eq, _, _) (torn, (rest, torn_eq), disk_eq) =
+    let bytes_eq : disk ≡ encode_wal (encode_edit_records durable) ++ torn =
+      disk_eq ∙ ap (λ d. d ++ torn) dur_eq in
+    let torn_pref : IsPrefix torn (encode_wal (encode_edit_records pending)) =
+      (rest, torn_eq ∙ pend_eq) in
+    let (rec_pending_recs, rec_pref, wal_eq) =
+      recover_wal_fuel_durable (length disk) (encode_edit_records durable) (encode_edit_records pending) torn
+        (valid_edit_records durable dur_ok) (valid_edit_records pending pend_ok)
+        torn_pref (omega only (ap length bytes_eq)) in
+    let (recovered_edits, edit_pref, enc_eq) =
+      record_prefix_of_encode_edits rec_pending_recs pending rec_pref in
+    let rec_wal_eq : recover_wal disk ≡ encode_edit_records (durable ++ recovered_edits) =
+      ap (recover_wal_fuel (length disk)) bytes_eq
+      ∙ wal_eq
+      ∙ ap (λ ps. encode_edit_records durable ++ ps) enc_eq
+      ∙ sym (encode_edit_records-append durable recovered_edits) in
+    let rec_ok : ValidEditList recovered_edits =
+      valid_edit_list_prefix recovered_edits edit_pref.0 pending edit_pref.1 pend_ok in
+    let all_ok : ValidEditList (durable ++ recovered_edits) =
+      valid_edit_list_append durable recovered_edits dur_ok rec_ok in
+    (recovered_edits, edit_pref,
+      ap (λ rs. eval_edit_records rs []) rec_wal_eq
+      ∙ eval_edit_records-encode_edit_records (durable ++ recovered_edits) [] all_ok)
+
+-- ---- Crate goal proofs
+
+pub encode_edit-enc-preserved {𝓁} : encode_edit-enc-preserved-goal {𝓁}
+unfolding native.List.replicate
+encode_edit-enc-preserved known =
+    let ih = known.enc.invariant in
+    let i = known.enc.i in
+    let rems = known.in-Compact.field-0 in
+    let elem = known.element-value.value in
+    let tk_step : take known.i.result rems ≡ take i rems ++ [ elem ] =
+      ap (λ m. take m rems) known.i.is
+      ∙ take_next rems i (subst (λ xs. get_elem? xs i ≡ Some elem) known.deref.ensures.value known.element-value.is) in
+    let enc_step : encode_u64_list (take known.i.result rems)
+                 ≡ encode_u64_list (take i rems) ++ le64 elem =
+      ap encode_u64_list tk_step ∙ encode_u64_list-append (take i rems) [ elem ]
+      ∙ ap (λ t. encode_u64_list (take i rems) ++ t) (append-nil (le64 elem)) in
+    (omega only (known.enc-test.is, known.i.is), ih.1,
+      grind (known.extend_from_bytes-in-Compact-2.ensures.value, known.encode_u64-in-Compact.ensures.value, ih.2, enc_step, append_assoc))
+
+pub encode_edit-returns-clause-ok {𝓁} : encode_edit-returns-clause-ok-goal {𝓁}
+unfolding native.List.replicate
+encode_edit-returns-clause-ok known _ =
+    elim known.match-edit.branch [
+      | inl w ↦
+          let l8 : length (le64 w.in-AddRun.field-0) ≡ 8 = length-le 8 w.in-AddRun.field-0 in
+          let l4 : length (le32 w.in-AddRun.field-1) ≡ 4 = length-le 4 w.in-AddRun.field-1 in
+          let b1_eq : w.borrow-encode_u64.new ≡ [ TAG_ADD ] ++ le64 w.in-AddRun.field-0 ++ [ 0, 0, 0, 0 ] =
+            w.encode_u64.ensures.value ∙ ap (λ t. [ TAG_ADD ] ++ le64 w.in-AddRun.field-0 ++ t) refl in
+          let l9 : length ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0) ≡ 9 =
+            omega only (length-append [ TAG_ADD ] (le64 w.in-AddRun.field-0), l8) in
+          let b2_eq : w.borrow-encode_u32.new ≡ [ TAG_ADD ] ++ le64 w.in-AddRun.field-0 ++ le32 w.in-AddRun.field-1 =
+            w.encode_u32.ensures.value
+            ∙ ap (λ xs. take 9 xs ++ le32 w.in-AddRun.field-1 ++ drop 13 xs) b1_eq
+            ∙ ap (λ t. t ++ le32 w.in-AddRun.field-1 ++ drop 13 ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0 ++ [ 0, 0, 0, 0 ]))
+                (ap (λ k. take k (([ TAG_ADD ] ++ le64 w.in-AddRun.field-0) ++ [ 0, 0, 0, 0 ])) (sym l9)
+                 ∙ take_left ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0) [ 0, 0, 0, 0 ])
+            ∙ ap (λ d. ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0) ++ le32 w.in-AddRun.field-1 ++ d)
+                (drop_of_length-le ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0 ++ [ 0, 0, 0, 0 ]) {i = 13}
+                  (omega only (length-append ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0) [ 0, 0, 0, 0 ], l9)))
+            ∙ ap (λ r. ([ TAG_ADD ] ++ le64 w.in-AddRun.field-0) ++ r) (append-nil (le32 w.in-AddRun.field-1)) in
+          w.extend_from_bytes.ensures.value
+          ∙ ap (λ b. known.args.out.old ++ b) b2_eq
+          ∙ ap (λ e. known.args.out.old ++ encode_edit_spec e) (sym w.in-AddRun.is)
+      | inr w ↦
+          let ih = w.enc.invariant in
+          let i_eq : w.enc.i ≡ length w.in-Compact.field-0 = omega only (w.enc-test.is, ih.0, ih.1) in
+          let l8 : length (le64 w.in-Compact.field-1) ≡ 8 = length-le 8 w.in-Compact.field-1 in
+          let t1_eq : w.borrow-encode_u64-in-Compact-2.new ≡ le64 w.in-Compact.field-1 ++ [ 0, 0, 0, 0 ] =
+            w.encode_u64-in-Compact-2.ensures.value in
+          let t2_eq : w.borrow-encode_u32-in-Compact-2.new ≡ le64 w.in-Compact.field-1 ++ le32 w.in-Compact.field-2 =
+            w.encode_u32-in-Compact-2.ensures.value
+            ∙ ap (λ xs. take 8 xs ++ le32 w.in-Compact.field-2 ++ drop 12 xs) t1_eq
+            ∙ ap (λ t. t ++ le32 w.in-Compact.field-2 ++ drop 12 (le64 w.in-Compact.field-1 ++ [ 0, 0, 0, 0 ]))
+                (ap (λ k. take k (le64 w.in-Compact.field-1 ++ [ 0, 0, 0, 0 ])) (sym l8)
+                 ∙ take_left (le64 w.in-Compact.field-1) [ 0, 0, 0, 0 ])
+            ∙ ap (λ d. le64 w.in-Compact.field-1 ++ le32 w.in-Compact.field-2 ++ d)
+                (drop_of_length-le (le64 w.in-Compact.field-1 ++ [ 0, 0, 0, 0 ]) {i = 12}
+                  (omega only (length-append (le64 w.in-Compact.field-1) [ 0, 0, 0, 0 ], l8)))
+            ∙ ap (λ r. le64 w.in-Compact.field-1 ++ r) (append-nil (le32 w.in-Compact.field-2)) in
+          let tail_assoc : (known.args.out.old ++ [ TAG_COMPACT ] ++ le32 (length w.in-Compact.field-0) ++ encode_u64_list w.in-Compact.field-0)
+                           ++ (le64 w.in-Compact.field-1 ++ le32 w.in-Compact.field-2)
+                         ≡ known.args.out.old ++ encode_edit_spec (edit_compact w.in-Compact.field-0 w.in-Compact.field-1 w.in-Compact.field-2) =
+            grind only append_assoc in
+          w.extend_from_bytes-in-Compact-3.ensures.value
+          ∙ ap (λ b. w.enc.out ++ b) t2_eq
+          ∙ ap (λ o. o ++ (le64 w.in-Compact.field-1 ++ le32 w.in-Compact.field-2))
+              (ih.2
+               ∙ ap (λ m. known.args.out.old ++ [ TAG_COMPACT ] ++ le32 w.len-count.result ++ encode_u64_list (take m w.in-Compact.field-0)) i_eq
+               ∙ ap (λ xs. known.args.out.old ++ [ TAG_COMPACT ] ++ le32 w.len-count.result ++ encode_u64_list xs) (take-length w.in-Compact.field-0)
+               ∙ ap (λ c. known.args.out.old ++ [ TAG_COMPACT ] ++ le32 c ++ encode_u64_list w.in-Compact.field-0) ih.1)
+          ∙ tail_assoc
+          ∙ ap (λ e. known.args.out.old ++ encode_edit_spec e) (sym w.in-Compact.is)
+    ]
+
+decode_u64_list_step : (k : ℕ) (cur : List ℕ)
+    → 8 ≤ length cur
+    → decode_u64_list (suc k) cur
+      ≡ elim (decode_u64_list k (drop 8 cur)) [
+          | None ↦ None
+          | Some pair ↦ Some (of_le64 (take 8 cur) ∷ pair.0, pair.1)
+        ]
+decode_u64_list_step k cur ge8 = grind_qf ge8
+
+decode_u64_list_elim_push : (r : Option (List ℕ × List ℕ)) (pref : List ℕ) (x : ℕ)
+    → ◌≡◌ {A = Option (List ℕ × List ℕ)}
+        (elim (elim r as (λ _. Option (List ℕ × List ℕ)) [ None ↦ None | Some pair ↦ Some (x ∷ pair.0, pair.1) ])
+          [ None ↦ None | Some pair ↦ Some (pref ++ pair.0, pair.1) ])
+        (elim r [ None ↦ None | Some pair ↦ Some ((pref ++ [ x ]) ++ pair.0, pair.1) ])
+decode_u64_list_elim_push None _ _ = refl
+decode_u64_list_elim_push (Some pair) pref x =
+    ap Some (ap (λ xs. (xs, pair.1)) (sym (append_assoc pref [ x ] pair.0)))
+
+pub decode_edit-dec-preserved {𝓁} : decode_edit-dec-preserved-goal {𝓁}
+decode_edit-dec-preserved known =
+    let ih = known.dec.invariant in
+    let i = known.dec.i in
+    let count = known.count.result in
+    let rem = count - known.i.result in
+    let rem_eq : count - i ≡ suc rem = omega only (known.dec-test.is, known.i.is, ih.0) in
+    let cur = known.dec.cur.now in
+    let ge8 : 8 ≤ length cur = omega only (known.len-then-tag-eq2-2.ensures.value, known.if-len-lt8.is) in
+    let rid_eq : known.decode_u64-rid-then-tag-eq2.result ≡ of_le64 (take 8 cur) =
+      known.decode_u64-rid-then-tag-eq2.ensures.value.0 in
+    let step_eq : decode_u64_list (count - i) cur
+                ≡ elim (decode_u64_list rem (drop 8 cur)) [ None ↦ None | Some pair ↦ Some (known.decode_u64-rid-then-tag-eq2.result ∷ pair.0, pair.1) ] =
+      ap (λ k. decode_u64_list k cur) rem_eq ∙ decode_u64_list_step rem cur ge8
+      ∙ ap (λ x. elim (decode_u64_list rem (drop 8 cur)) [ None ↦ None | Some pair ↦ Some (x ∷ pair.0, pair.1) ]) (sym rid_eq) in
+    let rems_eq : known.borrow-push.new ≡ known.dec.rems ++ [ known.decode_u64-rid-then-tag-eq2.result ] = known.push.ensures.value in
+    let len_ok : length known.borrow-push.new ≡ known.i.result =
+      omega only (ap length rems_eq, length-append known.dec.rems [ known.decode_u64-rid-then-tag-eq2.result ], ih.1, known.i.is) in
+    let lift_step : elim (decode_u64_list (count - i) cur) [ None ↦ None | Some pair ↦ Some (known.dec.rems ++ pair.0, pair.1) ]
+                  ≡ elim (decode_u64_list rem (drop 8 cur)) [ None ↦ None | Some pair ↦ Some (known.borrow-push.new ++ pair.0, pair.1) ] =
+      ap (λ r. elim r [ None ↦ None | Some pair ↦ Some (known.dec.rems ++ pair.0, pair.1) ]) step_eq
+      ∙ decode_u64_list_elim_push (decode_u64_list rem (drop 8 cur)) known.dec.rems known.decode_u64-rid-then-tag-eq2.result
+      ∙ ap (λ p. elim (decode_u64_list rem (drop 8 cur)) [ None ↦ None | Some pair ↦ Some (p ++ pair.0, pair.1) ]) (sym rems_eq) in
+    (omega only (known.dec-test.is, known.i.is), len_ok,
+      ih.2 ∙ lift_step ∙ ap (λ t. elim (decode_u64_list rem t) [ None ↦ None | Some pair ↦ Some (known.borrow-push.new ++ pair.0, pair.1) ]) (sym known.split_at-cur-then-tag-eq2.ensures.rest))
+
+pub remove_run-rem-preserved {𝓁} : remove_run-rem-preserved-goal {𝓁}
+remove_run-rem-preserved known =
+    let ih = known.rem.invariant in
+    let i = known.rem.i in
+    let tk_step : take known.i.result known.args.vs.old ≡ take i known.args.vs.old ++ [ known.element-value.value ] =
+      ap (λ m. take m known.args.vs.old) known.i.is ∙ take_next known.args.vs.old i (subst (λ xs. get_elem? xs i ≡ Some known.element-value.value) known.deref-entry.ensures.value known.element-value.is) in
+    let rem_append : (xs ys : List (ℕ × ℕ)) (rid : ℕ) → remove_run_spec rid (xs ++ ys) ≡ remove_run_spec rid xs ++ remove_run_spec rid ys =
+      λ xs. elim xs as (λ zs. (ys : List (ℕ × ℕ)) (rid : ℕ) → remove_run_spec rid (zs ++ ys) ≡ remove_run_spec rid zs ++ remove_run_spec rid ys) [
+        | [] ↦ λ _ _. refl
+        | e ∷ (es → go) ↦ λ ys rid. grind_qf (go ys rid)
+      ] in
+    let step = ap (remove_run_spec known.args.rid) tk_step ∙ rem_append (take i known.args.vs.old) [ known.element-value.value ] known.args.rid in
+    (omega only (known.rem-test.is, known.i.is), ih.1, grind (ih.2, step, append-nil))
+
+pub remove_run-returns {𝓁} : remove_run-returns-goal {𝓁}
+remove_run-returns known =
+    let ih = known.rem.invariant in
+    let i_eq : known.rem.i ≡ length known.args.vs.old = omega only (known.rem-test.is, ih.0, ih.1) in
+    known.end-vs ∙ ih.2 ∙ ap (λ m. remove_run_spec known.args.rid (take m known.args.vs.old)) i_eq
+    ∙ ap (remove_run_spec known.args.rid) (take-length known.args.vs.old)
+
+pub apply_edit-comp-preserved {𝓁} : apply_edit-comp-preserved-goal {𝓁}
+apply_edit-comp-preserved known =
+    let ih = known.comp.invariant in
+    let i = known.comp.i in
+    let d_step : drop i known.in-Compact.field-0 ≡ known.element-value.value ∷ drop (i + 1) known.in-Compact.field-0 =
+      drop_next known.in-Compact.field-0 i (subst (λ xs. get_elem? xs i ≡ Some known.element-value.value) known.deref.ensures.value known.element-value.is) in
+    (omega only (known.comp-test.is, known.i.is), ih.1,
+      ap (λ m. remove_runs_spec (drop m known.in-Compact.field-0) known.borrow-remove_run-in-Compact.new) known.i.is
+      ∙ ap (remove_runs_spec (drop (i + 1) known.in-Compact.field-0)) known.remove_run-in-Compact.ensures.value
+      ∙ sym (ap (λ rs. remove_runs_spec rs known.comp.vs) d_step)
+      ∙ ih.2)
+
+pub apply_edit-returns {𝓁} : apply_edit-returns-goal {𝓁}
+apply_edit-returns known =
+    elim known.match-edit.branch [
+      | inl w ↦ grind (w.remove_run.ensures.value, w.push.ensures.value)
+      | inr w ↦
+          let ih = w.comp.invariant in
+          let i_eq : w.comp.i ≡ length w.in-Compact.field-0 = omega only (w.comp-test.is, ih.0, ih.1) in
+          let d_nil : drop w.comp.i w.in-Compact.field-0 ≡ [] = drop_of_length-le w.in-Compact.field-0 {i = w.comp.i} (omega only i_eq) in
+          let vs_eq : w.comp.vs ≡ remove_runs_spec w.in-Compact.field-0 known.args.vs.old =
+            sym (ap (λ rs. remove_runs_spec rs w.comp.vs) d_nil) ∙ ih.2 in
+          grind (w.remove_run-in-Compact-2.ensures.value, w.push-in-Compact.ensures.value, vs_eq, w.in-Compact.is)
+    ]
+
+pub apply_edit_record-returns {𝓁} : apply_edit_record-returns-goal {𝓁}
+apply_edit_record-returns known =
+    let edit = known.in-Some.field-0 in
+    let dec_eq : decode_edit_spec known.args.rec.now ≡ Some edit =
+      known.decode_edit-edit.ensures.some_case edit known.in-Some.is in
+    known.apply_edit.ensures.value
+    ∙ sym (ap (λ r. elim r [ None ↦ known.args.vs.old | Some e ↦ apply_edit_spec e known.args.vs.old ]) dec_eq)
+
+pub replay_edit_records-replay-preserved {𝓁} : replay_edit_records-replay-preserved-goal {𝓁}
+replay_edit_records-replay-preserved known =
+    let ih = known.replay.invariant in
+    let recs = known.args.recs.now in
+    let i = known.replay.i in
+    let d_step : drop i recs ≡ known.element-recs.value ∷ drop (i + 1) recs =
+      drop_next recs i known.element-recs.is in
+    (omega only (known.replay-test.is, known.i.is), ih.1,
+      ap (λ m. eval_edit_records (drop m recs) known.borrow-apply_edit_record.new) known.i.is
+      ∙ ap (eval_edit_records (drop (i + 1) recs)) (known.apply_edit_record.ensures.value ∙ ap (λ s. eval_edit_record s known.replay.vs) known.as_slice.ensures.value)
+      ∙ sym (ap (λ rs. eval_edit_records rs known.replay.vs) d_step)
+      ∙ ih.2)

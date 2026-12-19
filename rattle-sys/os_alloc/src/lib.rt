@@ -1,0 +1,122 @@
+//! Verified bare-metal physical page-frame bitmap allocator.
+//!
+//! Each frame slot holds `0` (free) or `1` (allocated/used).
+
+#![targets("x86_64-linux")]
+
+ghost {
+    from native.List use get_elem?, replicate, set
+};
+
+pub const TOTAL_FRAMES: usize = 64;
+
+/// Marks all `TOTAL_FRAMES` page frames as free (`0`).
+#[total]
+pub fn alloc_init(frames: &mut [u8])
+    requires { length frames.old ≡ 64 }
+    ensures { frames.new ≡ replicate 64 0 }
+{
+    let mut i: usize = 0;
+    'init: while i < TOTAL_FRAMES {
+        frames[i] = 0;
+        i += 1;
+    }
+}
+
+/// Allocates the lowest-indexed free frame, marking it used (`1`).
+/// Returns `None` if all frames are currently allocated.
+#[total]
+pub fn alloc_frame(frames: &mut [u8]) -> Option<usize>
+    requires { length frames.old ≡ 64 }
+    ensures none_case { result ≡ None → frames.new ≡ frames.old }
+    ensures some_case {
+        (idx : ℕ) → result ≡ Some idx
+        → (idx < 64)
+          × (get_elem? frames.old idx ≡ Some 0)
+          × (frames.new ≡ set frames.old idx 1)
+    }
+{
+    let mut i: usize = 0;
+    'scan: while i < TOTAL_FRAMES {
+        if frames[i] == 0 {
+            frames[i] = 1;
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Frees frame `idx`, returning `false` on out-of-bounds or double-free.
+#[total]
+pub fn free_frame(frames: &mut [u8], idx: usize) -> bool
+    requires { length frames.old ≡ 64 }
+    ensures ok {
+        result ≡ true
+        → (idx < 64)
+          × (get_elem? frames.old idx ≡ Some 1)
+          × (frames.new ≡ set frames.old idx 0)
+    }
+    ensures err { result ≡ false → frames.new ≡ frames.old }
+{
+    if idx >= TOTAL_FRAMES {
+        return false;
+    }
+    if frames[idx] != 1 {
+        return false;
+    }
+    frames[idx] = 0;
+    true
+}
+
+/// Allocates `count` contiguous free frames, marking them all used (`1`).
+/// Returns the starting frame index, or `None` if `count == 0` or no run fits.
+#[total]
+pub fn alloc_contiguous(frames: &mut [u8], count: usize) -> Option<usize>
+    requires { length frames.old ≡ 64 }
+    ensures len_eq { length frames.new ≡ 64 }
+{
+    if count == 0 || count > TOTAL_FRAMES {
+        return None;
+    }
+    let limit = TOTAL_FRAMES - count;
+    let mut start: usize = 0;
+    'outer: while start <= limit {
+        let mut ok = true;
+        let mut j: usize = 0;
+        'check: while j < count {
+            if frames[start + j] != 0 {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            let mut k: usize = 0;
+            'mark: while k < count {
+                frames[start + k] = 1;
+                k += 1;
+            }
+            return Some(start);
+        }
+        start += 1;
+    }
+    None
+}
+
+/// Counts the number of currently free (`0`) page frames.
+#[total]
+pub fn free_count(frames: &[u8]) -> usize
+    requires { length frames.now ≡ 64 }
+    ensures { result ≤ 64 }
+{
+    let mut cnt: usize = 0;
+    let mut i: usize = 0;
+    'cnt: while i < TOTAL_FRAMES {
+        if frames[i] == 0 {
+            cnt += 1;
+        }
+        i += 1;
+    }
+    cnt
+}

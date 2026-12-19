@@ -1,0 +1,45 @@
+-- Specifications for a verified Raft election and log replication safety core.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, min, take, true, ◌&&◌, ◌||◌
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Vote state: (current_term, voted_for), where voted_for == 0 means no vote cast in current_term.
+abbrev pub VoteState : Type 0
+VoteState = ℕ × ℕ
+
+-- Log entry: (term, command).
+abbrev pub EntrySpec : Type 0
+EntrySpec = ℕ × ℕ
+
+-- Last log (index, term) for 1-based Raft log indices (0, 0 for empty log).
+abbrev pub last_log_term_spec : List EntrySpec → ℕ
+last_log_term_spec [] = 0
+last_log_term_spec (e ∷ []) = e.0
+last_log_term_spec (_ ∷ rest) = last_log_term_spec rest
+
+abbrev pub up_to_date_spec : ℕ → ℕ → ℕ → ℕ → Bool
+up_to_date_spec cand_idx cand_term my_idx my_term =
+    ltb my_term cand_term || (eqb my_term cand_term && (ltb my_idx cand_idx || eqb my_idx cand_idx))
+
+-- Pure model of request_vote transition.
+abbrev pub request_vote_spec : VoteState → ℕ → ℕ → Bool → (VoteState × Bool)
+request_vote_spec (cur_term, cur_vote) cand_term cand_id up_to_date =
+    cond (ltb cand_term cur_term)
+      ((cur_term, cur_vote), false)
+      (let next_vote = cond (ltb cur_term cand_term) 0 cur_vote in
+       cond (up_to_date && (eqb next_vote 0 || eqb next_vote cand_id))
+         ((cand_term, cand_id), true)
+         ((cand_term, next_vote), false))
+
+-- Pure model of append_entries prefix replacement.
+abbrev pub apply_append_spec : ℕ → List EntrySpec → List EntrySpec → List EntrySpec
+apply_append_spec prev_idx log entries = take prev_idx log ++ entries
+
+-- Pure model of commit index advancement.
+abbrev pub advance_commit_spec : ℕ → ℕ → ℕ → ℕ
+advance_commit_spec cur_commit leader_commit log_len =
+    let target = min leader_commit log_len in
+    cond (ltb cur_commit target) target cur_commit

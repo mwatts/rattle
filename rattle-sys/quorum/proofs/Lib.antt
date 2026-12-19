@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_quorum.specs use N_REPLICAS, R_QUORUM, W_QUORUM, update_ver_spec
+from RattleGenerated.Prelude use max
+from std.Path use ◌≡◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named Distributed Quorum Safety Theorems
+
+pub quorum_intersection : (n r w a b : ℕ)
+    → r ≤ a
+    → w ≤ b
+    → n < r + w
+    → 0 < (a + b) - n
+quorum_intersection _ _ _ _ _ ra wb nrw =
+    omega only (ra, wb, nrw)
+
+pub quorum_intersection_5_3_3 : 1 ≤ (R_QUORUM + W_QUORUM) - N_REPLICAS
+quorum_intersection_5_3_3 = omega only
+
+pub latest_version_wins : (best v : ℕ)
+    → best ≡ max best v
+    → v ≤ best
+latest_version_wins _ _ eq =
+    omega only eq
+
+pub monotonic_version : (old new : ℕ)
+    → old ≤ update_ver_spec old new
+monotonic_version _ _ =
+    omega only

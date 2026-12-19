@@ -1,0 +1,80 @@
+//! Verified shared/exclusive (reader-writer) lock manager.
+//!
+//! State: `(readers, writer_id)` where `writer_id == 0` means no exclusive writer holds the lock.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// Per-key shared/exclusive lock state.
+#[derive(Copy, Clone, Drop)]
+pub struct LockState {
+    pub readers: u64,
+    pub writer_id: u64,
+}
+
+impl Model for LockState {
+    ghost Value = { ℕ × ℕ };
+    ghost LockState = { λ readers writer_id. (readers, writer_id) };
+}
+
+/// Initializes an unlocked state (`readers = 0`, `writer_id = 0`).
+#[total]
+pub fn lock_init(s: &mut LockState)
+    ensures { s.new ≡ specs.lock_init_spec }
+{
+    s.readers = 0;
+    s.writer_id = 0;
+}
+
+/// Acquires a shared (reader) lock if no exclusive writer holds it.
+#[total]
+pub fn lock_acquire_shared(s: &mut LockState) -> bool
+    ensures { (s.new, result) ≡ specs.lock_acquire_shared_spec s.old }
+{
+    if s.writer_id == 0 && s.readers < u64::MAX {
+        s.readers += 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Acquires an exclusive (writer) lock for `wid` (`wid != 0`) if completely free.
+#[total]
+pub fn lock_acquire_exclusive(s: &mut LockState, wid: u64) -> bool
+    ensures { (s.new, result) ≡ specs.lock_acquire_exclusive_spec s.old wid }
+{
+    if wid > 0 && s.writer_id == 0 && s.readers == 0 {
+        s.writer_id = wid;
+        true
+    } else {
+        false
+    }
+}
+
+/// Releases one shared (reader) lock.
+#[total]
+pub fn lock_release_shared(s: &mut LockState) -> bool
+    ensures { (s.new, result) ≡ specs.lock_release_shared_spec s.old }
+{
+    if s.readers > 0 {
+        s.readers -= 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Releases an exclusive (writer) lock held by `wid`.
+#[total]
+pub fn lock_release_exclusive(s: &mut LockState, wid: u64) -> bool
+    ensures { (s.new, result) ≡ specs.lock_release_exclusive_spec s.old wid }
+{
+    if wid > 0 && s.writer_id == wid {
+        s.writer_id = 0;
+        true
+    } else {
+        false
+    }
+}

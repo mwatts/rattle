@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_raft.crate.given use append_entries-given
+from RattleGenerated.Prelude use length, take, ◌++◌, ◌≡◌
+
+abbrev pub append_entries {𝓁} : append_entries-given {𝓁, _}
+append_entries = record {
+  pref = λ now.
+      (now.i ≤ now.args.prev_log_idx)
+      × (now.next_log ≡ take now.i now.args.state.old.log);
+  pref-measure = λ now. now.args.prev_log_idx - now.i;
+  app = λ now.
+      (now.j ≤ length now.args.entries.now)
+      × (now.next_log ≡ take now.args.prev_log_idx now.args.state.old.log ++ take now.j now.args.entries.now);
+  app-measure = λ now. length now.args.entries - now.j;
+}

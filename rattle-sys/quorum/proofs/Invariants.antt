@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_quorum.crate.given use
+    q_popcount-given, q_read-given, q_write-given
+
+abbrev pub q_popcount {𝓁} : q_popcount-given {𝓁, _}
+q_popcount = record {
+  pc = λ now. (now.i ≤ 5) × (now.cnt ≤ now.i);
+  pc-measure = λ now. 5 - now.i;
+}
+
+abbrev pub q_write {𝓁} : q_write-given {𝓁, _}
+q_write = record {
+  wr = λ now. now.i ≤ 5;
+  wr-measure = λ now. 5 - now.i;
+}
+
+abbrev pub q_read {𝓁} : q_read-given {𝓁, _}
+q_read = record {
+  rd = λ now. now.i ≤ 5;
+  rd-measure = λ now. 5 - now.i;
+}

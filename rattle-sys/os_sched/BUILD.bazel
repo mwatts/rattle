@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_os_sched",
+    deps = [
+        "//:rattle_sys",
+        "@rattle//library/std",
+    ],
+)

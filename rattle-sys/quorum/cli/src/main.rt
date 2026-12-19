@@ -1,0 +1,121 @@
+//! Interactive CLI driver for the verified distributed quorum read/write protocol
+//! (`N = 5`, `R = 3`, `W = 3`).
+//!
+//! Protocol (whitespace-separated lines on stdin):
+//!   INIT
+//!   WRITE <mask> <ver> <val>
+//!   READ <mask>
+//!   QUIT
+
+#![targets("x86_64-linux")]
+
+use rattle_quorum::{q_init, q_read, q_write};
+use std::io::stdin;
+
+#[total]
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return None;
+        };
+        acc = sum;
+    }
+    Some(acc)
+}
+
+#[total]
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+#[total]
+fn split_tokens(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &b in bytes {
+        if is_ws(b) {
+            if !cur.is_empty() {
+                out.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(b);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[unconfined]
+fn main() {
+    let mut versions = [0u64; 5];
+    let mut vals = [0u64; 5];
+    q_init(&mut versions, &mut vals);
+
+    let mut inp = stdin();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        if inp.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        let toks = split_tokens(line.as_bytes());
+        if toks.is_empty() {
+            continue;
+        }
+        let cmd = toks[0].as_slice();
+        if cmd == b"QUIT" {
+            break;
+        } else if cmd == b"INIT" {
+            q_init(&mut versions, &mut vals);
+            println!("OK");
+        } else if cmd == b"WRITE" && toks.len() >= 4 {
+            let (Some(mask), Some(ver), Some(val)) = (
+                parse_u64(toks[1].as_slice()),
+                parse_u64(toks[2].as_slice()),
+                parse_u64(toks[3].as_slice()),
+            ) else {
+                println!("ERR");
+                continue;
+            };
+            if mask > 31 {
+                println!("ERR");
+                continue;
+            }
+            if q_write(&mut versions, &mut vals, mask as u8, ver, val) {
+                println!("OK");
+            } else {
+                println!("NO_QUORUM");
+            }
+        } else if cmd == b"READ" && toks.len() >= 2 {
+            let Some(mask) = parse_u64(toks[1].as_slice()) else {
+                println!("ERR");
+                continue;
+            };
+            if mask > 31 {
+                println!("ERR");
+                continue;
+            }
+            match q_read(&versions, &vals, mask as u8) {
+                Some((ver, val)) => println!("VER {} VAL {}", ver, val),
+                None => println!("NO_QUORUM"),
+            }
+        } else {
+            println!("ERR");
+        }
+    }
+}

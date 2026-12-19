@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "os_alloc_cli",
+    deps = [
+        "//:rattle_sys",
+        "//os_alloc:rattle_os_alloc",
+        "@rattle//library/std",
+    ],
+)

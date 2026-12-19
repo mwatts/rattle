@@ -1,0 +1,98 @@
+//! Verified in-memory virtual filesystem (inode & directory table).
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// A single directory/inode entry mapping numeric `name` to payload `data`.
+#[derive(Copy, Clone, Drop)]
+pub struct VfsEntry {
+    pub name: u64,
+    pub val: u64,
+}
+
+impl Model for VfsEntry {
+    ghost Value = { ℕ × ℕ };
+    ghost VfsEntry = { λ name val. (name, val) };
+}
+
+/// Clears all entries from the filesystem.
+#[total]
+pub fn vfs_init(fs: &mut Vec<VfsEntry>)
+    ensures { fs.new ≡ [] }
+{
+    fs.clear();
+}
+
+/// Looks up `name` in the directory table.
+#[total]
+pub fn vfs_lookup(fs: &[VfsEntry], name: u64) -> Option<u64>
+    ensures { result ≡ specs.lookup_spec fs.now name }
+{
+    let n = fs.len();
+    let mut i: usize = 0;
+    'lk: while i < n {
+        let e = fs[i];
+        if e.name == name {
+            return Some(e.val);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Creates a new file `(name, data)`, rejecting duplicates without mutation.
+#[total]
+pub fn vfs_create(fs: &mut Vec<VfsEntry>, name: u64, val: u64) -> bool
+    ensures ok {
+        result ≡ true
+        → (specs.contains_name name fs.old ≡ false)
+          × (fs.new ≡ fs.old ++ [ (name, val) ])
+    }
+    ensures err { result ≡ false → fs.new ≡ fs.old }
+{
+    if vfs_lookup(fs.as_slice(), name).is_some() {
+        return false;
+    }
+    fs.push(VfsEntry { name, val });
+    true
+}
+
+/// Overwrites the payload of existing file `name`. Returns `false` if missing.
+#[total]
+pub fn vfs_write(fs: &mut Vec<VfsEntry>, name: u64, val: u64) -> bool
+    ensures exact { fs.new ≡ specs.write_spec name val fs.old }
+{
+    let n = fs.len();
+    let mut i: usize = 0;
+    'wr: while i < n {
+        if fs[i].name == name {
+            fs[i] = VfsEntry { name, val };
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Removes file `name` from the directory table. Returns `false` if missing.
+#[total]
+pub fn vfs_unlink(fs: &mut Vec<VfsEntry>, name: u64) -> bool
+    ensures exact { fs.new ≡ specs.unlink_spec name fs.old }
+{
+    let n = fs.len();
+    let mut out: Vec<VfsEntry> = Vec::new();
+    let mut removed = false;
+    let mut i: usize = 0;
+    'un: while i < n {
+        let e = fs[i];
+        if !removed && e.name == name {
+            removed = true;
+        } else {
+            out.push(e);
+        }
+        i += 1;
+    }
+    *fs = out;
+    removed
+}

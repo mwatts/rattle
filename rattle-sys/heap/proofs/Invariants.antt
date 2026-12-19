@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_heap.crate.given use slab_init-given, slab_used_count-given
+from RattleGenerated.Prelude use length, ◌≡◌
+
+abbrev pub slab_init {𝓁} : slab_init-given {𝓁, _}
+slab_init = record {
+  fill = λ now. (now.i ≤ 16) × (length now.s.old.used ≡ 16);
+  fill-measure = λ now. now.i;
+}
+
+abbrev pub slab_used_count {𝓁} : slab_used_count-given {𝓁, _}
+slab_used_count = record {
+  cnt = λ now. (now.i ≤ 16) × (now.cnt ≤ now.i);
+  cnt-measure = λ now. 16 - now.i;
+}

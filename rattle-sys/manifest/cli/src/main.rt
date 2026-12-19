@@ -1,0 +1,120 @@
+//! CLI driver for the verified LSM Manifest / VersionSet backed by `rattle_wal`.
+
+#![targets("x86_64-linux")]
+
+use rattle_manifest::{VersionEdit, encode_edit, replay_manifest};
+use rattle_wal::Wal;
+use std::env;
+
+#[total]
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return None;
+        };
+        acc = sum;
+    }
+    Some(acc)
+}
+
+#[total]
+fn parse_u32(bytes: &[u8]) -> Option<u32> {
+    let v = parse_u64(bytes)?;
+    if v > (u32::MAX as u64) {
+        return None;
+    }
+    Some(v as u32)
+}
+
+#[unconfined]
+fn append_edit(path: &str, edit: &VersionEdit) -> u8 {
+    let mut payload = Vec::new();
+    if !encode_edit(edit, &mut payload) {
+        eprintln!("manifest_cli: encode_edit failed");
+        return 1;
+    }
+    let Ok(mut wal) = Wal::open(path) else {
+        eprintln!("manifest_cli: failed to open {}", path);
+        return 1;
+    };
+    let Ok(written) = wal.append(payload.as_slice()) else {
+        eprintln!("manifest_cli: WAL append failed");
+        return 1;
+    };
+    println!("committed bytes={}", written);
+    0
+}
+
+#[unconfined]
+fn run_dump(path: &str) -> u8 {
+    let Ok(mut wal) = Wal::open_existing(path) else {
+        return 0;
+    };
+    let Ok(raw) = wal.read_raw() else {
+        return 0;
+    };
+    let vs = replay_manifest(raw.as_slice());
+    let mut i: usize = 0;
+    while i < vs.len() {
+        println!("{}={}", vs[i].run_id, vs[i].level);
+        i += 1;
+    }
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: manifest_cli <add_run|compact|dump> <path> ...");
+        return 2;
+    };
+    let Some(pb) = args.next_bytes() else { return 2; };
+    let Ok(path) = core::str::from_utf8(pb) else { return 2; };
+
+    if cmd == b"add_run" {
+        let Some(rid_b) = args.next_bytes() else { return 2; };
+        let Some(lvl_b) = args.next_bytes() else { return 2; };
+        let (Some(rid), Some(lvl)) = (parse_u64(rid_b), parse_u32(lvl_b)) else {
+            return 2;
+        };
+        let edit = VersionEdit::AddRun(rid, lvl);
+        return append_edit(path, &edit);
+    }
+
+    if cmd == b"compact" {
+        let Some(new_id_b) = args.next_bytes() else { return 2; };
+        let Some(new_lvl_b) = args.next_bytes() else { return 2; };
+        let (Some(new_id), Some(new_lvl)) = (parse_u64(new_id_b), parse_u32(new_lvl_b)) else {
+            return 2;
+        };
+        let mut rems: Vec<u64> = Vec::new();
+        while let Some(rb) = args.next_bytes() {
+            let Some(rid) = parse_u64(rb) else {
+                return 2;
+            };
+            rems.push(rid);
+        }
+        let edit = VersionEdit::Compact(rems, new_id, new_lvl);
+        return append_edit(path, &edit);
+    }
+
+    if cmd == b"dump" {
+        return run_dump(path);
+    }
+
+    eprintln!("manifest_cli: unknown command");
+    2
+}

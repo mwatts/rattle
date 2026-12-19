@@ -1,0 +1,61 @@
+-- Specifications for the unified verified mini-DB engine combining
+-- rattle_lsm, rattle_bloom, rattle_manifest, rattle_mvcc, and rattle_wal.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+pub from Rattle.rattle_bloom.specs use bloom_insert_spec, bloom_may_contain_spec, bloom_union_spec
+pub from Rattle.rattle_lsm.specs use
+    AllGt, SortedKeys, encode_run_spec, lookup_latest, lookup_spec,
+    merge_keys, merge_keys_fuel, merge_vals, merge_vals_fuel
+pub from Rattle.rattle_manifest.specs use
+    EditSpec, apply_edit_spec, edit_add, edit_compact, encode_edit_spec, eval_edit_records
+pub from Rattle.rattle_mvcc.specs use
+    DescendingTs, gc_spec, insert_ver_spec, read_spec
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Insert (k, v) into strictly-sorted parallel (keys, vals) arrays.
+abbrev pub put_keys_spec : ℕ → List ℕ → List ℕ
+put_keys_spec k [] = [ k ]
+put_keys_spec k (x ∷ xs) =
+    cond (ltb k x) (k ∷ x ∷ xs)
+      (cond (eqb k x) (x ∷ xs) (x ∷ put_keys_spec k xs))
+
+abbrev pub put_vals_spec : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+put_vals_spec _ v [] _ = [ v ]
+put_vals_spec _ v (_ ∷ _) [] = [ v ]
+put_vals_spec k v (x ∷ xs) (y ∷ ys) =
+    cond (ltb k x) (v ∷ y ∷ ys)
+      (cond (eqb k x) (v ∷ ys) (y ∷ put_vals_spec k v xs ys))
+
+-- A logical LSM run stored newest-first in the DB.
+abbrev pub RunSpec : Type 0
+RunSpec = List ℕ × List ℕ
+
+-- Lookup across a list of runs ordered newest-first.
+abbrev pub lookup_runs_spec : List RunSpec → ℕ → Option ℕ
+lookup_runs_spec [] _ = None
+lookup_runs_spec (r ∷ rest) k =
+    elim (lookup_spec r.0 r.1 k) [
+      | Some v ↦ Some v
+      | None ↦ lookup_runs_spec rest k
+    ]
+
+-- Full DB read: memtable first, then flushed LSM runs newest-first.
+abbrev pub db_get_spec : List ℕ → List ℕ → List RunSpec → ℕ → Option ℕ
+db_get_spec mk mv runs k =
+    elim (lookup_spec mk mv k) [
+      | Some v ↦ Some v
+      | None ↦ lookup_runs_spec runs k
+    ]
+
+-- Flush memtable into a new newest run and clear memtable.
+abbrev pub db_flush_runs : List ℕ → List ℕ → List RunSpec → List RunSpec
+db_flush_runs [] _ runs = runs
+db_flush_runs (k ∷ ks) mv runs = (k ∷ ks, mv) ∷ runs
+
+-- Compact the two newest runs (new_run, old_run) into one merged run.
+abbrev pub compact_pair_spec : RunSpec → RunSpec → RunSpec
+compact_pair_spec new_run old_run =
+    (merge_keys old_run.0 new_run.0,
+     merge_vals old_run.0 old_run.1 new_run.0 new_run.1)

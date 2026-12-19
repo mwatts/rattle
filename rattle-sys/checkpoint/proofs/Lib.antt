@@ -1,0 +1,78 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rattle_checkpoint.crate.needs use
+    cp_truncate_wal-returns-clause-exact-goal,
+    cp_truncate_wal-trunc-preserved-goal
+from Rattle.rattle_checkpoint.specs use
+    contains_lsn, cp_advance_spec, truncate_wal_spec
+from RattleGenerated.Prelude use Bool, Some, cond, drop, eqb, false, length, ltb, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?
+from std.List use List, [], append-nil, append_assoc
+from std.Path use refl, subst
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Named Checkpoint & WAL Truncation Safety Theorems
+
+pub checkpoint_monotone : (cp_lsn committed target : ℕ)
+    → cp_lsn ≤ cp_advance_spec cp_lsn committed target
+checkpoint_monotone cp_lsn committed target = grind_qf
+
+pub checkpoint_le_committed : (cp_lsn committed target : ℕ)
+    → cp_lsn ≤ committed
+    → cp_advance_spec cp_lsn committed target ≤ committed
+checkpoint_le_committed cp_lsn committed target le = grind_qf le
+
+pub wal_truncation_safe : (lsn cp_lsn : ℕ) (wal : List ℕ)
+    → cp_lsn < lsn
+    → contains_lsn lsn wal ≡ true
+    → contains_lsn lsn (truncate_wal_spec cp_lsn wal) ≡ true
+wal_truncation_safe _ _ [] _ h = absurd (grind only h)
+wal_truncation_safe lsn cp_lsn (x ∷ rest) gt hit =
+    elim (eqb x lsn) as (λ f.
+        eqb x lsn ≡ f →
+        contains_lsn lsn (x ∷ rest) ≡ true →
+        contains_lsn lsn (truncate_wal_spec cp_lsn (x ∷ rest)) ≡ true) [
+      | true ↦ λ eq _.
+          let x_gt : cp_lsn < x = grind_qf (eq, gt) in
+          grind_qf (eq, x_gt)
+      | false ↦ λ ne hc.
+          let hrest : contains_lsn lsn rest ≡ true = grind_qf (ne, hc) in
+          let ih = wal_truncation_safe lsn cp_lsn rest gt hrest in
+          grind_qf ih
+    ] refl hit
+
+pub wal_truncation_drops_le : (lsn cp_lsn : ℕ) (wal : List ℕ)
+    → lsn ≤ cp_lsn
+    → contains_lsn lsn (truncate_wal_spec cp_lsn wal) ≡ false
+wal_truncation_drops_le _ _ [] _ = refl
+wal_truncation_drops_le lsn cp_lsn (x ∷ rest) le =
+    let ih = wal_truncation_drops_le lsn cp_lsn rest le in
+    grind_qf (le, ih)
+
+-- ---- Crate goal proofs
+
+pub cp_truncate_wal-trunc-preserved {𝓁} : cp_truncate_wal-trunc-preserved-goal {𝓁}
+cp_truncate_wal-trunc-preserved known =
+    let ih = known.trunc.invariant in
+    let xs = known.args.s.old.wal_lsns in
+    let i = known.trunc.i in
+    let elem = known.element-value.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref-lsn.ensures.value known.element-value.is) in
+    (omega only (known.trunc-test.is, known.i.is),
+     grind (ih.1, known.i.is, known.if-lsn-cp_lsn),
+     ih.2,
+     grind (ih.3, d_step, known.i.is, known.if-lsn-cp_lsn, append_assoc, append-nil))
+
+pub cp_truncate_wal-returns-clause-exact {𝓁} : cp_truncate_wal-returns-clause-exact-goal {𝓁}
+cp_truncate_wal-returns-clause-exact known =
+    let ih = known.trunc.invariant in
+    let xs = known.args.s.old.wal_lsns in
+    let i_eq : known.trunc.i ≡ length xs = omega only (known.trunc-test.is, ih.0, ih.2) in
+    let d_nil : drop known.trunc.i xs ≡ [] = drop_of_length-le xs {i = known.trunc.i} (omega only i_eq) in
+    grind (known.end-s, ih.3, d_nil, append-nil)

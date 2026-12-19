@@ -1,0 +1,45 @@
+-- Specifications for a verified MVCC snapshot version chain.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, ltb, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- Strictly descending commit timestamps.
+abbrev pub DescendingTs : List (ℕ × ℕ) → Type 0
+DescendingTs [] = Unit {0}
+DescendingTs (_ ∷ []) = Unit {0}
+DescendingTs (a ∷ b ∷ rest) = (b.0 < a.0) × DescendingTs (b ∷ rest)
+
+-- Insert (ts, val) into a version chain ordered descending by timestamp.
+-- If an entry with the exact same timestamp exists, its value is replaced.
+abbrev pub insert_ver_spec : ℕ → ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+insert_ver_spec ts val [] = [ (ts, val) ]
+insert_ver_spec ts val (entry ∷ rest) =
+    cond (ltb entry.0 ts)
+      ((ts, val) ∷ entry ∷ rest)
+      (cond (eqb entry.0 ts)
+        ((ts, val) ∷ rest)
+        (entry ∷ insert_ver_spec ts val rest))
+
+-- Helper for loop invariant during insert_ver_spec.
+abbrev pub insert_step_spec : Bool → ℕ → ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+insert_step_spec true _ _ rest = rest
+insert_step_spec false ts val rest = insert_ver_spec ts val rest
+
+-- Return the value of the newest version with version.ts <= read_ts.
+abbrev pub read_spec : List (ℕ × ℕ) → ℕ → Option ℕ
+read_spec [] _ = None
+read_spec (entry ∷ rest) read_ts =
+    cond (ltb read_ts entry.0)
+      (read_spec rest read_ts)
+      (Some entry.1)
+
+-- Garbage-collect versions strictly superseded by a newer version at or below min_active_ts.
+-- Retains every version with ts > min_active_ts plus the newest version with ts <= min_active_ts.
+abbrev pub gc_spec : ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+gc_spec _ [] = []
+gc_spec min_ts (entry ∷ rest) =
+    cond (ltb min_ts entry.0)
+      (entry ∷ gc_spec min_ts rest)
+      [ entry ]

@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_ipc.crate.given use ipc_recv-given
+from RattleGenerated.Prelude use drop, length, take, ◌++◌, ◌≡◌
+
+abbrev pub ipc_recv {𝓁} : ipc_recv-given {𝓁, _}
+ipc_recv = record {
+  pop = λ now.
+      (1 ≤ now.i)
+      × (now.i ≤ now.n)
+      × (now.n ≡ length now.args.ch.old.queue)
+      × (now.next ++ drop now.i now.args.ch.old.queue ≡ drop 1 now.args.ch.old.queue);
+  pop-measure = λ now. now.n - now.i;
+}

@@ -1,0 +1,815 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_next, has_some, take_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.rattle_lsm.crate.needs use
+    is_sorted_keys-chk-init-goal, is_sorted_keys-chk-preserved-goal,
+    is_sorted_keys-returns-clause-ok-goal, is_sorted_keys-returns-goal,
+    is_sorted_keys-returns-then-keys-keys-goal, is_sorted_keys-returns-then-n-le1-clause-ok-goal,
+    is_sorted_keys-returns-then-n-le1-goal, merge_runs-merge-preserved-goal, merge_runs-returns-clause-keys_eq-goal,
+    merge_runs-returns-clause-latest-goal, merge_runs-returns-clause-same_len-goal,
+    merge_runs-returns-clause-sorted-goal, merge_runs-returns-clause-vals_eq-goal,
+    run_decode-dec-preserved-goal, run_decode-returns-clause-none_case-goal,
+    run_decode-returns-clause-some_case-goal, run_encode-enc-preserved-goal,
+    run_encode-returns-goal
+from Rattle.rattle_lsm.specs use
+    AllGt, RUN_MAGIC, SortedKeys, decode_entries, decode_run_spec, encode_entries, encode_run_body,
+    encode_run_spec, is_sorted_bool, lookup_latest, lookup_spec, merge_keys, merge_keys_fuel,
+    merge_vals, merge_vals_fuel, verify_run_checksum_spec
+from Rattle.rattle_sys.specs use
+    AreBytes, crc32c_bit, crc32c_bits, crc32c_bytes, crc32c_fold, crc32c_poly,
+    crc32c_update_byte, le32, le64, of_le32, of_le64
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, bit_xor, cond, drop, eqb, false, length, ltb, min, take, true,
+    ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_xor-lt-two-pow
+from native.List use
+    drop-drop, drop_left, drop_of_length-le, get_elem?, length-append, length-drop,
+    length-take, length-take_of_le, replicate, take-length, take_left, take_of_length-le
+from native.Nat use pow-add
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Codec & CRC32C helpers
+
+pub length-le : (k n : ℕ) → length (little_endian k n) ≡ k
+length-le zero _ = refl
+length-le (suc k) n = ap suc (length-le k (n / 256))
+
+pub of_le-le : (k n : ℕ) → n < 2 ^ (8 * k) → of_little_endian (little_endian k n) ≡ n
+of_le-le zero n fits = omega only fits
+of_le-le (suc k) n fits =
+    let exp_eq : 8 * suc k ≡ 8 + 8 * k = omega only in
+    let split : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+      ap (λ e. 2 ^ e) exp_eq ∙ pow-add 2 8 (8 * k) in
+    let ih = of_le-le k (n / 256) (omega only (fits, split)) in
+    omega only ih
+
+are_bytes_append : (xs ys : List ℕ) → AreBytes xs → AreBytes ys → AreBytes (xs ++ ys)
+are_bytes_append [] _ _ yb = yb
+are_bytes_append (_ ∷ xs) ys (xb, xsb) yb = (xb, are_bytes_append xs ys xsb yb)
+
+are_bytes_le : (k n : ℕ) → AreBytes (little_endian k n)
+are_bytes_le zero _ = tt
+are_bytes_le (suc k) n = (omega, are_bytes_le k (n / 256))
+
+are_bytes_entries : (ks vs : List ℕ) → AreBytes (encode_entries ks vs)
+are_bytes_entries [] _ = tt
+are_bytes_entries (_ ∷ _) [] = tt
+are_bytes_entries (k ∷ ks) (v ∷ vs) =
+    are_bytes_append (le64 k) (le64 v ++ encode_entries ks vs)
+      (are_bytes_le 8 k)
+      (are_bytes_append (le64 v) (encode_entries ks vs)
+        (are_bytes_le 8 v) (are_bytes_entries ks vs))
+
+crc32c_bit-lt : (c : ℕ) → c < 2 ^ 32 → crc32c_bit c < 2 ^ 32
+crc32c_bit-lt c c_lt =
+    let xor_lt : bit_xor (c / 2) crc32c_poly < 2 ^ 32 =
+      bit_xor-lt-two-pow 32 (c / 2) crc32c_poly (omega only c_lt) (omega only) in
+    grind only (c_lt, xor_lt)
+
+crc32c_bits-lt : (k c : ℕ) → c < 2 ^ 32 → crc32c_bits k c < 2 ^ 32
+crc32c_bits-lt zero c c_lt = c_lt
+crc32c_bits-lt (suc k) c c_lt = crc32c_bits-lt k (crc32c_bit c) (crc32c_bit-lt c c_lt)
+
+crc32c_update_byte-lt : (crc b : ℕ) → crc < 2 ^ 32 → b < 256 → crc32c_update_byte crc b < 2 ^ 32
+crc32c_update_byte-lt crc b crc_lt b_lt =
+    crc32c_bits-lt 8 (bit_xor crc b) (bit_xor-lt-two-pow 32 crc b crc_lt (omega only b_lt))
+
+crc32c_fold-lt : (crc : ℕ) (xs : List ℕ) → crc < 2 ^ 32 → AreBytes xs → crc32c_fold crc xs < 2 ^ 32
+crc32c_fold-lt crc [] crc_lt _ = crc_lt
+crc32c_fold-lt crc (b ∷ xs) crc_lt (b_lt, xs_ok) =
+    crc32c_fold-lt (crc32c_update_byte crc b) xs (crc32c_update_byte-lt crc b crc_lt b_lt) xs_ok
+
+pub crc32c_bytes-lt : (xs : List ℕ) → AreBytes xs → crc32c_bytes xs < 2 ^ 32
+crc32c_bytes-lt xs xs_ok =
+    bit_xor-lt-two-pow 32 (crc32c_fold 0xFFFFFFFF xs) 0xFFFFFFFF
+      (crc32c_fold-lt 0xFFFFFFFF xs (omega only) xs_ok) (omega only)
+
+pub length-encode_entries : (ks vs : List ℕ) → length ks ≡ length vs
+    → length (encode_entries ks vs) ≡ 16 * length ks
+length-encode_entries [] [] _ = refl
+length-encode_entries [] (_ ∷ _) eq = absurd (omega only eq)
+length-encode_entries (_ ∷ _) [] eq = absurd (omega only eq)
+length-encode_entries (k ∷ ks) (v ∷ vs) eq =
+    let ih = length-encode_entries ks vs (omega only eq) in
+    let l1 = length-le 8 k in
+    let l2 = length-le 8 v in
+    omega only (length-append (le64 k) (le64 v ++ encode_entries ks vs),
+      length-append (le64 v) (encode_entries ks vs), l1, l2, ih)
+
+pub verify_encode_run_checksum : (ks vs : List ℕ)
+    → length ks ≡ length vs
+    → verify_run_checksum_spec (encode_run_spec ks vs) ≡ true
+verify_encode_run_checksum ks vs len_eq =
+    let body = encode_run_body ks vs in
+    let body_bytes : AreBytes body =
+      are_bytes_append (le32 RUN_MAGIC) (le32 (length ks) ++ encode_entries ks vs)
+        (are_bytes_le 4 RUN_MAGIC)
+        (are_bytes_append (le32 (length ks)) (encode_entries ks vs)
+          (are_bytes_le 4 (length ks)) (are_bytes_entries ks vs)) in
+    let sum = crc32c_bytes body in
+    let sum_lt : sum < 2 ^ 32 = crc32c_bytes-lt body body_bytes in
+    let l_mag = length-le 4 RUN_MAGIC in
+    let l_cnt = length-le 4 (length ks) in
+    let l_ent = length-encode_entries ks vs len_eq in
+    let l_sum = length-le 4 sum in
+    let l_body : length body ≡ 8 + 16 * length ks =
+      omega only (length-append (le32 RUN_MAGIC) (le32 (length ks) ++ encode_entries ks vs),
+        length-append (le32 (length ks)) (encode_entries ks vs), l_mag, l_cnt, l_ent) in
+    let l_all : length (body ++ le32 sum) ≡ length body + 4 =
+      omega only (length-append body (le32 sum), l_sum) in
+    let sub_eq : length (body ++ le32 sum) - 4 ≡ length body = omega only l_all in
+    let t_body : take (length (body ++ le32 sum) - 4) (body ++ le32 sum) ≡ body =
+      ap (λ k. take k (body ++ le32 sum)) sub_eq ∙ take_left body (le32 sum) in
+    let d_tr : take 4 (drop (length (body ++ le32 sum) - 4) (body ++ le32 sum)) ≡ le32 sum =
+      ap (λ k. take 4 (drop k (body ++ le32 sum))) sub_eq
+      ∙ ap (take 4) (drop_left body (le32 sum))
+      ∙ take_of_length-le (le32 sum) {i = 4} (omega only l_sum) in
+    let tr_eq : of_le32 (take 4 (drop (length (body ++ le32 sum) - 4) (body ++ le32 sum))) ≡ sum =
+      ap of_le32 d_tr ∙ of_le-le 4 sum sum_lt in
+    let assoc1 : body ++ le32 sum ≡ le32 RUN_MAGIC ++ (le32 (length ks) ++ encode_entries ks vs ++ le32 sum) =
+      grind only append_assoc in
+    let t_mag : take 4 (body ++ le32 sum) ≡ le32 RUN_MAGIC =
+      ap (take 4) assoc1
+      ∙ ap (λ k. take k (le32 RUN_MAGIC ++ (le32 (length ks) ++ encode_entries ks vs ++ le32 sum))) (sym l_mag)
+      ∙ take_left (le32 RUN_MAGIC) (le32 (length ks) ++ encode_entries ks vs ++ le32 sum) in
+    let mag_eq : of_le32 (take 4 (body ++ le32 sum)) ≡ RUN_MAGIC =
+      ap of_le32 t_mag ∙ of_le-le 4 RUN_MAGIC (omega only) in
+    grind_qf (l_all, l_body, t_body, tr_eq, mag_eq)
+
+-- ---- Encode entries append
+
+pub encode_entries-append : (k1 v1 k2 v2 : List ℕ)
+    → length k1 ≡ length v1
+    → encode_entries (k1 ++ k2) (v1 ++ v2) ≡ encode_entries k1 v1 ++ encode_entries k2 v2
+encode_entries-append [] [] _ _ _ = refl
+encode_entries-append [] (_ ∷ _) _ _ eq = absurd (omega only eq)
+encode_entries-append (_ ∷ _) [] _ _ eq = absurd (omega only eq)
+encode_entries-append (k ∷ ks) (v ∷ vs) k2 v2 eq =
+    let ih = encode_entries-append ks vs k2 v2 (omega only eq) in
+    grind only (ih, append_assoc)
+
+-- ---- SortedKeys & merge theorems
+
+pub sorted_tail : (x : ℕ) (xs : List ℕ) → SortedKeys (x ∷ xs) → SortedKeys xs
+sorted_tail _ [] _ = tt
+sorted_tail _ (_ ∷ _) (_, rest) = rest
+
+pub all_gt_mono : (ws : List ℕ) (p q : ℕ) → p < q → AllGt q ws → AllGt p ws
+all_gt_mono [] _ _ _ _ = tt
+all_gt_mono (_ ∷ ws) p q pq (qw, rest) = (omega only (pq, qw), all_gt_mono ws p q pq rest)
+
+pub all_gt_of_sorted : (a : ℕ) (ys : List ℕ) → SortedKeys (a ∷ ys) → AllGt a ys
+all_gt_of_sorted _ [] _ = tt
+all_gt_of_sorted a (y ∷ ys) (lt, rest) =
+    (lt, all_gt_mono ys a y lt (all_gt_of_sorted y ys rest))
+
+pub cons_sorted : (x : ℕ) (xs : List ℕ) → AllGt x xs → SortedKeys xs → SortedKeys (x ∷ xs)
+cons_sorted _ [] _ _ = tt
+cons_sorted _ (_ ∷ _) (gt, _) s = (gt, s)
+
+pub merge_keys_fuel-ext : (f1 f2 : ℕ) (os ns : List ℕ)
+    → length os + length ns ≤ f1
+    → length os + length ns ≤ f2
+    → merge_keys_fuel f1 os ns ≡ merge_keys_fuel f2 os ns
+merge_keys_fuel-ext zero zero _ _ _ _ = refl
+merge_keys_fuel-ext zero (suc _) [] [] _ _ = refl
+merge_keys_fuel-ext (suc _) zero [] [] _ _ = refl
+merge_keys_fuel-ext zero _ (_ ∷ _) _ h _ = absurd (omega only h)
+merge_keys_fuel-ext zero _ [] (_ ∷ _) h _ = absurd (omega only h)
+merge_keys_fuel-ext _ zero (_ ∷ _) _ _ h = absurd (omega only h)
+merge_keys_fuel-ext _ zero [] (_ ∷ _) _ h = absurd (omega only h)
+merge_keys_fuel-ext (suc _) (suc _) [] _ _ _ = refl
+merge_keys_fuel-ext (suc _) (suc _) (_ ∷ _) [] _ _ = refl
+merge_keys_fuel-ext (suc f1) (suc f2) (o ∷ os) (n ∷ ns) h1 h2 =
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦
+          let ih = merge_keys_fuel-ext f1 f2 os (n ∷ ns) (omega only h1) (omega only h2) in
+          grind_qf (on, ih)
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦
+              let ih = merge_keys_fuel-ext f1 f2 (o ∷ os) ns (omega only h1) (omega only h2) in
+              grind_qf (n_lt_o, ih)
+          | inr eq ↦
+              let ih = merge_keys_fuel-ext f1 f2 os ns (omega only h1) (omega only h2) in
+              grind_qf (eq, ih)
+        ]
+    ]
+
+pub merge_vals_fuel-ext : (f1 f2 : ℕ) (ok ov nk nv : List ℕ)
+    → length ok ≡ length ov → length nk ≡ length nv
+    → length ok + length nk ≤ f1 → length ok + length nk ≤ f2
+    → merge_vals_fuel f1 ok ov nk nv ≡ merge_vals_fuel f2 ok ov nk nv
+merge_vals_fuel-ext zero zero _ _ _ _ _ _ _ _ = refl
+merge_vals_fuel-ext zero _ (_ ∷ _) _ _ _ _ _ h _ = absurd (omega only h)
+merge_vals_fuel-ext zero _ [] _ (_ ∷ _) _ _ _ h _ = absurd (omega only h)
+merge_vals_fuel-ext _ zero (_ ∷ _) _ _ _ _ _ _ h = absurd (omega only h)
+merge_vals_fuel-ext _ zero [] _ (_ ∷ _) _ _ _ _ h = absurd (omega only h)
+merge_vals_fuel-ext zero (suc _) [] _ [] [] _ _ _ _ = refl
+merge_vals_fuel-ext zero (suc _) [] _ [] (_ ∷ _) _ ln _ _ = absurd (omega only ln)
+merge_vals_fuel-ext (suc _) zero [] _ [] [] _ _ _ _ = refl
+merge_vals_fuel-ext (suc _) zero [] _ [] (_ ∷ _) _ ln _ _ = absurd (omega only ln)
+merge_vals_fuel-ext (suc _) (suc _) [] _ _ _ _ _ _ _ = refl
+merge_vals_fuel-ext (suc _) (suc _) (_ ∷ _) [] _ _ lo _ _ _ = absurd (omega only lo)
+merge_vals_fuel-ext (suc _) (suc _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ _ = refl
+merge_vals_fuel-ext (suc _) (suc _) (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ ln _ _ = absurd (omega only ln)
+merge_vals_fuel-ext (suc f1) (suc f2) (o ∷ os) (ov ∷ ovs) (n ∷ ns) (nv ∷ nvs) lo ln h1 h2 =
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦
+          grind_qf (on, merge_vals_fuel-ext f1 f2 os ovs (n ∷ ns) (nv ∷ nvs) (omega only lo) ln (omega only h1) (omega only h2))
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦
+              grind_qf (n_lt_o, merge_vals_fuel-ext f1 f2 (o ∷ os) (ov ∷ ovs) ns nvs lo (omega only ln) (omega only h1) (omega only h2))
+          | inr eq ↦
+              grind_qf (eq, merge_vals_fuel-ext f1 f2 os ovs ns nvs (omega only lo) (omega only ln) (omega only h1) (omega only h2))
+        ]
+    ]
+
+pub all_gt_merge_keys : (fuel : ℕ) (b : ℕ) (os ns : List ℕ)
+    → AllGt b os → AllGt b ns → AllGt b (merge_keys_fuel fuel os ns)
+all_gt_merge_keys zero _ _ _ _ _ = tt
+all_gt_merge_keys (suc _) _ [] _ _ gn = gn
+all_gt_merge_keys (suc _) _ (_ ∷ _) [] go _ = go
+all_gt_merge_keys (suc fuel) b (o ∷ os) (n ∷ ns) (bo, gos) (bn, gns) =
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦ grind_qf (on, bo, all_gt_merge_keys fuel b os (n ∷ ns) gos (bn, gns))
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦ grind_qf (n_lt_o, bn, all_gt_merge_keys fuel b (o ∷ os) ns (bo, gos) gns)
+          | inr eq ↦ grind_qf (eq, bn, all_gt_merge_keys fuel b os ns gos gns)
+        ]
+    ]
+
+pub sorted_merge_keys_fuel : (fuel : ℕ) (os ns : List ℕ)
+    → SortedKeys os → SortedKeys ns → SortedKeys (merge_keys_fuel fuel os ns)
+sorted_merge_keys_fuel zero _ _ _ _ = tt
+sorted_merge_keys_fuel (suc _) [] _ _ sn = sn
+sorted_merge_keys_fuel (suc _) (_ ∷ _) [] so _ = so
+sorted_merge_keys_fuel (suc fuel) (o ∷ os) (n ∷ ns) so sn =
+    let go = all_gt_of_sorted o os so in
+    let gn = all_gt_of_sorted n ns sn in
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦
+          let ih = sorted_merge_keys_fuel fuel os (n ∷ ns) (sorted_tail o os so) sn in
+          let ag = all_gt_merge_keys fuel o os (n ∷ ns) go (on, all_gt_mono ns o n on gn) in
+          let eq_step : merge_keys_fuel (suc fuel) (o ∷ os) (n ∷ ns) ≡ o ∷ merge_keys_fuel fuel os (n ∷ ns) = grind_qf on in
+          subst SortedKeys (sym eq_step)
+            (cons_sorted o (merge_keys_fuel fuel os (n ∷ ns)) ag ih)
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦
+              let ih = sorted_merge_keys_fuel fuel (o ∷ os) ns so (sorted_tail n ns sn) in
+              let ag = all_gt_merge_keys fuel n (o ∷ os) ns (n_lt_o, all_gt_mono os n o n_lt_o go) gn in
+              let eq_step : merge_keys_fuel (suc fuel) (o ∷ os) (n ∷ ns) ≡ n ∷ merge_keys_fuel fuel (o ∷ os) ns = grind_qf n_lt_o in
+              subst SortedKeys (sym eq_step)
+                (cons_sorted n (merge_keys_fuel fuel (o ∷ os) ns) ag ih)
+          | inr eq ↦
+              let ih = sorted_merge_keys_fuel fuel os ns (sorted_tail o os so) (sorted_tail n ns sn) in
+              let ag = all_gt_merge_keys fuel n os ns (subst (λ x. AllGt x os) eq go) gn in
+              let eq_step : merge_keys_fuel (suc fuel) (o ∷ os) (n ∷ ns) ≡ n ∷ merge_keys_fuel fuel os ns = grind_qf eq in
+              subst SortedKeys (sym eq_step)
+                (cons_sorted n (merge_keys_fuel fuel os ns) ag ih)
+        ]
+    ]
+
+pub merge_preserves_sorted : (os ns : List ℕ)
+    → SortedKeys os → SortedKeys ns → SortedKeys (merge_keys os ns)
+merge_preserves_sorted os ns so sn = sorted_merge_keys_fuel (length os + length ns) os ns so sn
+
+pub length_merge_fuel : (fuel : ℕ) (ok ov nk nv : List ℕ)
+    → length ok ≡ length ov → length nk ≡ length nv
+    → length (merge_keys_fuel fuel ok nk) ≡ length (merge_vals_fuel fuel ok ov nk nv)
+length_merge_fuel zero _ _ _ _ _ _ = refl
+length_merge_fuel (suc _) [] _ _ _ _ ln = ln
+length_merge_fuel (suc _) (_ ∷ _) [] _ _ lo _ = absurd (omega only lo)
+length_merge_fuel (suc _) (_ ∷ _) (_ ∷ _) [] _ lo _ = lo
+length_merge_fuel (suc _) (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ ln = absurd (omega only ln)
+length_merge_fuel (suc fuel) (o ∷ os) (ov ∷ ovs) (n ∷ ns) (nv ∷ nvs) lo ln =
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦ grind_qf (on, length_merge_fuel fuel os ovs (n ∷ ns) (nv ∷ nvs) (omega only lo) ln)
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦ grind_qf (n_lt_o, length_merge_fuel fuel (o ∷ os) (ov ∷ ovs) ns nvs lo (omega only ln))
+          | inr eq ↦ grind_qf (eq, length_merge_fuel fuel os ovs ns nvs (omega only lo) (omega only ln))
+        ]
+    ]
+
+pub lookup_none_of_all_gt : (ks vs : List ℕ) (target b : ℕ)
+    → target < b → AllGt b ks → lookup_spec ks vs target ≡ None
+lookup_none_of_all_gt [] _ _ _ _ _ = refl
+lookup_none_of_all_gt (_ ∷ _) [] _ _ _ _ = refl
+lookup_none_of_all_gt (k ∷ ks) (_ ∷ vs) target b tb (bk, rest) =
+    let ne : eqb k target ≡ false = grind_qf (tb, bk) in
+    grind_qf (ne, lookup_none_of_all_gt ks vs target b tb rest)
+
+pub merge_preserves_latest_fuel : (fuel : ℕ) (ok ov nk nv : List ℕ) (target : ℕ)
+    → SortedKeys ok → length ok ≡ length ov
+    → SortedKeys nk → length nk ≡ length nv
+    → length ok + length nk ≤ fuel
+    → lookup_spec (merge_keys_fuel fuel ok nk) (merge_vals_fuel fuel ok ov nk nv) target
+      ≡ lookup_latest ok ov nk nv target
+merge_preserves_latest_fuel zero [] [] [] [] _ _ _ _ _ _ = refl
+merge_preserves_latest_fuel zero (_ ∷ _) _ _ _ _ _ _ _ _ h = absurd (omega only h)
+merge_preserves_latest_fuel zero [] _ (_ ∷ _) _ _ _ _ _ _ h = absurd (omega only h)
+merge_preserves_latest_fuel zero [] (_ ∷ _) [] _ _ _ lo _ _ _ = absurd (omega only lo)
+merge_preserves_latest_fuel zero [] [] [] (_ ∷ _) _ _ _ _ ln _ = absurd (omega only ln)
+merge_preserves_latest_fuel (suc _) [] _ nk nv target _ _ _ _ _ =
+    elim (lookup_spec nk nv target) as (λ r. r ≡ elim r [ None ↦ None | Some v ↦ Some v ]) [ None ↦ refl | Some _ ↦ refl ]
+merge_preserves_latest_fuel (suc _) (_ ∷ _) [] _ _ _ _ lo _ _ _ = absurd (omega only lo)
+merge_preserves_latest_fuel (suc _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ _ _ _ = refl
+merge_preserves_latest_fuel (suc _) (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ ln _ = absurd (omega only ln)
+merge_preserves_latest_fuel (suc fuel) (o ∷ os) (ov ∷ ovs) (n ∷ ns) (nv ∷ nvs) target so lo sn ln h =
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦
+          let ih = merge_preserves_latest_fuel fuel os ovs (n ∷ ns) (nv ∷ nvs) target (sorted_tail o os so) (omega only lo) sn ln (omega only h) in
+          let ct : (o ≡ target) ⊎ (o ≢ target) = omega in
+          elim ct [
+            | inl ot ↦
+                let gn = all_gt_of_sorted n ns sn in
+                let none_ns : lookup_spec ns nvs target ≡ None =
+                  lookup_none_of_all_gt ns nvs target n (omega only (ot, on)) gn in
+                let ne_n : eqb n target ≡ false = grind_qf (ot, on) in
+                grind_qf (on, ot, ne_n, none_ns)
+            | inr ne ↦ grind_qf (on, ne, ih)
+          ]
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦
+              let ih = merge_preserves_latest_fuel fuel (o ∷ os) (ov ∷ ovs) ns nvs target so lo (sorted_tail n ns sn) (omega only ln) (omega only h) in
+              grind_qf (n_lt_o, ih)
+          | inr eq ↦
+              let ih = merge_preserves_latest_fuel fuel os ovs ns nvs target (sorted_tail o os so) (omega only lo) (sorted_tail n ns sn) (omega only ln) (omega only h) in
+              grind_qf (eq, ih)
+        ]
+    ]
+
+pub merge_preserves_latest : (ok ov nk nv : List ℕ) (target : ℕ)
+    → SortedKeys ok → length ok ≡ length ov
+    → SortedKeys nk → length nk ≡ length nv
+    → lookup_spec (merge_keys ok nk) (merge_vals ok ov nk nv) target
+      ≡ lookup_latest ok ov nk nv target
+merge_preserves_latest ok ov nk nv target so lo sn ln =
+    merge_preserves_latest_fuel (length ok + length nk) ok ov nk nv target so lo sn ln (omega only)
+
+-- ---- Crate goal proofs
+
+sorted_take_snoc : (xs : List ℕ) (m a b : ℕ)
+    → SortedKeys (take (suc m) xs)
+    → get_elem? xs m ≡ Some a
+    → a < b
+    → SortedKeys (take (suc m) xs ++ [ b ])
+sorted_take_snoc [] _ _ _ _ eq _ = absurd (grind only eq)
+sorted_take_snoc (x ∷ []) zero a b _ eq ab =
+    let xa : x ≡ a = grind only eq in
+    (omega only (xa, ab), tt)
+sorted_take_snoc (_ ∷ []) (suc _) _ _ _ eq _ = absurd (grind only eq)
+sorted_take_snoc (x ∷ _ ∷ _) zero a b _ eq ab =
+    let xa : x ≡ a = grind only eq in
+    (omega only (xa, ab), tt)
+sorted_take_snoc (x ∷ y ∷ ys) (suc m) a b (xy, rest) eq ab =
+    (xy, sorted_take_snoc (y ∷ ys) m a b rest eq ab)
+
+is_sorted_bool_take_snoc : (xs : List ℕ) (m a b : ℕ)
+    → is_sorted_bool (take (suc m) xs) ≡ true
+    → get_elem? xs m ≡ Some a
+    → a < b
+    → is_sorted_bool (take (suc m) xs ++ [ b ]) ≡ true
+is_sorted_bool_take_snoc [] _ _ _ _ eq _ = absurd (grind only eq)
+is_sorted_bool_take_snoc (x ∷ []) zero a b _ eq ab =
+    let xa : x ≡ a = grind only eq in
+    grind_qf (xa, ab)
+is_sorted_bool_take_snoc (_ ∷ []) (suc _) _ _ _ eq _ = absurd (grind only eq)
+is_sorted_bool_take_snoc (x ∷ _ ∷ _) zero a b _ eq ab =
+    let xa : x ≡ a = grind only eq in
+    grind_qf (xa, ab)
+is_sorted_bool_take_snoc (x ∷ y ∷ ys) (suc m) a b ok eq ab =
+    let ih = is_sorted_bool_take_snoc (y ∷ ys) m a b (grind_qf ok) eq ab in
+    grind_qf (ok, ih)
+
+pub is_sorted_keys-returns-then-n-le1 {𝓁} : is_sorted_keys-returns-then-n-le1-goal {𝓁}
+is_sorted_keys-returns-then-n-le1 known =
+    let le1 : length known.args.keys.now ≤ 1 = omega only (known.len-n.ensures.value, known.if-n-le1.is) in
+    let go : (xs : List ℕ) → length xs ≤ 1 → is_sorted_bool xs ≡ true =
+      λ xs. elim xs as (λ ys. length ys ≤ 1 → is_sorted_bool ys ≡ true) [
+        | [] ↦ λ _. refl
+        | _ ∷ [] ↦ λ _. refl
+        | _ ∷ _ ∷ _ ↦ λ h. absurd (omega only h)
+      ] in
+    sym (go known.args.keys.now le1)
+
+pub is_sorted_keys-returns-then-n-le1-clause-ok {𝓁} : is_sorted_keys-returns-then-n-le1-clause-ok-goal {𝓁}
+is_sorted_keys-returns-then-n-le1-clause-ok known _ =
+    let le1 : length known.args.keys.now ≤ 1 = omega only (known.len-n.ensures.value, known.if-n-le1.is) in
+    let go : (xs : List ℕ) → length xs ≤ 1 → SortedKeys xs =
+      λ xs. elim xs as (λ ys. length ys ≤ 1 → SortedKeys ys) [
+        | [] ↦ λ _. tt
+        | _ ∷ [] ↦ λ _. tt
+        | _ ∷ _ ∷ _ ↦ λ h. absurd (omega only h)
+      ] in
+    go known.args.keys.now le1
+
+pub is_sorted_keys-chk-init {𝓁} : is_sorted_keys-chk-init-goal {𝓁}
+is_sorted_keys-chk-init known =
+    let gt1 : 1 < length known.args.keys.now = omega only (known.len-n.ensures.value, known.if-n-le1.is) in
+    let b1 : is_sorted_bool (take 1 known.args.keys.now) ≡ true =
+      let go : (xs : List ℕ) → is_sorted_bool (take 1 xs) ≡ true =
+        λ xs. elim xs as (λ ys. is_sorted_bool (take 1 ys) ≡ true) [ [] ↦ refl | _ ∷ _ ↦ refl ] in
+      go known.args.keys.now in
+    let s1 : SortedKeys (take 1 known.args.keys.now) =
+      let go : (xs : List ℕ) → SortedKeys (take 1 xs) =
+        λ xs. elim xs as (λ ys. SortedKeys (take 1 ys)) [ [] ↦ tt | _ ∷ _ ↦ tt ] in
+      go known.args.keys.now in
+    (omega only (known.len-n.ensures.value, gt1), known.len-n.ensures.value, b1, s1)
+
+pub is_sorted_keys-chk-preserved {𝓁} : is_sorted_keys-chk-preserved-goal {𝓁}
+is_sorted_keys-chk-preserved known =
+    let ih = known.chk.invariant in
+    let ks = known.args.keys.now in
+    let i = known.chk.i in
+    let a = known.element-keys.value in
+    let b = known.element-keys-2.value in
+    let lt : a < b = omega only known.if-keys-keys.is in
+    let next_eq : suc known.i.result ≡ suc i + 1 = omega only known.i.is in
+    let si_eq : suc i ≡ i + 1 = omega only in
+    let step : take (suc known.i.result) ks ≡ take (suc i) ks ++ [ b ] =
+      ap (λ n. take n ks) next_eq ∙ take_next ks (suc i) (ap (λ n. get_elem? ks n) si_eq ∙ known.element-keys-2.is) in
+    (omega only (known.chk-test.is, known.i.is), ih.1,
+      ap is_sorted_bool step ∙ is_sorted_bool_take_snoc ks i a b ih.2 known.element-keys.is lt,
+      subst SortedKeys (sym step) (sorted_take_snoc ks i a b ih.3 known.element-keys.is lt))
+
+not_sorted_at : (xs : List ℕ) (m a b : ℕ)
+    → get_elem? xs m ≡ Some a → get_elem? xs (suc m) ≡ Some b → b ≤ a → is_sorted_bool xs ≡ false
+not_sorted_at [] _ _ _ eq _ _ = absurd (grind only eq)
+not_sorted_at (_ ∷ []) _ _ _ _ eq _ = absurd (grind only eq)
+not_sorted_at (x ∷ y ∷ _) zero a b e1 e2 ba =
+    let xa : x ≡ a = grind only e1 in
+    let yb : y ≡ b = grind only e2 in
+    grind_qf (xa, yb, ba)
+not_sorted_at (_ ∷ y ∷ ys) (suc k) a b e1 e2 ba =
+    let ih_s = not_sorted_at (y ∷ ys) k a b e1 e2 ba in
+    grind_qf ih_s
+
+pub is_sorted_keys-returns-then-keys-keys {𝓁} : is_sorted_keys-returns-then-keys-keys-goal {𝓁}
+is_sorted_keys-returns-then-keys-keys known =
+    let ih = known.chk.invariant in
+    let ks = known.args.keys.now in
+    let i = known.chk.i in
+    let a = known.element-keys.value in
+    let b = known.element-keys-2.value in
+    let ge : b ≤ a = omega only known.if-keys-keys.is in
+    let si_eq : suc i ≡ i + 1 = omega only in
+    sym (not_sorted_at ks i a b known.element-keys.is (ap (λ n. get_elem? ks n) si_eq ∙ known.element-keys-2.is) ge)
+
+pub is_sorted_keys-returns {𝓁} : is_sorted_keys-returns-goal {𝓁}
+is_sorted_keys-returns known =
+    let ih = known.chk.invariant in
+    let end_eq : suc known.chk.i ≡ length known.args.keys.now = omega only (known.chk-test.is, ih.0, ih.1) in
+    sym (ap is_sorted_bool (sym (ap (λ n. take n known.args.keys.now) end_eq ∙ take-length known.args.keys.now)) ∙ ih.2)
+
+pub is_sorted_keys-returns-clause-ok {𝓁} : is_sorted_keys-returns-clause-ok-goal {𝓁}
+is_sorted_keys-returns-clause-ok known _ =
+    let ih = known.chk.invariant in
+    let end_eq : suc known.chk.i ≡ length known.args.keys.now = omega only (known.chk-test.is, ih.0, ih.1) in
+    subst SortedKeys (ap (λ n. take n known.args.keys.now) end_eq ∙ take-length known.args.keys.now) ih.3
+
+pub run_encode-enc-preserved {𝓁} : run_encode-enc-preserved-goal {𝓁}
+unfolding native.List.replicate
+run_encode-enc-preserved known =
+    let ih = known.enc.invariant in
+    let ks = known.args.keys.now in
+    let vs = known.args.vals.now in
+    let i = known.enc.i in
+    let k = known.element-keys.value in
+    let v = known.element-vals.value in
+    let tk_len : length (take i ks) ≡ length (take i vs) =
+      length-take i ks ∙ ap (λ m. min i m) known.requires.1 ∙ sym (length-take i vs) in
+    let tk_step : take known.i.result ks ≡ take i ks ++ [ k ] =
+      ap (λ m. take m ks) known.i.is ∙ take_next ks i known.element-keys.is in
+    let tv_step : take known.i.result vs ≡ take i vs ++ [ v ] =
+      ap (λ m. take m vs) known.i.is ∙ take_next vs i known.element-vals.is in
+    let e_step : encode_entries (take known.i.result ks) (take known.i.result vs)
+               ≡ encode_entries (take i ks) (take i vs) ++ (le64 k ++ le64 v) =
+      ap₂ encode_entries tk_step tv_step
+      ∙ encode_entries-append (take i ks) (take i vs) [ k ] [ v ] tk_len
+      ∙ ap (λ t. encode_entries (take i ks) (take i vs) ++ t)
+          (ap (λ x. le64 k ++ le64 v ++ x) refl ∙ ap (λ x. le64 k ++ x) (append-nil (le64 v))) in
+    (omega only (known.enc-test.is, known.i.is), ih.1,
+      grind (known.extend_from_bytes.ensures.value, known.encode_u64.ensures.value,
+        known.encode_u64-2.ensures.value, ih.2, e_step, append_assoc))
+
+pub run_encode-returns {𝓁} : run_encode-returns-goal {𝓁}
+run_encode-returns known =
+    let ih = known.enc.invariant in
+    let i_eq : known.enc.i ≡ length known.args.keys.now = omega only (known.enc-test.is, ih.0, ih.1) in
+    let body_eq : known.enc.out ≡ encode_run_body known.args.keys.now known.args.vals.now =
+      ih.2
+      ∙ ap₂ (λ n m. le32 RUN_MAGIC ++ le32 n ++ encode_entries (take m known.args.keys.now) (take m known.args.vals.now)) ih.1 i_eq
+      ∙ ap₂ (λ a b. le32 RUN_MAGIC ++ le32 (length known.args.keys.now) ++ encode_entries a b)
+          (take-length known.args.keys.now)
+          (ap (λ m. take m known.args.vals.now) known.requires.1 ∙ take-length known.args.vals.now) in
+    grind (known.extend_from_bytes-3.ensures.value, known.encode_u32-3.ensures.value,
+      known.crc32c-sum.ensures.value, known.as_slice.ensures.value, body_eq)
+
+pub run_decode-dec-preserved {𝓁} : run_decode-dec-preserved-goal {𝓁}
+run_decode-dec-preserved known =
+    let ih = known.dec.invariant in
+    let i = known.dec.i in
+    let count = known.count.result in
+    let rem = count - known.i.result in
+    let rem_eq : count - i ≡ suc rem = omega only (known.dec-test.is, known.i.is, ih.0) in
+    let off = i * 16 in
+    let bs = drop off known.split_at-after_hdr.result.1.now in
+    let k_eq : known.decode_u64-k.result ≡ of_le64 (take 8 bs) =
+      known.decode_u64-k.ensures.value.0 ∙ ap (λ o. of_le64 (take 8 (drop o known.split_at-after_hdr.result.1.now))) known.off.is in
+    let v_eq : known.decode_u64-v.result ≡ of_le64 (take 8 (drop 8 bs)) =
+      known.decode_u64-v.ensures.value.0
+      ∙ ap (λ o. of_le64 (take 8 (drop (o + 8) known.split_at-after_hdr.result.1.now))) known.off.is
+      ∙ ap (λ d. of_le64 (take 8 d)) (sym (drop-drop 8 off known.split_at-after_hdr.result.1.now)) in
+    let next_d : drop 16 bs ≡ drop (known.i.result * 16) known.split_at-after_hdr.result.1.now =
+      drop-drop 16 off known.split_at-after_hdr.result.1.now ∙ ap (λ o. drop o known.split_at-after_hdr.result.1.now) (omega only known.i.is) in
+    let step_eq : decode_entries (count - i) bs
+                ≡ (known.decode_u64-k.result ∷ (decode_entries rem (drop (known.i.result * 16) known.split_at-after_hdr.result.1.now)).0,
+                   known.decode_u64-v.result ∷ (decode_entries rem (drop (known.i.result * 16) known.split_at-after_hdr.result.1.now)).1) =
+      ap (λ c. decode_entries c bs) rem_eq
+      ∙ grind_qf (sym k_eq, sym v_eq, next_d) in
+    (omega only (known.dec-test.is, known.i.is),
+      ih.1 ∙ ap (λ rest. (known.dec.keys ++ rest.0, known.dec.vals ++ rest.1)) step_eq
+      ∙ grind (known.push.ensures.value, known.push-2.ensures.value, append_assoc),
+      omega only (ap length known.push.ensures.value, length-append known.dec.keys [ known.decode_u64-k.result ], ih.2, known.i.is),
+      omega only (ap length known.push-2.ensures.value, length-append known.dec.vals [ known.decode_u64-v.result ], ih.3, known.i.is))
+
+pub run_decode-returns-clause-none_case {𝓁} : run_decode-returns-clause-none_case-goal {𝓁}
+run_decode-returns-clause-none_case known eq_none = absurd (grind only eq_none)
+
+pub run_decode-returns-clause-some_case {𝓁} : run_decode-returns-clause-some_case-goal {𝓁}
+run_decode-returns-clause-some_case known rd eq_some =
+    let ih = known.dec.invariant in
+    let i_eq : known.dec.i ≡ known.count.result = omega only (known.dec-test.is, ih.0) in
+    let dec_eq : decode_entries known.count.result known.split_at-after_hdr.result.1.now ≡ (known.dec.keys, known.dec.vals) =
+      ih.1 ∙ ap (λ c. let r = decode_entries (known.count.result - c) (drop (c * 16) known.split_at-after_hdr.result.1.now) in (known.dec.keys ++ r.0, known.dec.vals ++ r.1)) i_eq
+      ∙ grind (append-nil) in
+    let rd_eq : rd ≡ (known.dec.keys, known.dec.vals) = sym (grind only eq_some) in
+    let sorted_ok : SortedKeys known.dec.keys =
+      subst SortedKeys known.as_slice.ensures.value (known.is_sorted_keys.ensures.ok known.if-not-is_sorted_keys.is) in
+    let len_ok : length known.dec.keys ≡ length known.dec.vals = ih.2 ∙ sym ih.3 in
+    subst (λ p. SortedKeys p.0 × (length p.0 ≡ length p.1) × (decode_run_spec known.args.bytes.now ≡ Some p))
+      (sym rd_eq)
+      (sorted_ok, len_ok,
+        let sorted_true : is_sorted_bool known.dec.keys ≡ true =
+          sym (ap is_sorted_bool known.as_slice.ensures.value) ∙ sym known.is_sorted_keys.ensures.value ∙ known.if-not-is_sorted_keys.is in
+        let exp_eq : 12 + 16 * known.count.result ≡ length known.args.bytes.now =
+          grind (known.if-expected-len.is, known.in_ok-expected.is, known.in_ok-checked_mul.is,
+            known.checked_add-expected.ensures.value, known.checked_mul.ensures.value, known.len.ensures.value) in
+        let count_eq : known.count.result ≡ of_le32 (take 4 (drop 4 known.args.bytes.now)) =
+          known.count.is ∙ known.decode_u32.ensures.value.0 in
+        let ver_eq : verify_run_checksum_spec known.args.bytes.now ≡ true =
+          sym known.run_verify_checksum.ensures.value ∙ known.if-not-run_verify_checksum.is in
+        let dec_eq' : decode_entries known.count.result (drop 8 known.args.bytes.now) ≡ (known.dec.keys, known.dec.vals) =
+          ap (decode_entries known.count.result) (sym known.split_at-after_hdr.ensures.rest) ∙ dec_eq in
+        grind_qf (ver_eq, count_eq, exp_eq, dec_eq', sorted_true))
+
+merge_keys_nil_l : (xs : List ℕ) → merge_keys [] xs ≡ xs
+merge_keys_nil_l [] = refl
+merge_keys_nil_l (x ∷ xs) =
+    let f_eq : 0 + suc (length xs) ≡ suc (length xs) = omega only in
+    ap (λ f. merge_keys_fuel f [] (x ∷ xs)) f_eq
+
+merge_keys_nil_r : (xs : List ℕ) → merge_keys xs [] ≡ xs
+merge_keys_nil_r [] = refl
+merge_keys_nil_r (x ∷ xs) =
+    let f_eq : suc (length xs) + 0 ≡ suc (length xs) = omega only in
+    ap (λ f. merge_keys_fuel f (x ∷ xs) []) f_eq
+
+merge_vals_nil_l : (nk nv : List ℕ) → length nk ≡ length nv → merge_vals [] [] nk nv ≡ nv
+merge_vals_nil_l [] [] _ = refl
+merge_vals_nil_l [] (_ ∷ _) eq = absurd (omega only eq)
+merge_vals_nil_l (_ ∷ _) [] eq = absurd (omega only eq)
+merge_vals_nil_l (k ∷ ks) (v ∷ vs) _ =
+    let f_eq : 0 + suc (length ks) ≡ suc (length ks) = omega only in
+    ap (λ f. merge_vals_fuel f [] [] (k ∷ ks) (v ∷ vs)) f_eq
+
+merge_vals_nil_r : (ok ov : List ℕ) → length ok ≡ length ov → merge_vals ok ov [] [] ≡ ov
+merge_vals_nil_r [] [] _ = refl
+merge_vals_nil_r [] (_ ∷ _) eq = absurd (omega only eq)
+merge_vals_nil_r (_ ∷ _) [] eq = absurd (omega only eq)
+merge_vals_nil_r (k ∷ ks) (v ∷ vs) _ =
+    let f_eq : suc (length ks) + 0 ≡ suc (length ks) = omega only in
+    ap (λ f. merge_vals_fuel f (k ∷ ks) (v ∷ vs) [] []) f_eq
+
+pub merge_runs-merge-preserved {𝓁} : merge_runs-merge-preserved-goal {𝓁}
+merge_runs-merge-preserved known =
+    let ih = known.merge.invariant in
+    let ok_s = known.args.older_k.now in
+    let ov_s = known.args.older_v.now in
+    let nk_s = known.args.newer_k.now in
+    let nv_s = known.args.newer_v.now in
+    let i = known.merge.i in
+    let j = known.merge.j in
+    let f_cur = length (drop i ok_s) + length (drop j nk_s) in
+    let mk_step_l : (o : ℕ) (n : ℕ) → get_elem? ok_s i ≡ Some o → get_elem? nk_s j ≡ Some n → o < n
+                  → merge_keys (drop i ok_s) (drop j nk_s) ≡ o ∷ merge_keys (drop (i + 1) ok_s) (drop j nk_s) =
+      λ o n ho hn lt.
+        let do_eq = drop_next ok_s i ho in
+        let dn_eq = drop_next nk_s j hn in
+        let fl : length (o ∷ drop (i + 1) ok_s) + length (n ∷ drop (j + 1) nk_s) ≡ suc (length (drop (i + 1) ok_s) + length (n ∷ drop (j + 1) nk_s)) = omega only in
+        ap₂ (λ a b. merge_keys_fuel (length a + length b) a b) do_eq dn_eq
+        ∙ ap (λ f. merge_keys_fuel f (o ∷ drop (i + 1) ok_s) (n ∷ drop (j + 1) nk_s)) fl
+        ∙ grind_qf lt
+        ∙ ap (λ ys. o ∷ merge_keys (drop (i + 1) ok_s) ys) (sym dn_eq) in
+    let mk_step_r : (o : ℕ) (n : ℕ) → get_elem? ok_s i ≡ Some o → get_elem? nk_s j ≡ Some n → n < o
+                  → merge_keys (drop i ok_s) (drop j nk_s) ≡ n ∷ merge_keys (drop i ok_s) (drop (j + 1) nk_s) =
+      λ o n ho hn lt.
+        let do_eq = drop_next ok_s i ho in
+        let dn_eq = drop_next nk_s j hn in
+        let fr : length (o ∷ drop (i + 1) ok_s) + length (n ∷ drop (j + 1) nk_s) ≡ suc (length (o ∷ drop (i + 1) ok_s) + length (drop (j + 1) nk_s)) = omega only in
+        ap₂ merge_keys do_eq dn_eq
+        ∙ ap (λ f. merge_keys_fuel f (o ∷ drop (i + 1) ok_s) (n ∷ drop (j + 1) nk_s)) fr
+        ∙ grind_qf lt
+        ∙ ap (λ xs. n ∷ merge_keys xs (drop (j + 1) nk_s)) (sym do_eq) in
+    let mk_step_eq : (o : ℕ) (n : ℕ) → get_elem? ok_s i ≡ Some o → get_elem? nk_s j ≡ Some n → o ≡ n
+                   → merge_keys (drop i ok_s) (drop j nk_s) ≡ n ∷ merge_keys (drop (i + 1) ok_s) (drop (j + 1) nk_s) =
+      λ o n ho hn eq.
+        let do_eq = drop_next ok_s i ho in
+        let dn_eq = drop_next nk_s j hn in
+        let f_tail = length (drop (i + 1) ok_s) + length (drop (j + 1) nk_s) in
+        let fe : length (o ∷ drop (i + 1) ok_s) + length (n ∷ drop (j + 1) nk_s) ≡ suc (suc f_tail) = omega only in
+        ap₂ merge_keys do_eq dn_eq
+        ∙ ap (λ f. merge_keys_fuel f (o ∷ drop (i + 1) ok_s) (n ∷ drop (j + 1) nk_s)) fe
+        ∙ grind_qf eq
+        ∙ ap (λ x. n ∷ x) (merge_keys_fuel-ext (suc f_tail) f_tail (drop (i + 1) ok_s) (drop (j + 1) nk_s) (omega only) (omega only)) in
+    elim known.if-i-n_old-then-j-n_new.branch [
+      | inl w ↦
+          let i_eq : i ≡ length ok_s = omega only (w.if-i-n_old-then-j-n_new.is, ih.0, ih.2) in
+          let do_nil : drop i ok_s ≡ [] = drop_of_length-le ok_s (omega only i_eq) in
+          let dov_nil : drop i ov_s ≡ [] = drop_of_length-le ov_s (omega only (i_eq, known.requires.1)) in
+          let dn_eq = drop_next nk_s j w.element-newer_k.is in
+          let dnv_eq = drop_next nv_s j w.element-newer_v.is in
+          let mk_eq : merge_keys (drop i ok_s) (drop j nk_s) ≡ w.element-newer_k.value ∷ merge_keys (drop i ok_s) (drop (j + 1) nk_s) =
+            ap₂ merge_keys do_nil dn_eq
+            ∙ merge_keys_nil_l (w.element-newer_k.value ∷ drop (j + 1) nk_s)
+            ∙ ap (λ x. w.element-newer_k.value ∷ x) (sym (ap (λ a. merge_keys a (drop (j + 1) nk_s)) do_nil ∙ merge_keys_nil_l (drop (j + 1) nk_s))) in
+          let mv_eq : merge_vals (drop i ok_s) (drop i ov_s) (drop j nk_s) (drop j nv_s) ≡ w.element-newer_v.value ∷ merge_vals (drop i ok_s) (drop i ov_s) (drop (j + 1) nk_s) (drop (j + 1) nv_s) =
+            ap₂ (λ a b. merge_vals a b (drop j nk_s) (drop j nv_s)) do_nil dov_nil
+            ∙ merge_vals_nil_l (drop j nk_s) (drop j nv_s) (omega only (length-drop j nk_s, length-drop j nv_s, known.requires.3))
+            ∙ dnv_eq
+            ∙ ap (λ x. w.element-newer_v.value ∷ x)
+                (sym (ap₂ (λ a b. merge_vals a b (drop (j + 1) nk_s) (drop (j + 1) nv_s)) do_nil dov_nil
+                  ∙ merge_vals_nil_l (drop (j + 1) nk_s) (drop (j + 1) nv_s) (omega only (length-drop (j + 1) nk_s, length-drop (j + 1) nv_s, known.requires.3)))) in
+          (omega only (w.i-is, ih.0),
+            omega only (w.j-is, w.j.is, at_bound nk_s j w.element-newer_k.is, ih.3),
+            ih.2, ih.3,
+            ap (λ iv. known.if-i-n_old-then-j-n_new.out_k ++ merge_keys (drop iv ok_s) (drop known.if-i-n_old-then-j-n_new.j nk_s)) w.i-is
+            ∙ ap₂ (λ ok jv. ok ++ merge_keys (drop i ok_s) (drop jv nk_s)) w.out_k-is (w.j-is ∙ w.j.is)
+            ∙ grind (w.push.ensures.value, ih.4, mk_eq, append_assoc),
+            ap (λ iv. known.if-i-n_old-then-j-n_new.out_v ++ merge_vals (drop iv ok_s) (drop iv ov_s) (drop known.if-i-n_old-then-j-n_new.j nk_s) (drop known.if-i-n_old-then-j-n_new.j nv_s)) w.i-is
+            ∙ ap₂ (λ ov jv. ov ++ merge_vals (drop i ok_s) (drop i ov_s) (drop jv nk_s) (drop jv nv_s)) w.out_v-is (w.j-is ∙ w.j.is)
+            ∙ grind (w.push-then-i-n_old.ensures.value, ih.5, mv_eq, append_assoc))
+      | inr w ↦
+          elim w.if-j-n_new-else-i-n_old.branch [
+            | inl wj ↦
+                let j_eq : j ≡ length nk_s = omega only (wj.if-j-n_new-else-i-n_old.is, ih.1, ih.3) in
+                let dn_nil : drop j nk_s ≡ [] = drop_of_length-le nk_s (omega only j_eq) in
+                let dnv_nil : drop j nv_s ≡ [] = drop_of_length-le nv_s (omega only (j_eq, known.requires.3)) in
+                let do_eq = drop_next ok_s i wj.element-older_k.is in
+                let dov_eq = drop_next ov_s i wj.element-older_v.is in
+                let mk_eq : merge_keys (drop i ok_s) (drop j nk_s) ≡ wj.element-older_k.value ∷ merge_keys (drop (i + 1) ok_s) (drop j nk_s) =
+                  ap₂ merge_keys do_eq dn_nil
+                  ∙ merge_keys_nil_r (wj.element-older_k.value ∷ drop (i + 1) ok_s)
+                  ∙ ap (λ x. wj.element-older_k.value ∷ x) (sym (ap (merge_keys (drop (i + 1) ok_s)) dn_nil ∙ merge_keys_nil_r (drop (i + 1) ok_s))) in
+                let mv_eq : merge_vals (drop i ok_s) (drop i ov_s) (drop j nk_s) (drop j nv_s) ≡ wj.element-older_v.value ∷ merge_vals (drop (i + 1) ok_s) (drop (i + 1) ov_s) (drop j nk_s) (drop j nv_s) =
+                  ap₂ (λ c d. merge_vals (drop i ok_s) (drop i ov_s) c d) dn_nil dnv_nil
+                  ∙ merge_vals_nil_r (drop i ok_s) (drop i ov_s) (omega only (length-drop i ok_s, length-drop i ov_s, known.requires.1))
+                  ∙ dov_eq
+                  ∙ ap (λ x. wj.element-older_v.value ∷ x)
+                      (sym (ap₂ (λ c d. merge_vals (drop (i + 1) ok_s) (drop (i + 1) ov_s) c d) dn_nil dnv_nil
+                        ∙ merge_vals_nil_r (drop (i + 1) ok_s) (drop (i + 1) ov_s) (omega only (length-drop (i + 1) ok_s, length-drop (i + 1) ov_s, known.requires.1)))) in
+                (omega only (w.i-is, wj.i-is, wj.i.is, at_bound ok_s i wj.element-older_k.is, ih.2),
+                  omega only (w.j-is, wj.j-is, ih.1), ih.2, ih.3,
+                  ap₂ (λ ok iv. ok ++ merge_keys (drop iv ok_s) (drop known.if-i-n_old-then-j-n_new.j nk_s)) w.out_k-is (w.i-is ∙ wj.i-is ∙ wj.i.is)
+                  ∙ ap (λ jv. w.if-j-n_new-else-i-n_old.out_k ++ merge_keys (drop (i + 1) ok_s) (drop jv nk_s)) (w.j-is ∙ wj.j-is)
+                  ∙ grind (wj.out_k-is, wj.push-then-j-n_new.ensures.value, ih.4, mk_eq, append_assoc),
+                  ap₂ (λ ov iv. ov ++ merge_vals (drop iv ok_s) (drop iv ov_s) (drop known.if-i-n_old-then-j-n_new.j nk_s) (drop known.if-i-n_old-then-j-n_new.j nv_s)) w.out_v-is (w.i-is ∙ wj.i-is ∙ wj.i.is)
+                  ∙ ap (λ jv. w.if-j-n_new-else-i-n_old.out_v ++ merge_vals (drop (i + 1) ok_s) (drop (i + 1) ov_s) (drop jv nk_s) (drop jv nv_s)) (w.j-is ∙ wj.j-is)
+                  ∙ grind (wj.out_v-is, wj.push-then-j-n_new-2.ensures.value, ih.5, mv_eq, append_assoc))
+            | inr we ↦
+                let o = we.element-older_k.value in
+                let n = we.element-newer_k.value in
+                let do_eq = drop_next ok_s i we.element-older_k.is in
+                let dn_eq = drop_next nk_s j we.element-newer_k.is in
+                elim we.if-ok-nk.branch [
+                  | inl wl ↦
+                      let dov_eq = drop_next ov_s i wl.element-older_v.is in
+                      let mk_eq = mk_step_l o n we.element-older_k.is we.element-newer_k.is wl.if-ok-nk.is in
+                      let nv_ex = has_some nv_s j (omega only (at_bound nk_s j we.element-newer_k.is, known.requires.3)) in
+                      let dnv_eq = drop_next nv_s j nv_ex.1 in
+                      let f_tail = length (drop (i + 1) ok_s) + length (drop j nk_s) in
+                      let mv_eq : merge_vals (drop i ok_s) (drop i ov_s) (drop j nk_s) (drop j nv_s)
+                                ≡ wl.element-older_v.value ∷ merge_vals (drop (i + 1) ok_s) (drop (i + 1) ov_s) (drop j nk_s) (drop j nv_s) =
+                        grind_qf (do_eq, dov_eq, dn_eq, dnv_eq, wl.if-ok-nk.is) in
+                      (omega only (w.i-is, we.i-is, wl.i-is, wl.i.is, at_bound ok_s i we.element-older_k.is, ih.2),
+                        omega only (w.j-is, we.j-is, wl.j-is, ih.1), ih.2, ih.3,
+                        ap₂ (λ ok iv. ok ++ merge_keys (drop iv ok_s) (drop known.if-i-n_old-then-j-n_new.j nk_s)) (w.out_k-is ∙ we.out_k-is ∙ wl.out_k-is) (w.i-is ∙ we.i-is ∙ wl.i-is ∙ wl.i.is)
+                        ∙ ap (λ jv. wl.borrow-push-then-ok-nk.new ++ merge_keys (drop (i + 1) ok_s) (drop jv nk_s)) (w.j-is ∙ we.j-is ∙ wl.j-is)
+                        ∙ grind (wl.push-then-ok-nk.ensures.value, ih.4, mk_eq, append_assoc),
+                        ap₂ (λ ov iv. ov ++ merge_vals (drop iv ok_s) (drop iv ov_s) (drop known.if-i-n_old-then-j-n_new.j nk_s) (drop known.if-i-n_old-then-j-n_new.j nv_s)) (w.out_v-is ∙ we.out_v-is ∙ wl.out_v-is) (w.i-is ∙ we.i-is ∙ wl.i-is ∙ wl.i.is)
+                        ∙ ap (λ jv. wl.borrow-push-then-ok-nk-2.new ++ merge_vals (drop (i + 1) ok_s) (drop (i + 1) ov_s) (drop jv nk_s) (drop jv nv_s)) (w.j-is ∙ we.j-is ∙ wl.j-is)
+                        ∙ grind (wl.push-then-ok-nk-2.ensures.value, ih.5, mv_eq, append_assoc))
+                  | inr wr ↦
+                      elim wr.if-nk-ok.branch [
+                        | inl wnr ↦
+                            let dnv_eq = drop_next nv_s j wnr.element-newer_v.is in
+                            let mk_eq = mk_step_r o n we.element-older_k.is we.element-newer_k.is wnr.if-nk-ok.is in
+                            let ov_ex = has_some ov_s i (omega only (at_bound ok_s i we.element-older_k.is, known.requires.1)) in
+                            let dov_eq = drop_next ov_s i ov_ex.1 in
+                            let mv_eq : merge_vals (drop i ok_s) (drop i ov_s) (drop j nk_s) (drop j nv_s)
+                                      ≡ wnr.element-newer_v.value ∷ merge_vals (drop i ok_s) (drop i ov_s) (drop (j + 1) nk_s) (drop (j + 1) nv_s) =
+                              grind_qf (do_eq, dov_eq, dn_eq, dnv_eq, wnr.if-nk-ok.is) in
+                            (omega only (w.i-is, we.i-is, wr.i-is, wnr.i-is, ih.0),
+                              omega only (w.j-is, we.j-is, wr.j-is, wnr.j-is, wnr.j.is, at_bound nk_s j we.element-newer_k.is, ih.3),
+                              ih.2, ih.3,
+                              ap₂ (λ ok jv. ok ++ merge_keys (drop known.if-i-n_old-then-j-n_new.i ok_s) (drop jv nk_s)) (w.out_k-is ∙ we.out_k-is ∙ wr.out_k-is ∙ wnr.out_k-is) (w.j-is ∙ we.j-is ∙ wr.j-is ∙ wnr.j-is ∙ wnr.j.is)
+                              ∙ ap (λ iv. wnr.borrow-push-then-nk-ok.new ++ merge_keys (drop iv ok_s) (drop (j + 1) nk_s)) (w.i-is ∙ we.i-is ∙ wr.i-is ∙ wnr.i-is)
+                              ∙ grind (wnr.push-then-nk-ok.ensures.value, ih.4, mk_eq, append_assoc),
+                              ap₂ (λ ov jv. ov ++ merge_vals (drop known.if-i-n_old-then-j-n_new.i ok_s) (drop known.if-i-n_old-then-j-n_new.i ov_s) (drop jv nk_s) (drop jv nv_s)) (w.out_v-is ∙ we.out_v-is ∙ wr.out_v-is ∙ wnr.out_v-is) (w.j-is ∙ we.j-is ∙ wr.j-is ∙ wnr.j-is ∙ wnr.j.is)
+                              ∙ ap (λ iv. wnr.borrow-push-then-nk-ok-2.new ++ merge_vals (drop iv ok_s) (drop iv ov_s) (drop (j + 1) nk_s) (drop (j + 1) nv_s)) (w.i-is ∙ we.i-is ∙ wr.i-is ∙ wnr.i-is)
+                              ∙ grind (wnr.push-then-nk-ok-2.ensures.value, ih.5, mv_eq, append_assoc))
+                        | inr weq ↦
+                            let on_eq : o ≡ n = omega only (wr.if-ok-nk.is, weq.if-nk-ok.is) in
+                            let dnv_eq = drop_next nv_s j weq.element-newer_v.is in
+                            let ov_ex = has_some ov_s i (omega only (at_bound ok_s i we.element-older_k.is, known.requires.1)) in
+                            let dov_eq = drop_next ov_s i ov_ex.1 in
+                            let mk_eq = mk_step_eq o n we.element-older_k.is we.element-newer_k.is on_eq in
+                            let mv_eq : merge_vals (drop i ok_s) (drop i ov_s) (drop j nk_s) (drop j nv_s)
+                                      ≡ weq.element-newer_v.value ∷ merge_vals (drop (i + 1) ok_s) (drop (i + 1) ov_s) (drop (j + 1) nk_s) (drop (j + 1) nv_s) =
+                              let f_tail = length (drop (i + 1) ok_s) + length (drop (j + 1) nk_s) in
+                              let fe : length (o ∷ drop (i + 1) ok_s) + length (n ∷ drop (j + 1) nk_s) ≡ suc (suc f_tail) = omega only in
+                              ap₂ (λ a b. merge_vals_fuel (length a + length b) a (drop i ov_s) b (drop j nv_s)) do_eq dn_eq
+                              ∙ ap (λ f. merge_vals_fuel f (o ∷ drop (i + 1) ok_s) (drop i ov_s) (n ∷ drop (j + 1) nk_s) (drop j nv_s)) fe
+                              ∙ ap₂ (λ b d. merge_vals_fuel (suc (suc f_tail)) (o ∷ drop (i + 1) ok_s) b (n ∷ drop (j + 1) nk_s) d) dov_eq dnv_eq
+                              ∙ grind_qf on_eq
+                              ∙ ap (λ x. weq.element-newer_v.value ∷ x)
+                                  (merge_vals_fuel-ext (suc f_tail) f_tail (drop (i + 1) ok_s) (drop (i + 1) ov_s) (drop (j + 1) nk_s) (drop (j + 1) nv_s)
+                                    (omega only (length-drop (i + 1) ok_s, length-drop (i + 1) ov_s, known.requires.1))
+                                    (omega only (length-drop (j + 1) nk_s, length-drop (j + 1) nv_s, known.requires.3))
+                                    (omega only) (omega only)) in
+                            (omega only (w.i-is, we.i-is, wr.i-is, weq.i-is, weq.i.is, at_bound ok_s i we.element-older_k.is, ih.2),
+                              omega only (w.j-is, we.j-is, wr.j-is, weq.j-is, weq.j.is, at_bound nk_s j we.element-newer_k.is, ih.3),
+                              ih.2, ih.3,
+                              ap (λ ok. ok ++ merge_keys (drop known.if-i-n_old-then-j-n_new.i ok_s) (drop known.if-i-n_old-then-j-n_new.j nk_s)) (w.out_k-is ∙ we.out_k-is ∙ wr.out_k-is ∙ weq.out_k-is)
+                              ∙ ap₂ (λ iv jv. weq.borrow-push-else-nk-ok.new ++ merge_keys (drop iv ok_s) (drop jv nk_s)) (w.i-is ∙ we.i-is ∙ wr.i-is ∙ weq.i-is ∙ weq.i.is) (w.j-is ∙ we.j-is ∙ wr.j-is ∙ weq.j-is ∙ weq.j.is)
+                              ∙ grind (weq.push-else-nk-ok.ensures.value, ih.4, mk_eq, append_assoc),
+                              ap (λ ov. ov ++ merge_vals (drop known.if-i-n_old-then-j-n_new.i ok_s) (drop known.if-i-n_old-then-j-n_new.i ov_s) (drop known.if-i-n_old-then-j-n_new.j nk_s) (drop known.if-i-n_old-then-j-n_new.j nv_s)) (w.out_v-is ∙ we.out_v-is ∙ wr.out_v-is ∙ weq.out_v-is)
+                              ∙ ap₂ (λ iv jv. weq.borrow-push-else-nk-ok-2.new ++ merge_vals (drop iv ok_s) (drop iv ov_s) (drop jv nk_s) (drop jv nv_s)) (w.i-is ∙ we.i-is ∙ wr.i-is ∙ weq.i-is ∙ weq.i.is) (w.j-is ∙ we.j-is ∙ wr.j-is ∙ weq.j-is ∙ weq.j.is)
+                              ∙ grind (weq.push-else-nk-ok-2.ensures.value, ih.5, mv_eq, append_assoc))
+                      ]
+                ]
+          ]
+    ]
+
+pub merge_runs-returns-clause-keys_eq {𝓁} : merge_runs-returns-clause-keys_eq-goal {𝓁}
+merge_runs-returns-clause-keys_eq known =
+    let ih = known.merge.invariant in
+    let i_eq : known.merge.i ≡ length known.args.older_k.now = omega only (known.if-i-n_old.is, ih.0, ih.2) in
+    let j_eq : known.merge.j ≡ length known.args.newer_k.now = omega only (known.if-j-n_new.is, ih.1, ih.3) in
+    let d1 : drop known.merge.i known.args.older_k.now ≡ [] = drop_of_length-le known.args.older_k.now (omega only i_eq) in
+    let d2 : drop known.merge.j known.args.newer_k.now ≡ [] = drop_of_length-le known.args.newer_k.now (omega only j_eq) in
+    sym (append-nil known.merge.out_k) ∙ ap (λ a. known.merge.out_k ++ a) (sym (ap₂ merge_keys d1 d2)) ∙ ih.4
+
+pub merge_runs-returns-clause-vals_eq {𝓁} : merge_runs-returns-clause-vals_eq-goal {𝓁}
+merge_runs-returns-clause-vals_eq known =
+    let ih = known.merge.invariant in
+    let i_eq : known.merge.i ≡ length known.args.older_k.now = omega only (known.if-i-n_old.is, ih.0, ih.2) in
+    let j_eq : known.merge.j ≡ length known.args.newer_k.now = omega only (known.if-j-n_new.is, ih.1, ih.3) in
+    let d1 : drop known.merge.i known.args.older_k.now ≡ [] = drop_of_length-le known.args.older_k.now (omega only i_eq) in
+    let d2 : drop known.merge.j known.args.newer_k.now ≡ [] = drop_of_length-le known.args.newer_k.now (omega only j_eq) in
+    let d3 : drop known.merge.i known.args.older_v.now ≡ [] = drop_of_length-le known.args.older_v.now (omega only (i_eq, known.requires.1)) in
+    let d4 : drop known.merge.j known.args.newer_v.now ≡ [] = drop_of_length-le known.args.newer_v.now (omega only (j_eq, known.requires.3)) in
+    sym (append-nil known.merge.out_v) ∙ ap (λ a. known.merge.out_v ++ a) (sym (ap (λ x. x) (grind_qf (d1, d2, d3, d4)))) ∙ ih.5
+
+pub merge_runs-returns-clause-sorted {𝓁} : merge_runs-returns-clause-sorted-goal {𝓁}
+merge_runs-returns-clause-sorted known =
+    subst SortedKeys (sym (merge_runs-returns-clause-keys_eq known))
+      (merge_preserves_sorted known.args.older_k.now known.args.newer_k.now known.requires.0 known.requires.2)
+
+pub merge_runs-returns-clause-same_len {𝓁} : merge_runs-returns-clause-same_len-goal {𝓁}
+merge_runs-returns-clause-same_len known =
+    ap length (merge_runs-returns-clause-keys_eq known)
+    ∙ length_merge_fuel (length known.args.older_k.now + length known.args.newer_k.now)
+        known.args.older_k.now known.args.older_v.now known.args.newer_k.now known.args.newer_v.now
+        known.requires.1 known.requires.3
+    ∙ sym (ap length (merge_runs-returns-clause-vals_eq known))
+
+pub merge_runs-returns-clause-latest {𝓁} : merge_runs-returns-clause-latest-goal {𝓁}
+merge_runs-returns-clause-latest known k =
+    ap₂ (λ a b. lookup_spec a b k) (merge_runs-returns-clause-keys_eq known) (merge_runs-returns-clause-vals_eq known)
+    ∙ merge_preserves_latest known.args.older_k.now known.args.older_v.now known.args.newer_k.now known.args.newer_v.now k
+        known.requires.0 known.requires.1 known.requires.2 known.requires.3

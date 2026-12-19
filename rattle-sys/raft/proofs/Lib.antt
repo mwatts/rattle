@@ -1,0 +1,79 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.rattle_raft.crate.needs use
+    append_entries-app-preserved-goal, append_entries-pref-preserved-goal,
+    append_entries-returns-clause-prefix_ok-goal
+from Rattle.rattle_raft.specs use
+    EntrySpec, VoteState, advance_commit_spec, apply_append_spec, request_vote_spec
+from RattleGenerated.Prelude use Bool, Some, eqb, false, length, ltb, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, take-length, take_left
+from std.List use List, [], append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Named Raft Safety Theorems
+
+pub term_monotone : (s : VoteState) (cand_term cand_id : ℕ) (utd : Bool)
+    → s.0 ≤ (request_vote_spec s cand_term cand_id utd).0.0
+term_monotone (cur_term, cur_vote) cand_term cand_id utd =
+    grind_qf
+
+pub election_safety_single_vote : (cur_term v1 v2 cand_id : ℕ) (utd : Bool)
+    → v1 ≢ 0
+    → v1 ≢ v2
+    → (request_vote_spec (cur_term, v1) cur_term v2 utd).1 ≡ false
+election_safety_single_vote cur_term v1 v2 _ utd v1_nz ne =
+    grind_qf (v1_nz, ne)
+
+pub commit_monotone : (cur_commit leader_commit log_len : ℕ)
+    → cur_commit ≤ advance_commit_spec cur_commit leader_commit log_len
+commit_monotone cur_commit leader_commit log_len =
+    grind_qf
+
+length_take_le : (k : ℕ) (xs : List EntrySpec) → k ≤ length xs → length (take k xs) ≡ k
+length_take_le zero _ _ = refl
+length_take_le (suc _) [] h = absurd (omega only h)
+length_take_le (suc k) (_ ∷ xs) h = ap suc (length_take_le k xs (omega only h))
+
+pub log_prefix_preserved : (prev_idx : ℕ) (log entries : List EntrySpec)
+    → prev_idx ≤ length log
+    → take prev_idx (apply_append_spec prev_idx log entries) ≡ take prev_idx log
+log_prefix_preserved prev_idx log entries le =
+    let len_tk : length (take prev_idx log) ≡ prev_idx = length_take_le prev_idx log le in
+    ap (λ k. take k (take prev_idx log ++ entries)) (sym len_tk)
+    ∙ take_left (take prev_idx log) entries
+
+-- ---- Crate goal proofs
+
+pub append_entries-pref-preserved {𝓁} : append_entries-pref-preserved-goal {𝓁}
+append_entries-pref-preserved known =
+    let ih = known.pref.invariant in
+    let i = known.pref.i in
+    let tk_step : take known.i.result known.args.state.old.log
+                ≡ take i known.args.state.old.log ++ [ known.element-value.value ] =
+      ap (λ m. take m known.args.state.old.log) known.i.is
+      ∙ take_next known.args.state.old.log i (subst (λ xs. get_elem? xs i ≡ Some known.element-value.value) known.deref-2.ensures.value known.element-value.is) in
+    (omega only (known.pref-test.is, known.i.is),
+      grind (known.push.ensures.value, ih.1, tk_step))
+
+pub append_entries-app-preserved {𝓁} : append_entries-app-preserved-goal {𝓁}
+append_entries-app-preserved known =
+    let ih = known.app.invariant in
+    let j = known.app.j in
+    let tk_step : take known.j.result known.args.entries.now
+                ≡ take j known.args.entries.now ++ [ known.element-entries.value ] =
+      ap (λ m. take m known.args.entries.now) known.j.is
+      ∙ take_next known.args.entries.now j known.element-entries.is in
+    (omega only (known.app-test.is, known.j.is, known.len-2.ensures.value),
+      grind (known.push-2.ensures.value, ih.1, tk_step, append_assoc))
+
+pub append_entries-returns-clause-prefix_ok {𝓁} : append_entries-returns-clause-prefix_ok-goal {𝓁}
+append_entries-returns-clause-prefix_ok known _ =
+    let ih = known.app.invariant in
+    let j_eq : known.app.j ≡ length known.args.entries.now = omega only (known.app-test.is, ih.0, known.len-2.ensures.value) in
+    grind (known.end-state, ih.1, j_eq, take-length known.args.entries.now)

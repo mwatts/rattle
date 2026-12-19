@@ -1,0 +1,207 @@
+//! Verified LSM Manifest / VersionSet recording atomic AddRun and Compact edits
+//! as CRC32C-framed WAL records via `rattle_wal`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use rattle_sys::codec::{decode_u32, decode_u64, encode_u32, encode_u64};
+use rattle_wal::recover_bytes;
+
+pub const TAG_ADD: u8 = 1;
+pub const TAG_COMPACT: u8 = 2;
+
+/// Metadata for a single live SST/run tracked by the Manifest.
+#[derive(Copy, Clone, Drop)]
+pub struct RunMeta {
+    pub run_id: u64,
+    pub level: u32,
+}
+
+impl Model for RunMeta {
+    ghost Value = { ℕ × ℕ };
+    ghost RunMeta = { λ run_id level. (run_id, level) };
+}
+
+/// Atomic version edit recorded in the Manifest WAL.
+#[derive(Drop)]
+pub enum VersionEdit {
+    AddRun(u64, u32),
+    Compact(Vec<u64>, u64, u32),
+}
+
+impl Model for VersionEdit {
+    ghost Value = { specs.EditSpec };
+    ghost AddRun = { specs.edit_add };
+    ghost Compact = { specs.edit_compact };
+}
+
+/// Encodes a `VersionEdit` into a flat byte payload suitable for a single WAL record.
+#[total]
+pub fn encode_edit(edit: &VersionEdit, out: &mut Vec<u8>) -> bool
+    ensures ok { result ≡ true → out.new ≡ out.old ++ specs.encode_edit_spec edit.now }
+    ensures err { result ≡ false → out.new ≡ out.old }
+{
+    match edit {
+        VersionEdit::AddRun(rid, lvl) => {
+            let mut buf = [0u8; 13];
+            buf[0] = TAG_ADD;
+            encode_u64(&mut buf, 1, *rid);
+            encode_u32(&mut buf, 9, *lvl);
+            out.extend_from_bytes(&buf);
+            true
+        }
+        VersionEdit::Compact(rems, new_id, new_lvl) => {
+            let count = rems.len();
+            if count > (u32::MAX as usize) {
+                return false;
+            }
+            let mut hdr = [0u8; 5];
+            hdr[0] = TAG_COMPACT;
+            encode_u32(&mut hdr, 1, count as u32);
+            out.extend_from_bytes(&hdr);
+            let mut i: usize = 0;
+            'enc: while i < count {
+                let mut eb = [0u8; 8];
+                encode_u64(&mut eb, 0, rems[i]);
+                out.extend_from_bytes(&eb);
+                i += 1;
+            }
+            let mut tail = [0u8; 12];
+            encode_u64(&mut tail, 0, *new_id);
+            encode_u32(&mut tail, 8, *new_lvl);
+            out.extend_from_bytes(&tail);
+            true
+        }
+    }
+}
+
+/// Decodes a `VersionEdit` from `bytes`, returning `None` if truncated, malformed, or trailing.
+#[total]
+pub fn decode_edit(bytes: &[u8]) -> Option<VersionEdit>
+    ensures none_case { result ≡ None → specs.decode_edit_spec bytes.now ≡ None }
+    ensures some_case {
+        (e : _) → result ≡ Some e → specs.decode_edit_spec bytes.now ≡ Some e
+    }
+{
+    if bytes.is_empty() {
+        return None;
+    }
+    let tag = bytes[0];
+    let rest = bytes.split_at(1).1;
+    if tag == TAG_ADD {
+        if rest.len() != 12 {
+            return None;
+        }
+        let rid = decode_u64(rest, 0);
+        let lvl = decode_u32(rest, 8);
+        return Some(VersionEdit::AddRun(rid, lvl));
+    }
+    if tag == TAG_COMPACT {
+        if rest.len() < 4 {
+            return None;
+        }
+        let count = decode_u32(rest, 0) as usize;
+        let mut cur = rest.split_at(4).1;
+        let mut rems: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        'dec: while i < count {
+            if cur.len() < 8 {
+                return None;
+            }
+            let rid = decode_u64(cur, 0);
+            rems.push(rid);
+            cur = cur.split_at(8).1;
+            i += 1;
+        }
+        if cur.len() != 12 {
+            return None;
+        }
+        let new_id = decode_u64(cur, 0);
+        let new_lvl = decode_u32(cur, 8);
+        return Some(VersionEdit::Compact(rems, new_id, new_lvl));
+    }
+    None
+}
+
+/// Removes all entries matching `rid` from `vs`.
+#[total]
+pub fn remove_run(vs: &mut Vec<RunMeta>, rid: u64)
+    ensures { vs.new ≡ specs.remove_run_spec rid vs.old }
+{
+    let mut out: Vec<RunMeta> = Vec::new();
+    let n = vs.len();
+    let mut i: usize = 0;
+    'rem: while i < n {
+        let entry = vs[i];
+        if entry.run_id != rid {
+            out.push(entry);
+        }
+        i += 1;
+    }
+    *vs = out;
+}
+
+/// Applies an atomic `VersionEdit` to `vs`.
+#[total]
+pub fn apply_edit(vs: &mut Vec<RunMeta>, edit: &VersionEdit)
+    ensures { vs.new ≡ specs.apply_edit_spec edit.now vs.old }
+{
+    match edit {
+        VersionEdit::AddRun(rid, lvl) => {
+            remove_run(vs, *rid);
+            vs.push(RunMeta {
+                run_id: *rid,
+                level: *lvl,
+            });
+        }
+        VersionEdit::Compact(rems, new_id, new_lvl) => {
+            let n = rems.len();
+            let mut i: usize = 0;
+            'comp: while i < n {
+                remove_run(vs, rems[i]);
+                i += 1;
+            }
+            remove_run(vs, *new_id);
+            vs.push(RunMeta {
+                run_id: *new_id,
+                level: *new_lvl,
+            });
+        }
+    }
+}
+
+/// Atomically decodes and applies a single edit record, leaving `vs` untouched on invalid bytes.
+#[total]
+pub fn apply_edit_record(vs: &mut Vec<RunMeta>, rec: &[u8]) -> bool
+    ensures { vs.new ≡ specs.eval_edit_record rec.now vs.old }
+{
+    let Some(edit) = decode_edit(rec) else {
+        return false;
+    };
+    apply_edit(vs, &edit);
+    true
+}
+
+/// Replays a slice of raw edit payloads in order into an empty VersionSet.
+#[total]
+pub fn replay_edit_records(recs: &[Vec<u8>]) -> Vec<RunMeta>
+    ensures { result ≡ specs.eval_edit_records recs.now [] }
+{
+    let mut vs: Vec<RunMeta> = Vec::new();
+    let n = recs.len();
+    let mut i: usize = 0;
+    'replay: while i < n {
+        let _ = apply_edit_record(&mut vs, recs[i].as_slice());
+        i += 1;
+    }
+    vs
+}
+
+/// Recovers valid CRC32C-framed records from a manifest WAL buffer and replays all complete edits.
+#[total]
+pub fn replay_manifest(buf: &[u8]) -> Vec<RunMeta>
+    ensures { result ≡ specs.eval_edit_records (specs.recover_wal buf.now) [] }
+{
+    let recs = recover_bytes(buf);
+    replay_edit_records(recs.as_slice())
+}

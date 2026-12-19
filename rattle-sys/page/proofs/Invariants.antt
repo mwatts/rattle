@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_page.crate.given use page_compact-given, page_is_valid-given
+from Rattle.rattle_page.specs use
+    AllSlotsValid, free_end_of, magic_of, slot_count_of, slot_len_of, slot_off_of, sum_live_lens
+from RattleGenerated.Prelude use drop, length, take, ◌≡◌
+
+abbrev pub page_is_valid {𝓁} : page_is_valid-given {𝓁, _}
+page_is_valid = record {
+  check = λ now.
+      (now.i ≤ now.count)
+      × (now.count ≡ slot_count_of now.args.page.now)
+      × (now.free_end ≡ free_end_of now.args.page.now)
+      × (now.sum_live ≡ sum_live_lens now.args.page.now now.i)
+      × (now.sum_live ≤ 4096 - now.free_end)
+      × AllSlotsValid now.args.page.now now.free_end now.i;
+  check-measure = λ now. now.count - now.i;
+}
+
+abbrev pub page_compact {𝓁} : page_compact-given {𝓁, _}
+page_compact = record {
+  compact = λ now.
+      (now.i ≤ now.count)
+      × (now.count ≡ slot_count_of now.args.page.old)
+      × (length now.dst ≡ 4096)
+      × (magic_of now.dst ≡ 0x52504147)
+      × (slot_count_of now.dst ≡ now.count)
+      × (now.cur_free ≡ 4096 - sum_live_lens now.args.page.old now.i)
+      × (16 + 8 * now.count ≤ now.cur_free)
+      × (now.cur_free ≤ 4096)
+      × (sum_live_lens now.dst now.i ≡ sum_live_lens now.args.page.old now.i)
+      × AllSlotsValid now.dst now.cur_free now.i
+      × ((j : ℕ) → j < now.i →
+          (slot_off_of now.dst j ≡ 0 → slot_off_of now.args.page.old j ≡ 0)
+          × (slot_off_of now.args.page.old j ≡ 0 → slot_off_of now.dst j ≡ 0)
+          × (slot_len_of now.dst j ≡ slot_len_of now.args.page.old j)
+          × (take (slot_len_of now.dst j) (drop (slot_off_of now.dst j) now.dst)
+             ≡ take (slot_len_of now.args.page.old j) (drop (slot_off_of now.args.page.old j) now.args.page.old)));
+  compact-measure = λ now. now.count - now.i;
+}

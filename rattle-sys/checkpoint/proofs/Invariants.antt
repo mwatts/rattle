@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_checkpoint.crate.given use cp_truncate_wal-given
+from Rattle.rattle_checkpoint.specs use truncate_wal_spec
+from RattleGenerated.Prelude use drop, length, ◌++◌, ◌≡◌
+
+abbrev pub cp_truncate_wal {𝓁} : cp_truncate_wal-given {𝓁, _}
+cp_truncate_wal = record {
+  trunc = λ now.
+      (now.i ≤ now.n)
+      × (now.dropped ≤ now.i)
+      × (now.n ≡ length now.args.s.old.wal_lsns)
+      × (now.kept ++ truncate_wal_spec now.args.s.old.cp_lsn (drop now.i now.args.s.old.wal_lsns)
+         ≡ truncate_wal_spec now.args.s.old.cp_lsn now.args.s.old.wal_lsns);
+  trunc-measure = λ now. now.n - now.i;
+}

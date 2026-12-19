@@ -1,0 +1,217 @@
+//! CLI driver for the verified ordered B-Tree node library (`rattle_btree`).
+
+#![targets("x86_64-linux")]
+
+use rattle_btree::{bsearch_key, node_insert, node_range_scan, node_split};
+use std::env;
+
+ghost { from Rattle.rattle_btree.specs use SortedKeys };
+
+#[total]
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return None;
+        };
+        acc = sum;
+    }
+    Some(acc)
+}
+
+#[total]
+fn find_eq(bytes: &[u8]) -> Option<usize>
+    ensures { (i : ℕ) → result ≡ Some i → i < length bytes.now }
+{
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn parse_pair(arg: &[u8]) -> Option<(u64, u64)> {
+    let pos = find_eq(arg)?;
+    let (k_bytes, rest) = arg.split_at(pos);
+    let v_bytes = rest.split_at(1).1;
+    Some((parse_u64(k_bytes)?, parse_u64(v_bytes)?))
+}
+
+#[total]
+fn is_sorted_keys(keys: &[u64]) -> bool
+    ensures { result ≡ true → SortedKeys keys.now }
+{
+    let n = keys.len();
+    if n <= 1 {
+        return true;
+    }
+    let mut i: usize = 0;
+    'chk: while i + 1 < n {
+        if keys[i] >= keys[i + 1] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[unconfined]
+fn load_sorted_pairs(args: &mut env::Args) -> Option<(Vec<u64>, Vec<u64>)> {
+    let mut keys: Vec<u64> = Vec::new();
+    let mut vals: Vec<u64> = Vec::new();
+    while let Some(arg) = args.next_bytes() {
+        let Some((k, v)) = parse_pair(arg) else {
+            return None;
+        };
+        if keys.len() == vals.len() && is_sorted_keys(keys.as_slice()) {
+            let _ = node_insert(&mut keys, &mut vals, k, v);
+        }
+    }
+    Some((keys, vals))
+}
+
+#[unconfined]
+fn print_entries(keys: &[u64], vals: &[u64]) {
+    let mut i: usize = 0;
+    while i < keys.len() && i < vals.len() {
+        println!("{}={}", keys[i], vals[i]);
+        i += 1;
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: btree_cli <insert|get|split|range> ...");
+        return 2;
+    };
+
+    if cmd == b"insert" {
+        let Some(new_arg) = args.next_bytes() else {
+            eprintln!("btree_cli: insert requires <k=v>");
+            return 2;
+        };
+        let Some((nk, nv)) = parse_pair(new_arg) else {
+            eprintln!("btree_cli: invalid pair");
+            return 2;
+        };
+        let Some((mut keys, mut vals)) = load_sorted_pairs(&mut args) else {
+            eprintln!("btree_cli: invalid existing pair");
+            return 2;
+        };
+        if keys.len() != vals.len() || !is_sorted_keys(keys.as_slice()) {
+            eprintln!("btree_cli: internal invariant error");
+            return 1;
+        }
+        let mut status = "updated";
+        if node_insert(&mut keys, &mut vals, nk, nv) {
+            status = "inserted";
+        }
+        println!("{}", status);
+        print_entries(keys.as_slice(), vals.as_slice());
+        return 0;
+    }
+
+    if cmd == b"get" {
+        let Some(key_bytes) = args.next_bytes() else {
+            eprintln!("btree_cli: get requires <key>");
+            return 2;
+        };
+        let Some(key) = parse_u64(key_bytes) else {
+            eprintln!("btree_cli: invalid key");
+            return 2;
+        };
+        let Some((keys, vals)) = load_sorted_pairs(&mut args) else {
+            eprintln!("btree_cli: invalid pair");
+            return 2;
+        };
+        let ks = keys.as_slice();
+        let vs = vals.as_slice();
+        if !is_sorted_keys(ks) {
+            eprintln!("btree_cli: internal invariant error");
+            return 1;
+        }
+        match bsearch_key(ks, key) {
+            Some(idx) => {
+                if idx < ks.len() && idx < vs.len() {
+                    println!("{}={}", ks[idx], vs[idx]);
+                } else {
+                    println!("NOT_FOUND");
+                }
+            }
+            None => println!("NOT_FOUND"),
+        }
+        return 0;
+    }
+
+    if cmd == b"split" {
+        let Some((keys, vals)) = load_sorted_pairs(&mut args) else {
+            eprintln!("btree_cli: invalid pair");
+            return 2;
+        };
+        let ks = keys.as_slice();
+        let vs = vals.as_slice();
+        if ks.len() != vs.len() || !is_sorted_keys(ks) {
+            eprintln!("btree_cli: internal invariant error");
+            return 1;
+        }
+        match node_split(ks, vs) {
+            None => println!("TOO_SMALL"),
+            Some(sr) => {
+                println!("promoted {}={}", sr.promoted_key, sr.promoted_val);
+                println!("left");
+                print_entries(sr.left_keys.as_slice(), sr.left_vals.as_slice());
+                println!("right");
+                print_entries(sr.right_keys.as_slice(), sr.right_vals.as_slice());
+            }
+        }
+        return 0;
+    }
+
+    if cmd == b"range" {
+        let Some(lo_bytes) = args.next_bytes() else {
+            eprintln!("btree_cli: range requires <lo> <hi>");
+            return 2;
+        };
+        let Some(hi_bytes) = args.next_bytes() else {
+            eprintln!("btree_cli: range requires <lo> <hi>");
+            return 2;
+        };
+        let (Some(lo), Some(hi)) = (parse_u64(lo_bytes), parse_u64(hi_bytes)) else {
+            eprintln!("btree_cli: invalid range bounds");
+            return 2;
+        };
+        let Some((keys, vals)) = load_sorted_pairs(&mut args) else {
+            eprintln!("btree_cli: invalid pair");
+            return 2;
+        };
+        let ks = keys.as_slice();
+        let vs = vals.as_slice();
+        if ks.len() != vs.len() || !is_sorted_keys(ks) {
+            eprintln!("btree_cli: internal invariant error");
+            return 1;
+        }
+        let res = node_range_scan(ks, vs, lo, hi);
+        print_entries(res.keys.as_slice(), res.vals.as_slice());
+        return 0;
+    }
+
+    eprintln!("btree_cli: unknown command");
+    2
+}

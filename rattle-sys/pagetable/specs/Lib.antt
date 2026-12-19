@@ -1,0 +1,52 @@
+-- Specifications for a verified W^X virtual-to-physical page table mapper.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, None, Option, Some, bit_and, cond, eqb, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub PERM_READ : ℕ
+PERM_READ = 1
+
+abbrev pub PERM_WRITE : ℕ
+PERM_WRITE = 2
+
+abbrev pub PERM_EXEC : ℕ
+PERM_EXEC = 4
+
+-- Page table entry: (vpn, (ppn, perms)).
+abbrev pub PteSpec : Type 0
+PteSpec = ℕ × (ℕ × ℕ)
+
+-- Write XOR Execute check.
+abbrev pub wx_ok_bool : ℕ → Bool
+wx_ok_bool perms = eqb (bit_and perms PERM_WRITE) 0 || eqb (bit_and perms PERM_EXEC) 0
+
+abbrev pub AllWx : List PteSpec → Type 0
+AllWx [] = Unit {0}
+AllWx (e ∷ rest) = (wx_ok_bool e.1.1 ≡ true) × AllWx rest
+
+abbrev pub contains_vpn : ℕ → List PteSpec → Bool
+contains_vpn _ [] = false
+contains_vpn vpn (e ∷ rest) = cond (eqb e.0 vpn) true (contains_vpn vpn rest)
+
+abbrev pub NoDupVpns : List PteSpec → Type 0
+NoDupVpns [] = Unit {0}
+NoDupVpns (e ∷ rest) = (contains_vpn e.0 rest ≡ false) × NoDupVpns rest
+
+abbrev pub translate_spec : List PteSpec → ℕ → Option ℕ
+translate_spec [] _ = None
+translate_spec (e ∷ rest) vpn = cond (eqb e.0 vpn) (Some e.1.0) (translate_spec rest vpn)
+
+abbrev pub set_pte_spec : List PteSpec → ℕ → ℕ → ℕ → List PteSpec
+set_pte_spec [] vpn ppn perms = [ (vpn, (ppn, perms)) ]
+set_pte_spec (e ∷ rest) vpn ppn perms =
+    cond (eqb e.0 vpn) ((vpn, (ppn, perms)) ∷ rest) (e ∷ set_pte_spec rest vpn ppn perms)
+
+abbrev pub map_spec : List PteSpec → ℕ → ℕ → ℕ → List PteSpec
+map_spec pt vpn ppn perms =
+    cond (wx_ok_bool perms) (set_pte_spec pt vpn ppn perms) pt
+
+abbrev pub unmap_spec : ℕ → List PteSpec → List PteSpec
+unmap_spec _ [] = []
+unmap_spec vpn (e ∷ rest) = cond (eqb e.0 vpn) rest (e ∷ unmap_spec vpn rest)

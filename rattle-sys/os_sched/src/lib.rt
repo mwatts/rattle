@@ -1,0 +1,141 @@
+//! Verified deterministic OS task scheduler with FIFO ready queue,
+//! round-robin time-slice rotation, block/wake transitions, unique PIDs,
+//! and exact task conservation.
+
+#![targets("x86_64-linux")]
+
+ghost {
+    from native.List use get_elem?
+};
+
+/// Clears both ready and blocked queues.
+#[total]
+pub fn sched_init(ready: &mut Vec<u64>, blocked: &mut Vec<u64>)
+    ensures { (ready.new ≡ []) × (blocked.new ≡ []) }
+{
+    ready.clear();
+    blocked.clear();
+}
+
+/// Returns `true` if `pid` appears in `list`.
+#[total]
+pub fn contains_pid(list: &[u64], pid: u64) -> bool
+    ensures { result ≡ specs.contains_spec pid list.now }
+{
+    let n = list.len();
+    let mut i: usize = 0;
+    'chk: while i < n {
+        if list[i] == pid {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Removes the first occurrence of `pid` from `list`, preserving FIFO order.
+#[total]
+pub fn remove_pid(list: &mut Vec<u64>, pid: u64) -> bool
+    ensures exact { list.new ≡ specs.remove_spec pid list.old }
+    ensures found_iff { result ≡ specs.contains_spec pid list.old }
+{
+    let n = list.len();
+    let mut out: Vec<u64> = Vec::new();
+    let mut found = false;
+    let mut i: usize = 0;
+    'rem: while i < n {
+        let cur = list[i];
+        if !found && cur == pid {
+            found = true;
+        } else {
+            out.push(cur);
+        }
+        i += 1;
+    }
+    *list = out;
+    found
+}
+
+/// Spawns a new task with `pid` at the tail of `ready`.
+/// Rejects duplicate PIDs already in `ready` or `blocked`.
+#[total]
+pub fn sched_spawn(ready: &mut Vec<u64>, blocked: &[u64], pid: u64) -> bool
+    ensures ok {
+        result ≡ true
+        → (ready.new ≡ ready.old ++ [ pid ])
+          × (specs.contains_spec pid ready.old ≡ false)
+          × (specs.contains_spec pid blocked.now ≡ false)
+    }
+    ensures err { result ≡ false → ready.new ≡ ready.old }
+{
+    if contains_pid(ready.as_slice(), pid) || contains_pid(blocked, pid) {
+        return false;
+    }
+    ready.push(pid);
+    true
+}
+
+/// Dispatches the head task from `ready` and rotates it to the tail (FIFO round-robin).
+#[total]
+pub fn sched_tick_rr(ready: &mut Vec<u64>) -> Option<u64>
+    ensures exact { ready.new ≡ specs.tick_rr_spec ready.old }
+    ensures none_case { result ≡ None → ready.old ≡ [] }
+    ensures some_case {
+        (p : ℕ) → result ≡ Some p
+        → (ready.new ≡ drop 1 ready.old ++ [ p ])
+          × (get_elem? ready.old 0 ≡ Some p)
+    }
+{
+    if ready.is_empty() {
+        return None;
+    }
+    let head = ready[0];
+    let n = ready.len();
+    let mut next: Vec<u64> = Vec::new();
+    let mut i: usize = 1;
+    'rot: while i < n {
+        next.push(ready[i]);
+        i += 1;
+    }
+    next.push(head);
+    *ready = next;
+    Some(head)
+}
+
+/// Moves `pid` from `ready` to `blocked`, preserving FIFO order of remaining ready tasks.
+#[total]
+pub fn sched_block(ready: &mut Vec<u64>, blocked: &mut Vec<u64>, pid: u64) -> bool
+    ensures ok {
+        result ≡ true
+        → (ready.new ≡ specs.remove_spec pid ready.old)
+          × (blocked.new ≡ blocked.old ++ [ pid ])
+    }
+    ensures err {
+        result ≡ false → (ready.new ≡ ready.old) × (blocked.new ≡ blocked.old)
+    }
+{
+    if !remove_pid(ready, pid) {
+        return false;
+    }
+    blocked.push(pid);
+    true
+}
+
+/// Moves `pid` from `blocked` to the tail of `ready`.
+#[total]
+pub fn sched_wake(ready: &mut Vec<u64>, blocked: &mut Vec<u64>, pid: u64) -> bool
+    ensures ok {
+        result ≡ true
+        → (blocked.new ≡ specs.remove_spec pid blocked.old)
+          × (ready.new ≡ ready.old ++ [ pid ])
+    }
+    ensures err {
+        result ≡ false → (ready.new ≡ ready.old) × (blocked.new ≡ blocked.old)
+    }
+{
+    if !remove_pid(blocked, pid) {
+        return false;
+    }
+    ready.push(pid);
+    true
+}

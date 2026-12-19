@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_bloom.crate.given use bloom_init-given, bloom_union-given
+from Rattle.rattle_bloom.specs use bloom_union_spec
+from RattleGenerated.Prelude use drop, length, take, ◌++◌, ◌≡◌
+from native.List use replicate
+
+abbrev pub bloom_init {𝓁} : bloom_init-given {𝓁, _}
+bloom_init = record {
+  init = λ now.
+      (now.i ≤ 32)
+      × (length now.filter.old ≡ 32)
+      × (now.filter.old ≡ replicate now.i 0 ++ drop now.i now.args.filter.old);
+  init-measure = λ now. 32 - now.i;
+}
+
+abbrev pub bloom_union {𝓁} : bloom_union-given {𝓁, _}
+bloom_union = record {
+  or_loop = λ now.
+      (now.i ≤ 32)
+      × (length now.dst.old ≡ 32)
+      × (now.dst.old ≡ bloom_union_spec (take now.i now.args.dst.old) (take now.i now.args.other.now) ++ drop now.i now.args.dst.old);
+  or_loop-measure = λ now. 32 - now.i;
+}

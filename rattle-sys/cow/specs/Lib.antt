@@ -1,0 +1,18 @@
+-- Specifications for a verified Copy-on-Write (CoW) snapshot key-value store.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub EntrySpec : Type 0
+EntrySpec = ℕ × ℕ
+
+abbrev pub cow_get_spec : List EntrySpec → ℕ → Option ℕ
+cow_get_spec [] _ = None
+cow_get_spec (e ∷ rest) k = cond (eqb e.0 k) (Some e.1) (cow_get_spec rest k)
+
+abbrev pub cow_set_spec : List EntrySpec → ℕ → ℕ → List EntrySpec
+cow_set_spec [] k v = [ (k, v) ]
+cow_set_spec (e ∷ rest) k v =
+    cond (eqb e.0 k) ((k, v) ∷ rest) (e ∷ cow_set_spec rest k v)

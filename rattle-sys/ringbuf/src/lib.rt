@@ -1,0 +1,100 @@
+//! Verified fixed-capacity FIFO SPSC ring buffer (`RB_CAP = 8`).
+
+#![targets("x86_64-linux")]
+
+ghost {
+    from native.List use get_or, replicate, set
+};
+
+pub const RB_CAP: usize = 8;
+
+/// Fixed-capacity ring buffer storing up to `RB_CAP` `u64` items in FIFO order.
+#[derive(Drop)]
+pub struct RingBuf {
+    pub buf: [u64; 8],
+    pub head: usize,
+    pub count: usize,
+}
+
+/// Initializes an empty ring buffer with `head = 0` and `count = 0`.
+#[total]
+pub fn rb_init(rb: &mut RingBuf)
+    ensures {
+        (rb.new.buf ≡ replicate 8 0)
+        × (rb.new.head ≡ 0)
+        × (rb.new.count ≡ 0)
+    }
+{
+    rb.buf = [0u64; 8];
+    rb.head = 0;
+    rb.count = 0;
+}
+
+/// Returns the number of elements currently buffered.
+#[total]
+pub fn rb_len(rb: &RingBuf) -> usize
+    ensures { result ≡ rb.now.count }
+{
+    rb.count
+}
+
+/// Pushes `val` onto the tail of the FIFO ring buffer.
+/// Returns `false` and leaves `rb` unchanged when the buffer is full (`count == RB_CAP`).
+#[total]
+pub fn rb_push(rb: &mut RingBuf, val: u64) -> bool
+    requires { (rb.old.head < 8) × (rb.old.count ≤ 8) }
+    ensures bounds { (rb.new.head < 8) × (rb.new.count ≤ 8) }
+    ensures ok {
+        result ≡ true
+        → (rb.old.count < 8)
+          × (rb.new.buf ≡ set rb.old.buf ((rb.old.head + rb.old.count) % 8) val)
+          × (rb.new.head ≡ rb.old.head)
+          × (rb.new.count ≡ rb.old.count + 1)
+    }
+    ensures err {
+        result ≡ false
+        → (rb.old.count ≡ 8)
+          × (rb.new.buf ≡ rb.old.buf)
+          × (rb.new.head ≡ rb.old.head)
+          × (rb.new.count ≡ rb.old.count)
+    }
+{
+    if rb.count >= RB_CAP {
+        return false;
+    }
+    let idx = (rb.head + rb.count) % RB_CAP;
+    rb.buf[idx] = val;
+    rb.count += 1;
+    true
+}
+
+/// Pops and returns the oldest item from the head of the FIFO ring buffer.
+/// Returns `None` and leaves `rb` unchanged when empty (`count == 0`).
+#[total]
+pub fn rb_pop(rb: &mut RingBuf) -> Option<u64>
+    requires { (rb.old.head < 8) × (rb.old.count ≤ 8) }
+    ensures bounds { (rb.new.head < 8) × (rb.new.count ≤ 8) }
+    ensures none_case {
+        result ≡ None
+        → (rb.old.count ≡ 0)
+          × (rb.new.buf ≡ rb.old.buf)
+          × (rb.new.head ≡ rb.old.head)
+          × (rb.new.count ≡ 0)
+    }
+    ensures some_case {
+        (v : ℕ) → result ≡ Some v
+        → (0 < rb.old.count)
+          × (v ≡ get_or rb.old.buf rb.old.head 0)
+          × (rb.new.buf ≡ rb.old.buf)
+          × (rb.new.head ≡ (rb.old.head + 1) % 8)
+          × (rb.new.count ≡ rb.old.count - 1)
+    }
+{
+    if rb.count == 0 {
+        return None;
+    }
+    let val = rb.buf[rb.head];
+    rb.head = (rb.head + 1) % RB_CAP;
+    rb.count -= 1;
+    Some(val)
+}

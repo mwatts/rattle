@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_lock.specs use
+    LockSpec, MAX_READERS, MutualExclusion, lock_acquire_exclusive_spec,
+    lock_acquire_shared_spec, lock_init_spec, lock_release_exclusive_spec,
+    lock_release_shared_spec
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, true, ◌&&◌, ◌≡◌, ◌≢◌
+from std.Path use refl
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named Shared/Exclusive Lock Safety Theorems
+
+pub mutual_exclusion_init : MutualExclusion lock_init_spec
+mutual_exclusion_init h = absurd (h refl)
+
+pub mutual_exclusion_acquire_shared : (s : LockSpec)
+    → MutualExclusion s
+    → MutualExclusion (lock_acquire_shared_spec s).0
+mutual_exclusion_acquire_shared (readers, writer_id) mutex =
+    grind_qf mutex
+
+pub mutual_exclusion_acquire_exclusive : (s : LockSpec) (wid : ℕ)
+    → MutualExclusion s
+    → MutualExclusion (lock_acquire_exclusive_spec s wid).0
+mutual_exclusion_acquire_exclusive (readers, writer_id) wid mutex =
+    grind_qf mutex
+
+pub mutual_exclusion_release_shared : (s : LockSpec)
+    → MutualExclusion s
+    → MutualExclusion (lock_release_shared_spec s).0
+mutual_exclusion_release_shared (readers, writer_id) mutex =
+    grind_qf mutex
+
+pub mutual_exclusion_release_exclusive : (s : LockSpec) (wid : ℕ)
+    → MutualExclusion s
+    → MutualExclusion (lock_release_exclusive_spec s wid).0
+mutual_exclusion_release_exclusive (readers, writer_id) wid mutex =
+    grind_qf mutex
+
+pub shared_compatible : (readers : ℕ)
+    → readers < MAX_READERS
+    → lock_acquire_shared_spec (readers, 0) ≡ ((readers + 1, 0), true)
+shared_compatible readers lt =
+    grind_qf lt
+
+pub exclusive_release_frees : (readers wid : ℕ)
+    → 0 < wid
+    → lock_release_exclusive_spec (readers, wid) wid ≡ ((readers, 0), true)
+exclusive_release_frees readers wid pos =
+    grind_qf pos

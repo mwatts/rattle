@@ -1,0 +1,35 @@
+-- Specifications for a verified deterministic OS round-robin task scheduler.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Membership predicate & boolean check.
+abbrev pub InList : ℕ → List ℕ → Type 0
+InList _ [] = ⊥
+InList x (y ∷ ys) = (x ≡ y) ⊎ InList x ys
+
+abbrev pub contains_spec : ℕ → List ℕ → Bool
+contains_spec _ [] = false
+contains_spec x (y ∷ ys) = cond (eqb x y) true (contains_spec x ys)
+
+-- Pairwise distinct PIDs.
+abbrev pub NoDup : List ℕ → Type 0
+NoDup [] = Unit {0}
+NoDup (x ∷ xs) = (contains_spec x xs ≡ false) × NoDup xs
+
+-- Remove first occurrence of `pid`, preserving FIFO order of remaining tasks.
+abbrev pub remove_spec : ℕ → List ℕ → List ℕ
+remove_spec _ [] = []
+remove_spec pid (x ∷ xs) = cond (eqb x pid) xs (x ∷ remove_spec pid xs)
+
+-- Round-robin tick: rotate head to tail.
+abbrev pub tick_rr_spec : List ℕ → List ℕ
+tick_rr_spec [] = []
+tick_rr_spec (p ∷ rest) = rest ++ [ p ]
+
+-- Total task count across ready and blocked queues.
+abbrev pub total_tasks : List ℕ → List ℕ → ℕ
+total_tasks ready blocked = length ready + length blocked

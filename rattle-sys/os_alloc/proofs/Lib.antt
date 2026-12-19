@@ -1,0 +1,108 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.rattle_os_alloc.crate.needs use
+    alloc_init-init-preserved-goal, alloc_init-returns-goal
+from Rattle.rattle_os_alloc.specs use
+    ValidBitmap, free_count_spec, mark_free_spec, mark_used_spec, used_count_spec
+from RattleGenerated.Prelude use None, Some, length, take, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length-set, replicate, set, take-length
+from std.List use List, [], append-nil
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil)
+
+-- ---- Self-contained set/get_elem? lemmas
+
+get_elem?_set_eq : (xs : List ℕ) (idx v : ℕ)
+    → idx < length xs
+    → get_elem? (set xs idx v) idx ≡ Some v
+get_elem?_set_eq [] _ _ h = absurd (omega only h)
+get_elem?_set_eq (_ ∷ _) zero _ _ = refl
+get_elem?_set_eq (_ ∷ xs) (suc idx) v h = get_elem?_set_eq xs idx v (omega only h)
+
+get_elem?_set_ne : (xs : List ℕ) (idx other v : ℕ)
+    → idx ≢ other
+    → get_elem? (set xs idx v) other ≡ get_elem? xs other
+get_elem?_set_ne [] _ _ _ _ = refl
+get_elem?_set_ne (_ ∷ _) zero zero _ ne = absurd (ne refl)
+get_elem?_set_ne (_ ∷ _) zero (suc _) _ _ = refl
+get_elem?_set_ne (_ ∷ _) (suc _) zero _ _ = refl
+get_elem?_set_ne (_ ∷ xs) (suc idx) (suc other) v ne =
+    get_elem?_set_ne xs idx other v (λ eq. ne (ap suc eq))
+
+-- ---- Named Physical Frame Allocator Theorems
+
+pub no_double_alloc : (frames : List ℕ) (idx : ℕ)
+    → idx < length frames
+    → get_elem? (mark_used_spec frames idx) idx ≡ Some 1
+no_double_alloc frames idx lt = get_elem?_set_eq frames idx 1 lt
+
+pub no_double_alloc_other : (frames : List ℕ) (idx other : ℕ)
+    → idx ≢ other
+    → get_elem? (mark_used_spec frames idx) other ≡ get_elem? frames other
+no_double_alloc_other frames idx other ne = get_elem?_set_ne frames idx other 1 ne
+
+pub free_restores_frame : (frames : List ℕ) (idx : ℕ)
+    → idx < length frames
+    → get_elem? (mark_free_spec frames idx) idx ≡ Some 0
+free_restores_frame frames idx lt = get_elem?_set_eq frames idx 0 lt
+
+pub free_restores_other : (frames : List ℕ) (idx other : ℕ)
+    → idx ≢ other
+    → get_elem? (mark_free_spec frames idx) other ≡ get_elem? frames other
+free_restores_other frames idx other ne = get_elem?_set_ne frames idx other 0 ne
+
+pub frame_conservation : (frames : List ℕ)
+    → ValidBitmap frames
+    → used_count_spec frames + free_count_spec frames ≡ length frames
+frame_conservation [] _ = refl
+frame_conservation (b ∷ rest) (vb, vr) =
+    let ih = frame_conservation rest vr in
+    elim vb [
+      | inl b0 ↦ grind_qf (b0, ih)
+      | inr b1 ↦ grind_qf (b1, ih)
+    ]
+
+-- ---- Crate goal proofs
+
+take_set_eq : (xs : List ℕ) (i : ℕ) (v : ℕ)
+    → i < length xs
+    → take (suc i) (set xs i v) ≡ take i xs ++ [ v ]
+take_set_eq [] _ _ h = absurd (omega only h)
+take_set_eq (_ ∷ _) zero v _ = refl
+take_set_eq (x ∷ xs) (suc i) v h =
+    ap (λ t. x ∷ t) (take_set_eq xs i v (omega only h))
+
+replicate_suc_snoc : (n v : ℕ) → replicate (suc n) v ≡ replicate n v ++ [ v ]
+unfolding replicate
+replicate_suc_snoc zero _ = refl
+replicate_suc_snoc (suc n) v = ap (λ t. v ∷ t) (replicate_suc_snoc n v)
+
+pub alloc_init-init-preserved {𝓁} : alloc_init-init-preserved-goal {𝓁}
+alloc_init-init-preserved known =
+    let ih = known.init.invariant in
+    let i = known.init.i in
+    let len_ok : length (set known.init.frames i 0) ≡ 64 =
+      length-set known.init.frames i 0 ∙ ih.1 in
+    let tk_eq : take (suc i) (set known.init.frames i 0) ≡ replicate (suc i) 0 =
+      take_set_eq known.init.frames i 0 (omega only (known.init-test.is, ih.1))
+      ∙ ap (λ t. t ++ [ 0 ]) ih.2
+      ∙ sym (replicate_suc_snoc i 0) in
+    let i_suc : known.i.result ≡ suc i = omega only known.i.is in
+    (omega only (known.init-test.is, known.i.is),
+      len_ok,
+      ap (λ m. take m (set known.init.frames i 0)) i_suc
+      ∙ tk_eq
+      ∙ ap (λ m. replicate m 0) (sym i_suc))
+
+pub alloc_init-returns {𝓁} : alloc_init-returns-goal {𝓁}
+alloc_init-returns known =
+    let ih = known.init.invariant in
+    let i_eq : known.init.i ≡ 64 = omega only (known.init-test.is, ih.0) in
+    let t_all : take 64 known.init.frames ≡ known.init.frames =
+      ap (λ m. take m known.init.frames) (sym ih.1) ∙ take-length known.init.frames in
+    known.end-frames ∙ sym t_all ∙ ap (λ m. take m known.init.frames) (sym i_eq) ∙ ih.2 ∙ ap (λ m. replicate m 0) i_eq

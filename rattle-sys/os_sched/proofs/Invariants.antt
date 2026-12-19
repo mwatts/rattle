@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_os_sched.crate.given use
+    contains_pid-given, remove_pid-given, sched_tick_rr-given
+from Rattle.rattle_os_sched.specs use contains_spec, remove_spec
+from RattleGenerated.Prelude use Bool, drop, false, length, take, true, ◌++◌, ◌≡◌
+from std.List use List
+
+abbrev pub remove_step : Bool → ℕ → List ℕ → List ℕ
+remove_step true _ rest = rest
+remove_step false pid rest = remove_spec pid rest
+
+abbrev pub found_step : Bool → ℕ → List ℕ → Bool
+found_step true _ _ = true
+found_step false pid rest = contains_spec pid rest
+
+abbrev pub contains_pid {𝓁} : contains_pid-given {𝓁, _}
+contains_pid = record {
+  chk = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.list.now)
+      × (contains_spec now.args.pid (drop now.i now.args.list.now)
+         ≡ contains_spec now.args.pid now.args.list.now);
+  chk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub remove_pid {𝓁} : remove_pid-given {𝓁, _}
+remove_pid = record {
+  rem = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.list.old)
+      × (now.out ++ remove_step now.found now.args.pid (drop now.i now.args.list.old)
+         ≡ remove_spec now.args.pid now.args.list.old)
+      × (found_step now.found now.args.pid (drop now.i now.args.list.old)
+         ≡ contains_spec now.args.pid now.args.list.old);
+  rem-measure = λ now. now.n - now.i;
+}
+
+abbrev pub sched_tick_rr {𝓁} : sched_tick_rr-given {𝓁, _}
+sched_tick_rr = record {
+  rot = λ now.
+      (1 ≤ now.i)
+      × (now.i ≤ now.n)
+      × (now.n ≡ length now.args.ready.old)
+      × (now.next ++ drop now.i now.args.ready.old ≡ drop 1 now.args.ready.old);
+  rot-measure = λ now. now.n - now.i;
+}

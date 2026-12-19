@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_lsm.crate.given use
+    is_sorted_keys-given, merge_runs-given, run_decode-given, run_encode-given
+from Rattle.rattle_lsm.specs use
+    RUN_MAGIC, SortedKeys, decode_entries, encode_entries, is_sorted_bool, le32, merge_keys,
+    merge_vals
+from RattleGenerated.Prelude use drop, length, take, ◌++◌, ◌≡◌
+
+abbrev pub is_sorted_keys {𝓁} : is_sorted_keys-given {𝓁, _}
+is_sorted_keys = record {
+  chk = λ now.
+      (now.i < now.n)
+      × (now.n ≡ length now.args.keys.now)
+      × (is_sorted_bool (take (suc now.i) now.args.keys.now) ≡ RattleGenerated.Prelude.true)
+      × SortedKeys (take (suc now.i) now.args.keys.now);
+  chk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub run_encode {𝓁} : run_encode-given {𝓁, _}
+run_encode = record {
+  enc = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.keys.now)
+      × (now.out ≡ le32 RUN_MAGIC ++ le32 now.n ++ encode_entries (take now.i now.args.keys.now) (take now.i now.args.vals.now));
+  enc-measure = λ now. now.n - now.i;
+}
+
+abbrev pub run_decode {𝓁} : run_decode-given {𝓁, _}
+run_decode = record {
+  dec = λ now.
+      (now.i ≤ now.count)
+      × (decode_entries now.count now.after_hdr.now
+         ≡ let rest = decode_entries (now.count - now.i) (drop (now.i * 16) now.after_hdr.now) in
+           (now.keys ++ rest.0, now.vals ++ rest.1))
+      × (length now.keys ≡ now.i)
+      × (length now.vals ≡ now.i);
+  dec-measure = λ now. now.count - now.i;
+}
+
+abbrev pub merge_runs {𝓁} : merge_runs-given {𝓁, _}
+merge_runs = record {
+  merge = λ now.
+      (now.i ≤ now.n_old)
+      × (now.j ≤ now.n_new)
+      × (now.n_old ≡ length now.args.older_k.now)
+      × (now.n_new ≡ length now.args.newer_k.now)
+      × (now.out_k ++ merge_keys (drop now.i now.args.older_k.now) (drop now.j now.args.newer_k.now)
+         ≡ merge_keys now.args.older_k.now now.args.newer_k.now)
+      × (now.out_v ++ merge_vals (drop now.i now.args.older_k.now) (drop now.i now.args.older_v.now)
+           (drop now.j now.args.newer_k.now) (drop now.j now.args.newer_v.now)
+         ≡ merge_vals now.args.older_k.now now.args.older_v.now now.args.newer_k.now now.args.newer_v.now);
+  merge-measure = λ now. (now.n_old - now.i) + (now.n_new - now.j);
+}

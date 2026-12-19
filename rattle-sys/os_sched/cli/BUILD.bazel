@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "os_sched_cli",
+    deps = [
+        "//:rattle_sys",
+        "//os_sched:rattle_os_sched",
+        "@rattle//library/std",
+    ],
+)

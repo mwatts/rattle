@@ -1,0 +1,59 @@
+//! Verified token-bucket rate limiter with clamped refill and exact deduction.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// Token-bucket state holding available `tokens` and maximum capacity `cap`.
+#[derive(Copy, Clone, Drop)]
+pub struct Bucket {
+    pub tokens: u64,
+    pub cap: u64,
+}
+
+impl Model for Bucket {
+    ghost Value = { ℕ × ℕ };
+    ghost Bucket = { λ tokens cap. (tokens, cap) };
+}
+
+/// Initializes a full token bucket with `tokens = cap`.
+#[total]
+pub fn tb_init(cap: u64) -> Bucket
+    ensures { result ≡ specs.tb_init_spec cap }
+    ensures { result.0 ≤ result.1 }
+{
+    Bucket { tokens: cap, cap }
+}
+
+/// Refills the bucket by `add` tokens, saturating at `cap`.
+#[total]
+pub fn tb_refill(b: &mut Bucket, add: u64)
+    requires { b.old.0 ≤ b.old.1 }
+    ensures { b.new ≡ specs.tb_refill_spec b.old add }
+    ensures bounded { b.new.0 ≤ b.new.1 }
+    ensures mono { b.old.0 ≤ b.new.0 }
+{
+    let avail = b.cap - b.tokens;
+    if add < avail {
+        b.tokens += add;
+    } else {
+        b.tokens = b.cap;
+    }
+}
+
+/// Attempts to consume `cost` tokens. Returns `false` without mutating `b` if insufficient.
+#[total]
+pub fn tb_take(b: &mut Bucket, cost: u64) -> bool
+    requires { b.old.0 ≤ b.old.1 }
+    ensures { (b.new, result) ≡ specs.tb_take_spec b.old cost }
+    ensures bounded { b.new.0 ≤ b.new.1 }
+    ensures ok { result ≡ true → (cost ≤ b.old.0) × (b.new.0 ≡ b.old.0 - cost) }
+    ensures err { result ≡ false → (b.old.0 < cost) × (b.new ≡ b.old) }
+{
+    if b.tokens < cost {
+        false
+    } else {
+        b.tokens -= cost;
+        true
+    }
+}

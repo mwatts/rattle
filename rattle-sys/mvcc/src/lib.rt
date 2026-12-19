@@ -1,0 +1,85 @@
+//! Verified MVCC snapshot version chain supporting descending timestamp writes,
+//! snapshot reads, and safe garbage collection.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// A single versioned value tagged with its commit timestamp.
+#[derive(Copy, Clone, Drop)]
+pub struct Version {
+    pub ts: u64,
+    pub val: u64,
+}
+
+impl Model for Version {
+    ghost Value = { ℕ × ℕ };
+    ghost Version = { λ ts val. (ts, val) };
+}
+
+/// Inserts `(ts, val)` into a version chain kept strictly descending by `ts`.
+/// If a version already exists at `ts`, its value is replaced in place.
+#[total]
+pub fn mvcc_put(chain: &mut Vec<Version>, ts: u64, val: u64)
+    ensures { chain.new ≡ specs.insert_ver_spec ts val chain.old }
+{
+    let n = chain.len();
+    let mut out: Vec<Version> = Vec::new();
+    let mut inserted = false;
+    let mut i: usize = 0;
+    'ins: while i < n {
+        let entry = chain[i];
+        if !inserted && entry.ts < ts {
+            out.push(Version { ts, val });
+            out.push(entry);
+            inserted = true;
+        } else if !inserted && entry.ts == ts {
+            out.push(Version { ts, val });
+            inserted = true;
+        } else {
+            out.push(entry);
+        }
+        i += 1;
+    }
+    if !inserted {
+        out.push(Version { ts, val });
+    }
+    *chain = out;
+}
+
+/// Returns the newest value in `chain` whose timestamp is `<= read_ts`.
+#[total]
+pub fn mvcc_read(chain: &[Version], read_ts: u64) -> Option<u64>
+    ensures { result ≡ specs.read_spec chain.now read_ts }
+{
+    let n = chain.len();
+    let mut i: usize = 0;
+    'rd: while i < n {
+        let entry = chain[i];
+        if entry.ts <= read_ts {
+            return Some(entry.val);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Retains every version with `ts > min_active_ts` plus the newest version
+/// with `ts <= min_active_ts`, dropping all strictly superseded older versions.
+#[total]
+pub fn mvcc_gc(chain: &mut Vec<Version>, min_active_ts: u64)
+    ensures { chain.new ≡ specs.gc_spec min_active_ts chain.old }
+{
+    let n = chain.len();
+    let mut out: Vec<Version> = Vec::new();
+    let mut i: usize = 0;
+    'gc: while i < n {
+        let entry = chain[i];
+        out.push(entry);
+        if entry.ts <= min_active_ts {
+            break;
+        }
+        i += 1;
+    }
+    *chain = out;
+}

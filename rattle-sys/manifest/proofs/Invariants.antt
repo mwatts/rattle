@@ -1,0 +1,63 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattle_manifest.crate.given use
+    apply_edit-given, decode_edit-given, encode_edit-given, remove_run-given,
+    replay_edit_records-given
+from Rattle.rattle_manifest.specs use
+    TAG_COMPACT, decode_u64_list, encode_u64_list, eval_edit_records, le32, remove_run_spec,
+    remove_runs_spec
+from RattleGenerated.Prelude use None, Option, Some, drop, length, take, ◌++◌, ◌∷◌, ◌≡◌
+from std.List use []
+
+abbrev pub encode_edit {𝓁} : encode_edit-given {𝓁, _}
+encode_edit = record {
+  enc = λ now.
+      (now.i ≤ now.count)
+      × (now.count ≡ length now.rems.now)
+      × (now.out.old ≡ now.args.out.old ++ [ TAG_COMPACT ] ++ le32 now.count ++ encode_u64_list (take now.i now.rems.now));
+  enc-measure = λ now. now.count - now.i;
+}
+
+abbrev pub decode_edit {𝓁} : decode_edit-given {𝓁, _}
+decode_edit = record {
+  dec = λ now.
+      (now.i ≤ now.count)
+      × (length now.rems ≡ now.i)
+      × (decode_u64_list now.count (drop 4 now.rest.now)
+         ≡ elim (decode_u64_list (now.count - now.i) now.cur.now) [
+             | None ↦ None
+             | Some pair ↦ Some (now.rems ++ pair.0, pair.1)
+           ]);
+  dec-measure = λ now. now.count - now.i;
+}
+
+abbrev pub remove_run {𝓁} : remove_run-given {𝓁, _}
+remove_run = record {
+  rem = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.vs.old)
+      × (now.out ≡ remove_run_spec now.args.rid (take now.i now.args.vs.old));
+  rem-measure = λ now. now.n - now.i;
+}
+
+abbrev pub apply_edit {𝓁} : apply_edit-given {𝓁, _}
+apply_edit = record {
+  comp = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.rems.now)
+      × (remove_runs_spec (drop now.i now.rems.now) now.vs.old
+         ≡ remove_runs_spec now.rems.now now.args.vs.old);
+  comp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub replay_edit_records {𝓁} : replay_edit_records-given {𝓁, _}
+replay_edit_records = record {
+  replay = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.recs.now)
+      × (eval_edit_records (drop now.i now.args.recs.now) now.vs
+         ≡ eval_edit_records now.args.recs.now []);
+  replay-measure = λ now. now.n - now.i;
+}

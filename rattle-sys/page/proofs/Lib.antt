@@ -1,0 +1,1246 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.rattle_page.crate.needs use
+    page_compact-compact-preserved-goal, page_compact-overflow_sub-cur_free-goal,
+    page_compact-returns-clause-bounds-goal, page_compact-returns-clause-checksum-goal,
+    page_compact-returns-clause-live-goal, page_compact-split_at-after_off-requires-goal,
+    page_compact-split_at-payload-requires-goal, page_delete-returns-clause-deleted-goal,
+    page_get-split_at-after_off-requires-goal, page_get-split_at-payload-requires-goal,
+    page_init-returns-goal, page_insert-returns-clause-ok-goal,
+    page_is_valid-check-preserved-goal, page_is_valid-returns-goal, write_bytes_at-returns-goal
+from Rattle.rattle_page.specs use
+    AllSlotsValid, PageBoundsValid, SlotValid, checksum_of, delete_page_spec, free_end_of,
+    init_page_spec, insert_page_spec, magic_of, page_get_spec, read_u32_spec, slot_count_of,
+    slot_len_of, slot_live_len, slot_off_of, sum_live_lens, verify_checksum_spec, with_checksum,
+    write_bytes_spec, write_u32_spec
+from Rattle.rattle_sys.specs use
+    AreBytes, crc32c_bit, crc32c_bits, crc32c_bytes, crc32c_fold, crc32c_poly,
+    crc32c_update_byte, le32, of_le32
+from RattleChecker.Goals.EachItem use EachItem
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, bit_xor, cond, drop, eqb, false, length, ltb, min, take, true,
+    ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_xor-lt-two-pow
+from native.List use
+    drop-append_of_le, drop-drop, drop-take, drop_left, drop_of_length-le, length-append,
+    length-drop, length-take, length-take_of_le, replicate, take-append-drop,
+    take-append_of_le, take-take, take_left, take_of_length-le
+from native.Nat use pow-add
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Little-endian u32 codec & CRC32C range helpers
+
+pub length-le : (k n : ℕ) → length (little_endian k n) ≡ k
+length-le zero _ = refl
+length-le (suc k) n = ap suc (length-le k (n / 256))
+
+pub of_le-le : (k n : ℕ) → n < 2 ^ (8 * k) → of_little_endian (little_endian k n) ≡ n
+of_le-le zero n fits = omega only fits
+of_le-le (suc k) n fits =
+    let exp_eq : 8 * suc k ≡ 8 + 8 * k = omega only in
+    let split : 2 ^ (8 * suc k) ≡ 2 ^ 8 * 2 ^ (8 * k) =
+      ap (λ e. 2 ^ e) exp_eq ∙ pow-add 2 8 (8 * k) in
+    let ih = of_le-le k (n / 256) (omega only (fits, split)) in
+    omega only ih
+
+pub of_le32-le32 : (n : ℕ) → n < 2 ^ 32 → of_le32 (le32 n) ≡ n
+of_le32-le32 n lt = of_le-le 4 n lt
+
+each_item_to_are_bytes : (xs : List ℕ) → EachItem {0, 0} ℕ (λ item. item < 2 ^ 8) xs → AreBytes xs
+each_item_to_are_bytes [] _ = tt
+each_item_to_are_bytes (x ∷ xs) h =
+    let hx : x < 256 = omega only (h 0 x refl) in
+    (hx, each_item_to_are_bytes xs (λ i y eq. h (suc i) y eq))
+
+are_bytes_drop : (k : ℕ) (xs : List ℕ) → AreBytes xs → AreBytes (drop k xs)
+are_bytes_drop zero _ h = h
+are_bytes_drop (suc _) [] _ = tt
+are_bytes_drop (suc k) (_ ∷ xs) (_, hs) = are_bytes_drop k xs hs
+
+crc32c_bit-lt : (c : ℕ) → c < 2 ^ 32 → crc32c_bit c < 2 ^ 32
+crc32c_bit-lt c c_lt =
+    let xor_lt : bit_xor (c / 2) crc32c_poly < 2 ^ 32 =
+      bit_xor-lt-two-pow 32 (c / 2) crc32c_poly (omega only c_lt) (omega only) in
+    grind only (c_lt, xor_lt)
+
+crc32c_bits-lt : (k c : ℕ) → c < 2 ^ 32 → crc32c_bits k c < 2 ^ 32
+crc32c_bits-lt zero c c_lt = c_lt
+crc32c_bits-lt (suc k) c c_lt = crc32c_bits-lt k (crc32c_bit c) (crc32c_bit-lt c c_lt)
+
+crc32c_update_byte-lt : (crc b : ℕ) → crc < 2 ^ 32 → b < 256 → crc32c_update_byte crc b < 2 ^ 32
+crc32c_update_byte-lt crc b crc_lt b_lt =
+    crc32c_bits-lt 8 (bit_xor crc b) (bit_xor-lt-two-pow 32 crc b crc_lt (omega only b_lt))
+
+crc32c_fold-lt : (crc : ℕ) (xs : List ℕ) → crc < 2 ^ 32 → AreBytes xs → crc32c_fold crc xs < 2 ^ 32
+crc32c_fold-lt crc [] crc_lt _ = crc_lt
+crc32c_fold-lt crc (b ∷ xs) crc_lt (b_lt, xs_ok) =
+    crc32c_fold-lt (crc32c_update_byte crc b) xs (crc32c_update_byte-lt crc b crc_lt b_lt) xs_ok
+
+pub crc32c_bytes-lt : (xs : List ℕ) → AreBytes xs → crc32c_bytes xs < 2 ^ 32
+crc32c_bytes-lt xs xs_ok =
+    bit_xor-lt-two-pow 32 (crc32c_fold 0xFFFFFFFF xs) 0xFFFFFFFF
+      (crc32c_fold-lt 0xFFFFFFFF xs (omega only) xs_ok) (omega only)
+
+-- ---- Byte-region write/read frame lemmas
+
+pub length-write_bytes : (xs : List ℕ) (off : ℕ) (bs : List ℕ)
+    → off + length bs ≤ length xs
+    → length (write_bytes_spec xs off bs) ≡ length xs
+length-write_bytes xs off bs fit =
+    let l_take : length (take off xs) ≡ off = length-take_of_le off xs (omega only fit) in
+    let l_drop : length (drop (off + length bs) xs) ≡ length xs - (off + length bs) =
+      length-drop (off + length bs) xs in
+    omega only (length-append (take off xs ++ bs) (drop (off + length bs) xs),
+      length-append (take off xs) bs, l_take, l_drop, fit)
+
+pub length-write_u32 : (xs : List ℕ) (off val : ℕ)
+    → off + 4 ≤ length xs
+    → length (write_u32_spec xs off val) ≡ length xs
+length-write_u32 xs off val fit =
+    let l4 : length (le32 val) ≡ 4 = length-le 4 val in
+    let l_take : length (take off xs) ≡ off = length-take_of_le off xs (omega only fit) in
+    let l_drop : length (drop (off + 4) xs) ≡ length xs - (off + 4) =
+      length-drop (off + 4) xs in
+    omega only (length-append (take off xs ++ le32 val) (drop (off + 4) xs),
+      length-append (take off xs) (le32 val), l_take, l4, l_drop, fit)
+
+pub take_drop_write_bytes_left : (xs : List ℕ) (off r len : ℕ) (bs : List ℕ)
+    → r + len ≤ off
+    → off + length bs ≤ length xs
+    → take len (drop r (write_bytes_spec xs off bs)) ≡ take len (drop r xs)
+take_drop_write_bytes_left xs off r len bs disj fit =
+    let l_take : length (take off xs) ≡ off = length-take_of_le off xs (omega only fit) in
+    let r_le : r ≤ length (take off xs) = omega only (l_take, disj) in
+    let len_le : len ≤ length (drop r (take off xs)) =
+      omega only (length-drop r (take off xs), l_take, disj) in
+    let assoc1 : write_bytes_spec xs off bs ≡ take off xs ++ (bs ++ drop (off + length bs) xs) =
+      append_assoc (take off xs) bs (drop (off + length bs) xs) in
+    let d1 : drop r (write_bytes_spec xs off bs)
+           ≡ drop r (take off xs) ++ (bs ++ drop (off + length bs) xs) =
+      ap (drop r) assoc1
+      ∙ drop-append_of_le r (take off xs) (bs ++ drop (off + length bs) xs) r_le in
+    let t1 : take len (drop r (write_bytes_spec xs off bs)) ≡ take len (drop r (take off xs)) =
+      ap (take len) d1
+      ∙ take-append_of_le len (drop r (take off xs)) (bs ++ drop (off + length bs) xs) len_le in
+    let min_eq : min len (off - r) ≡ len = omega only disj in
+    t1
+    ∙ ap (take len) (drop-take r off xs)
+    ∙ take-take len (off - r) (drop r xs)
+    ∙ ap (λ k. take k (drop r xs)) min_eq
+
+pub take_drop_write_u32_left : (xs : List ℕ) (off r len val : ℕ)
+    → r + len ≤ off
+    → off + 4 ≤ length xs
+    → take len (drop r (write_u32_spec xs off val)) ≡ take len (drop r xs)
+take_drop_write_u32_left xs off r len val disj fit =
+    let l4 : length (le32 val) ≡ 4 = length-le 4 val in
+    let fit' : off + length (le32 val) ≤ length xs = omega only (fit, l4) in
+    take_drop_write_bytes_left xs off r len (le32 val) disj fit'
+
+pub take_drop_write_bytes_same : (xs : List ℕ) (off : ℕ) (bs : List ℕ)
+    → off + length bs ≤ length xs
+    → take (length bs) (drop off (write_bytes_spec xs off bs)) ≡ bs
+take_drop_write_bytes_same xs off bs fit =
+    let l_take : length (take off xs) ≡ off = length-take_of_le off xs (omega only fit) in
+    let assoc1 : write_bytes_spec xs off bs ≡ take off xs ++ (bs ++ drop (off + length bs) xs) =
+      append_assoc (take off xs) bs (drop (off + length bs) xs) in
+    let d : drop off (write_bytes_spec xs off bs) ≡ bs ++ drop (off + length bs) xs =
+      ap (drop off) assoc1
+      ∙ ap (λ k. drop k (take off xs ++ (bs ++ drop (off + length bs) xs))) (sym l_take)
+      ∙ drop_left (take off xs) (bs ++ drop (off + length bs) xs) in
+    ap (take (length bs)) d ∙ take_left bs (drop (off + length bs) xs)
+
+drop-append_right : (n : ℕ) (xs ys : List ℕ) → length xs ≤ n → drop n (xs ++ ys) ≡ drop (n - length xs) ys
+drop-append_right n [] ys _ = ap (λ k. drop k ys) (omega only)
+drop-append_right zero (_ ∷ _) _ le = absurd (omega only le)
+drop-append_right (suc n) (_ ∷ xs) ys le =
+    drop-append_right n xs ys (omega only le) ∙ ap (λ k. drop k ys) (omega only)
+
+pub drop_write_bytes_right : (xs : List ℕ) (off r : ℕ) (bs : List ℕ)
+    → off + length bs ≤ r
+    → off + length bs ≤ length xs
+    → drop r (write_bytes_spec xs off bs) ≡ drop r xs
+drop_write_bytes_right xs off r bs disj fit =
+    let l_take : length (take off xs) ≡ off = length-take_of_le off xs (omega only fit) in
+    let l_pref : length (take off xs ++ bs) ≡ off + length bs =
+      omega only (length-append (take off xs) bs, l_take) in
+    let r_ge : length (take off xs ++ bs) ≤ r = omega only (l_pref, disj) in
+    let shift : r - length (take off xs ++ bs) ≡ r - (off + length bs) =
+      omega only (l_pref, disj) in
+    let add_eq : (off + length bs) + (r - (off + length bs)) ≡ r = omega only disj in
+    drop-append_right r (take off xs ++ bs) (drop (off + length bs) xs) r_ge
+    ∙ ap (λ k. drop k (drop (off + length bs) xs)) shift
+    ∙ drop-drop (r - (off + length bs)) (off + length bs) xs
+    ∙ ap (λ k. drop k xs) add_eq
+
+pub drop_write_u32_right : (xs : List ℕ) (off r val : ℕ)
+    → off + 4 ≤ r
+    → off + 4 ≤ length xs
+    → drop r (write_u32_spec xs off val) ≡ drop r xs
+drop_write_u32_right xs off r val disj fit =
+    let l4 : length (le32 val) ≡ 4 = length-le 4 val in
+    let fit' : off + length (le32 val) ≤ length xs = omega only (fit, l4) in
+    let disj' : off + length (le32 val) ≤ r = omega only (disj, l4) in
+    drop_write_bytes_right xs off r (le32 val) disj' fit'
+
+pub read_write_u32_same : (xs : List ℕ) (off val : ℕ)
+    → off + 4 ≤ length xs
+    → val < 2 ^ 32
+    → read_u32_spec (write_u32_spec xs off val) off ≡ val
+read_write_u32_same xs off val fit val_lt =
+    let l4 : length (le32 val) ≡ 4 = length-le 4 val in
+    let l_take : length (take off xs) ≡ off = length-take_of_le off xs (omega only fit) in
+    let assoc1 : write_u32_spec xs off val ≡ take off xs ++ (le32 val ++ drop (off + 4) xs) =
+      append_assoc (take off xs) (le32 val) (drop (off + 4) xs) in
+    let d : drop off (write_u32_spec xs off val) ≡ le32 val ++ drop (off + 4) xs =
+      ap (drop off) assoc1
+      ∙ ap (λ k. drop k (take off xs ++ (le32 val ++ drop (off + 4) xs))) (sym l_take)
+      ∙ drop_left (take off xs) (le32 val ++ drop (off + 4) xs) in
+    let t : take 4 (drop off (write_u32_spec xs off val)) ≡ le32 val =
+      ap (take 4) d
+      ∙ ap (λ k. take k (le32 val ++ drop (off + 4) xs)) (sym l4)
+      ∙ take_left (le32 val) (drop (off + 4) xs) in
+    ap of_le32 t ∙ of_le32-le32 val val_lt
+
+pub read_write_u32_left : (xs : List ℕ) (off r val : ℕ)
+    → r + 4 ≤ off
+    → off + 4 ≤ length xs
+    → read_u32_spec (write_u32_spec xs off val) r ≡ read_u32_spec xs r
+read_write_u32_left xs off r val disj fit =
+    ap of_le32 (take_drop_write_u32_left xs off r 4 val disj fit)
+
+pub read_write_u32_right : (xs : List ℕ) (off r val : ℕ)
+    → off + 4 ≤ r
+    → off + 4 ≤ length xs
+    → read_u32_spec (write_u32_spec xs off val) r ≡ read_u32_spec xs r
+read_write_u32_right xs off r val disj fit =
+    ap (λ d. of_le32 (take 4 d)) (drop_write_u32_right xs off r val disj fit)
+
+pub read_write_bytes_left : (xs : List ℕ) (off r : ℕ) (bs : List ℕ)
+    → r + 4 ≤ off
+    → off + length bs ≤ length xs
+    → read_u32_spec (write_bytes_spec xs off bs) r ≡ read_u32_spec xs r
+read_write_bytes_left xs off r bs disj fit =
+    ap of_le32 (take_drop_write_bytes_left xs off r 4 bs disj fit)
+
+pub take_drop_write_u32_right : (xs : List ℕ) (off r len val : ℕ)
+    → off + 4 ≤ r
+    → off + 4 ≤ length xs
+    → take len (drop r (write_u32_spec xs off val)) ≡ take len (drop r xs)
+take_drop_write_u32_right xs off r len val disj fit =
+    ap (take len) (drop_write_u32_right xs off r val disj fit)
+
+pub take_drop_write_bytes_right : (xs : List ℕ) (off r len : ℕ) (bs : List ℕ)
+    → off + length bs ≤ r
+    → off + length bs ≤ length xs
+    → take len (drop r (write_bytes_spec xs off bs)) ≡ take len (drop r xs)
+take_drop_write_bytes_right xs off r len bs disj fit =
+    ap (take len) (drop_write_bytes_right xs off r bs disj fit)
+
+-- ---- Checksum & slot-table invariant helpers
+
+pub length-with_checksum : (page : List ℕ) → length page ≡ 4096 → length (with_checksum page) ≡ 4096
+length-with_checksum page len_eq =
+    length-write_u32 page 4 (crc32c_bytes (drop 8 page)) (omega only len_eq) ∙ len_eq
+
+pub magic-with_checksum : (page : List ℕ) → length page ≡ 4096 → magic_of (with_checksum page) ≡ magic_of page
+magic-with_checksum page len_eq =
+    read_write_u32_left page 4 0 (crc32c_bytes (drop 8 page)) (omega only) (omega only len_eq)
+
+pub drop8-with_checksum : (page : List ℕ) → length page ≡ 4096 → drop 8 (with_checksum page) ≡ drop 8 page
+drop8-with_checksum page len_eq =
+    drop_write_u32_right page 4 8 (crc32c_bytes (drop 8 page)) (omega only) (omega only len_eq)
+
+pub slot_count-with_checksum : (page : List ℕ) → length page ≡ 4096 → slot_count_of (with_checksum page) ≡ slot_count_of page
+slot_count-with_checksum page len_eq =
+    read_write_u32_right page 4 8 (crc32c_bytes (drop 8 page)) (omega only) (omega only len_eq)
+
+pub free_end-with_checksum : (page : List ℕ) → length page ≡ 4096 → free_end_of (with_checksum page) ≡ free_end_of page
+free_end-with_checksum page len_eq =
+    read_write_u32_right page 4 12 (crc32c_bytes (drop 8 page)) (omega only) (omega only len_eq)
+
+pub slot_off-with_checksum : (page : List ℕ) (i : ℕ) → length page ≡ 4096 → slot_off_of (with_checksum page) i ≡ slot_off_of page i
+slot_off-with_checksum page i len_eq =
+    read_write_u32_right page 4 (16 + 8 * i) (crc32c_bytes (drop 8 page)) (omega only) (omega only len_eq)
+
+pub slot_len-with_checksum : (page : List ℕ) (i : ℕ) → length page ≡ 4096 → slot_len_of (with_checksum page) i ≡ slot_len_of page i
+slot_len-with_checksum page i len_eq =
+    read_write_u32_right page 4 (16 + 8 * i + 4) (crc32c_bytes (drop 8 page)) (omega only) (omega only len_eq)
+
+pub verify_with_checksum : (page : List ℕ)
+    → length page ≡ 4096
+    → magic_of page ≡ 0x52504147
+    → AreBytes (drop 8 page)
+    → verify_checksum_spec (with_checksum page) ≡ true
+verify_with_checksum page len_eq mag_eq bytes_ok =
+    let m_eq : magic_of (with_checksum page) ≡ 0x52504147 =
+      magic-with_checksum page len_eq ∙ mag_eq in
+    let c_eq : checksum_of (with_checksum page) ≡ crc32c_bytes (drop 8 page) =
+      read_write_u32_same page 4 (crc32c_bytes (drop 8 page)) (omega only len_eq)
+        (crc32c_bytes-lt (drop 8 page) bytes_ok) in
+    let d8_eq : drop 8 (with_checksum page) ≡ drop 8 page =
+      drop8-with_checksum page len_eq in
+    grind_qf (m_eq, c_eq, d8_eq)
+
+pub sum_live_lens-congr : (p q : List ℕ) (k : ℕ)
+    → ((i : ℕ) → i < k → (slot_off_of p i ≡ slot_off_of q i) × (slot_len_of p i ≡ slot_len_of q i))
+    → sum_live_lens p k ≡ sum_live_lens q k
+sum_live_lens-congr _ _ zero _ = refl
+sum_live_lens-congr p q (suc k) eqs =
+    let ih = sum_live_lens-congr p q k (λ i lt. eqs i (omega only lt)) in
+    let (oe, le) = eqs k (omega only) in
+    let se : slot_live_len p k ≡ slot_live_len q k = grind_qf (oe, le) in
+    ap₂ ◌+◌ ih se
+
+pub sum_live_lens-mono : (p : List ℕ) (i k : ℕ) → i ≤ k → sum_live_lens p i ≤ sum_live_lens p k
+sum_live_lens-mono p i zero le =
+    let i0 : i ≡ 0 = omega only le in
+    omega only (ap (sum_live_lens p) i0)
+sum_live_lens-mono p i (suc k) le =
+    let split : (i ≡ suc k) ⊎ (i ≤ k) = omega only le in
+    elim split [
+      | inl eq ↦ omega only (ap (sum_live_lens p) eq)
+      | inr lt ↦ omega only (sum_live_lens-mono p i k lt)
+    ]
+
+pub all_slots_get : (p : List ℕ) (fe k i : ℕ)
+    → AllSlotsValid p fe k
+    → i < k
+    → SlotValid p fe i
+all_slots_get _ _ zero _ _ lt = absurd (omega only lt)
+all_slots_get p fe (suc k) i (head, tail) lt =
+    let split : (i ≡ k) ⊎ (i < k) = omega only lt in
+    elim split [
+      | inl eq ↦ subst (SlotValid p fe) (sym eq) head
+      | inr lt' ↦ all_slots_get p fe k i tail lt'
+    ]
+
+pub all_slots_congr : (p q : List ℕ) (fe fe' k : ℕ)
+    → fe' ≤ fe
+    → ((i : ℕ) → i < k → (slot_off_of q i ≡ slot_off_of p i) × (slot_len_of q i ≡ slot_len_of p i))
+    → AllSlotsValid p fe k
+    → AllSlotsValid q fe' k
+all_slots_congr _ _ _ _ zero _ _ _ = tt
+all_slots_congr p q fe fe' (suc k) fe_le eqs (head, tail) =
+    let (oe, le) = eqs k (omega only) in
+    let head' : SlotValid q fe' k =
+      elim head [
+        | inl (o0, l0) ↦ inl (oe ∙ o0, le ∙ l0)
+        | inr (lo, hi) ↦ inr (omega only (fe_le, lo, oe), omega only (hi, oe, le))
+      ] in
+    (head', all_slots_congr p q fe fe' k fe_le (λ i lt. eqs i (omega only lt)) tail)
+
+pub page_get_spec-with_checksum : (page : List ℕ) (i : ℕ)
+    → length page ≡ 4096
+    → PageBoundsValid page
+    → page_get_spec (with_checksum page) i ≡ page_get_spec page i
+page_get_spec-with_checksum page i len_eq (_, _, dir_ok, fe_ok, _, all_ok) =
+    let sc_eq : slot_count_of (with_checksum page) ≡ slot_count_of page = slot_count-with_checksum page len_eq in
+    let split : (i < slot_count_of page) ⊎ (slot_count_of page ≤ i) = omega in
+    elim split [
+      | inr ge ↦ grind_qf (sc_eq, ge)
+      | inl lt ↦
+          let so_eq = slot_off-with_checksum page i len_eq in
+          let sl_eq = slot_len-with_checksum page i len_eq in
+          let sv = all_slots_get page (free_end_of page) (slot_count_of page) i all_ok lt in
+          elim sv [
+            | inl (o0, _) ↦ grind_qf (sc_eq, lt, so_eq, o0)
+            | inr (lo, _) ↦
+                let disj : 8 ≤ slot_off_of page i = omega only (dir_ok, lo) in
+                let td_eq = take_drop_write_u32_right page 4 (slot_off_of page i) (slot_len_of page i)
+                  (crc32c_bytes (drop 8 page)) disj (omega only len_eq) in
+                grind_qf (sc_eq, lt, so_eq, sl_eq, td_eq)
+          ]
+    ]
+
+pub page_bounds-with_checksum : (page : List ℕ)
+    → PageBoundsValid page
+    → PageBoundsValid (with_checksum page)
+page_bounds-with_checksum page (len_eq, mag_eq, dir_ok, fe_ok, sum_ok, all_ok) =
+    let len' = length-with_checksum page len_eq in
+    let mag' = magic-with_checksum page len_eq ∙ mag_eq in
+    let sc_eq = slot_count-with_checksum page len_eq in
+    let fe_eq = free_end-with_checksum page len_eq in
+    let dir' : 16 + 8 * slot_count_of (with_checksum page) ≤ free_end_of (with_checksum page) =
+      omega only (dir_ok, sc_eq, fe_eq) in
+    let fe' : free_end_of (with_checksum page) ≤ 4096 =
+      omega only (fe_ok, fe_eq) in
+    let slot_eqs : (i : ℕ) → i < slot_count_of page
+                 → (slot_off_of (with_checksum page) i ≡ slot_off_of page i)
+                   × (slot_len_of (with_checksum page) i ≡ slot_len_of page i) =
+      λ i _. (slot_off-with_checksum page i len_eq, slot_len-with_checksum page i len_eq) in
+    let sum' : sum_live_lens (with_checksum page) (slot_count_of (with_checksum page)) ≤ 4096 - free_end_of (with_checksum page) =
+      omega only (sum_ok, fe_eq, ap (sum_live_lens (with_checksum page)) sc_eq,
+        sum_live_lens-congr (with_checksum page) page (slot_count_of page) slot_eqs) in
+    let all' : AllSlotsValid (with_checksum page) (free_end_of (with_checksum page)) (slot_count_of (with_checksum page)) =
+      subst (λ k. AllSlotsValid (with_checksum page) (free_end_of (with_checksum page)) k) (sym sc_eq)
+        (all_slots_congr page (with_checksum page) (free_end_of page) (free_end_of (with_checksum page))
+          (slot_count_of page) (omega only fe_eq) slot_eqs all_ok) in
+    (len', mag', dir', fe', sum', all')
+
+-- ---- Standalone theorems
+
+pub get_after_insert : (page payload : List ℕ)
+    → PageBoundsValid page
+    → length payload + 16 + 8 * (slot_count_of page + 1) ≤ free_end_of page
+    → AreBytes payload
+    → (page_get_spec (insert_page_spec page payload) (slot_count_of page) ≡ Some payload)
+      × PageBoundsValid (insert_page_spec page payload)
+get_after_insert page payload (len_eq, mag_eq, dir_ok, fe_ok, sum_ok, all_ok) fits _ =
+    let count = slot_count_of page in
+    let free_end = free_end_of page in
+    let plen = length payload in
+    let new_fe = free_end - plen in
+    let dir_end = 16 + 8 * count in
+    let p1 = write_bytes_spec page new_fe payload in
+    let p2 = write_u32_spec p1 dir_end new_fe in
+    let p3 = write_u32_spec p2 (dir_end + 4) plen in
+    let p4 = write_u32_spec p3 8 (count + 1) in
+    let p5 = write_u32_spec p4 12 new_fe in
+    let p1_fit : new_fe + length payload ≤ length page = omega only (len_eq, fe_ok, fits) in
+    let p1_len : length p1 ≡ 4096 = length-write_bytes page new_fe payload p1_fit ∙ len_eq in
+    let p2_fit : dir_end + 4 ≤ length p1 = omega only (p1_len, fe_ok, fits) in
+    let p2_len : length p2 ≡ 4096 = length-write_u32 p1 dir_end new_fe p2_fit ∙ p1_len in
+    let p3_fit : (dir_end + 4) + 4 ≤ length p2 =
+      let bound : (dir_end + 4) + 4 ≤ 4096 = omega only (fe_ok, fits) in
+      omega only (p2_len, bound) in
+    let p3_len : length p3 ≡ 4096 = length-write_u32 p2 (dir_end + 4) plen p3_fit ∙ p2_len in
+    let p4_fit : 8 + 4 ≤ length p3 = omega only p3_len in
+    let p4_len : length p4 ≡ 4096 = length-write_u32 p3 8 (count + 1) p4_fit ∙ p3_len in
+    let p5_fit : 12 + 4 ≤ length p4 = omega only p4_len in
+    let p5_len : length p5 ≡ 4096 = length-write_u32 p4 12 new_fe p5_fit ∙ p4_len in
+    let mag_p5 : magic_of p5 ≡ 0x52504147 =
+      read_write_u32_left p4 12 0 new_fe (omega only) (omega only p4_len)
+      ∙ read_write_u32_left p3 8 0 (count + 1) (omega only) (omega only p3_len)
+      ∙ read_write_u32_left p2 (dir_end + 4) 0 plen (omega only) p3_fit
+      ∙ read_write_u32_left p1 dir_end 0 new_fe (omega only) p2_fit
+      ∙ read_write_bytes_left page new_fe 0 payload (omega only fits) p1_fit
+      ∙ mag_eq in
+    let sc_p5 : slot_count_of p5 ≡ count + 1 =
+      read_write_u32_left p4 12 8 new_fe (omega only) (omega only p4_len)
+      ∙ read_write_u32_same p3 8 (count + 1) (omega only p3_len) (omega only (fe_ok, fits)) in
+    let fe_p5 : free_end_of p5 ≡ new_fe =
+      read_write_u32_same p4 12 new_fe (omega only p4_len) (omega only fe_ok) in
+    let new_off_p5 : slot_off_of p5 count ≡ new_fe =
+      read_write_u32_right p4 12 dir_end new_fe (omega only) (omega only p4_len)
+      ∙ read_write_u32_right p3 8 dir_end (count + 1) (omega only) (omega only p3_len)
+      ∙ read_write_u32_left p2 (dir_end + 4) dir_end plen (omega only) p3_fit
+      ∙ read_write_u32_same p1 dir_end new_fe p2_fit (omega only fe_ok) in
+    let new_len_p5 : slot_len_of p5 count ≡ plen =
+      read_write_u32_right p4 12 (dir_end + 4) new_fe (omega only) (omega only p4_len)
+      ∙ read_write_u32_right p3 8 (dir_end + 4) (count + 1) (omega only) (omega only p3_len)
+      ∙ read_write_u32_same p2 (dir_end + 4) plen p3_fit (omega only (fe_ok, fits)) in
+    let old_slot_eqs : (i : ℕ) → i < count
+                     → (slot_off_of p5 i ≡ slot_off_of page i)
+                       × (slot_len_of p5 i ≡ slot_len_of page i) =
+      λ i lt.
+        let o_eq : slot_off_of p5 i ≡ slot_off_of page i =
+          read_write_u32_right p4 12 (16 + 8 * i) new_fe (omega only) (omega only p4_len)
+          ∙ read_write_u32_right p3 8 (16 + 8 * i) (count + 1) (omega only) (omega only p3_len)
+          ∙ read_write_u32_left p2 (dir_end + 4) (16 + 8 * i) plen (omega only lt) p3_fit
+          ∙ read_write_u32_left p1 dir_end (16 + 8 * i) new_fe (omega only lt) p2_fit
+          ∙ read_write_bytes_left page new_fe (16 + 8 * i) payload (omega only (lt, fits)) p1_fit in
+        let l_eq : slot_len_of p5 i ≡ slot_len_of page i =
+          read_write_u32_right p4 12 (16 + 8 * i + 4) new_fe (omega only) (omega only p4_len)
+          ∙ read_write_u32_right p3 8 (16 + 8 * i + 4) (count + 1) (omega only) (omega only p3_len)
+          ∙ read_write_u32_left p2 (dir_end + 4) (16 + 8 * i + 4) plen (omega only lt) p3_fit
+          ∙ read_write_u32_left p1 dir_end (16 + 8 * i + 4) new_fe (omega only lt) p2_fit
+          ∙ read_write_bytes_left page new_fe (16 + 8 * i + 4) payload (omega only (lt, fits)) p1_fit in
+        (o_eq, l_eq) in
+    let nfe_pos : 0 < new_fe = omega only fits in
+    let sum_eq : sum_live_lens p5 (count + 1) ≡ sum_live_lens page count + plen =
+      let sc_suc : count + 1 ≡ suc count = omega only in
+      ap (sum_live_lens p5) sc_suc
+      ∙ ap₂ ◌+◌ (sum_live_lens-congr p5 page count old_slot_eqs)
+          (grind_qf (new_off_p5, new_len_p5, nfe_pos)) in
+    let all_p5 : AllSlotsValid p5 new_fe (suc count) =
+      (inr (omega only new_off_p5, omega only (new_off_p5, new_len_p5, fe_ok, fits)),
+        all_slots_congr page p5 free_end new_fe count (omega only) old_slot_eqs all_ok) in
+    let sc_suc : slot_count_of p5 ≡ suc count = omega only sc_p5 in
+    let sum_p5_ok : sum_live_lens p5 (slot_count_of p5) ≤ 4096 - free_end_of p5 =
+      omega only (ap (sum_live_lens p5) sc_p5, fe_p5, sum_eq, sum_ok, fe_ok, fits) in
+    let bounds_p5 : PageBoundsValid p5 =
+      (p5_len, mag_p5, omega only (sc_p5, fe_p5, fits), omega only (fe_p5, fe_ok),
+        sum_p5_ok,
+        subst (λ fe. AllSlotsValid p5 fe (slot_count_of p5)) (sym fe_p5)
+          (subst (λ k. AllSlotsValid p5 new_fe k) (sym sc_suc) all_p5)) in
+    let payload_p5 : take plen (drop new_fe p5) ≡ payload =
+      take_drop_write_u32_right p4 12 new_fe plen new_fe (omega only fits) (omega only p4_len)
+      ∙ take_drop_write_u32_right p3 8 new_fe plen (count + 1) (omega only fits) (omega only p3_len)
+      ∙ take_drop_write_u32_right p2 (dir_end + 4) new_fe plen plen (omega only fits) p3_fit
+      ∙ take_drop_write_u32_right p1 dir_end new_fe plen new_fe (omega only fits) p2_fit
+      ∙ take_drop_write_bytes_same page new_fe payload p1_fit in
+    let get_p5 : page_get_spec p5 count ≡ Some payload =
+      grind_qf (sc_p5, new_off_p5, new_len_p5, payload_p5, nfe_pos) in
+    (page_get_spec-with_checksum p5 count p5_len bounds_p5 ∙ get_p5,
+      page_bounds-with_checksum p5 bounds_p5)
+
+-- ---- Rattle crate goal proofs
+
+pub write_bytes_at-returns {𝓁} : write_bytes_at-returns-goal {𝓁}
+write_bytes_at-returns known =
+    let off = known.args.offset in
+    let src = known.args.src.now in
+    let dst = known.args.dst.old in
+    let l_src : length src ≡ known.len.result = sym known.len.ensures.value in
+    let tail_eq : drop known.len.result (drop off dst) ≡ drop (off + length src) dst =
+      drop-drop known.len.result off dst ∙ ap (λ k. drop k dst) (ap (λ n. off + n) (sym l_src)) in
+    grind (known.end-dst, known.split_at_mut-rest.ensures.writes_back,
+      known.split_at_mut-rest.ensures.front, known.split_at_mut-rest.ensures.rest,
+      known.split_at_mut-slot.ensures.writes_back, known.split_at_mut-slot.ensures.rest,
+      known.copy_from_slice.ensures.value, tail_eq, append_assoc)
+
+pub page_init-returns {𝓁} : page_init-returns-goal {𝓁}
+page_init-returns known =
+    let p0 = known.args.page.old in
+    let len0 = known.requires in
+    let p1 = known.borrow-encode_u32.new in
+    let p2 = known.borrow-encode_u32-2.new in
+    let p3 = known.borrow-encode_u32-3.new in
+    let p4 = known.borrow-page_update_checksum.new in
+    let eq_p4 : known.args.page.new ≡ init_page_spec p0 =
+      known.end-page
+      ∙ known.page_update_checksum.ensures.value
+      ∙ ap with_checksum (known.encode_u32-3.ensures.value
+        ∙ ap (λ x. write_u32_spec x 12 4096) (known.encode_u32-2.ensures.value
+          ∙ ap (λ x. write_u32_spec x 8 0) known.encode_u32.ensures.value)) in
+    let l1 : length p1 ≡ 4096 = ap length known.encode_u32.ensures.value ∙ length-write_u32 p0 0 0x52504147 (omega only len0) ∙ len0 in
+    let l2 : length p2 ≡ 4096 = ap length known.encode_u32-2.ensures.value ∙ length-write_u32 p1 8 0 (omega only l1) ∙ l1 in
+    let l3 : length p3 ≡ 4096 = ap length known.encode_u32-3.ensures.value ∙ length-write_u32 p2 12 4096 (omega only l2) ∙ l2 in
+    let mag3 : magic_of p3 ≡ 0x52504147 =
+      ap magic_of known.encode_u32-3.ensures.value
+      ∙ read_write_u32_left p2 12 0 4096 (omega only) (omega only l2)
+      ∙ ap magic_of known.encode_u32-2.ensures.value
+      ∙ read_write_u32_left p1 8 0 0 (omega only) (omega only l1)
+      ∙ ap magic_of known.encode_u32.ensures.value
+      ∙ read_write_u32_same p0 0 0x52504147 (omega only len0) (omega only) in
+    let sc3 : slot_count_of p3 ≡ 0 =
+      ap slot_count_of known.encode_u32-3.ensures.value
+      ∙ read_write_u32_left p2 12 8 4096 (omega only) (omega only l2)
+      ∙ ap slot_count_of known.encode_u32-2.ensures.value
+      ∙ read_write_u32_same p1 8 0 (omega only l1) (omega only) in
+    let fe3 : free_end_of p3 ≡ 4096 =
+      ap free_end_of known.encode_u32-3.ensures.value
+      ∙ read_write_u32_same p2 12 4096 (omega only l2) (omega only) in
+    let sum3_ok : sum_live_lens p3 (slot_count_of p3) ≤ 4096 - free_end_of p3 =
+      omega only (ap (sum_live_lens p3) sc3, fe3) in
+    let bounds3 : PageBoundsValid p3 =
+      (l3, mag3, omega only (sc3, fe3), omega only fe3, sum3_ok,
+        subst (λ k. AllSlotsValid p3 (free_end_of p3) k) (sym sc3) tt) in
+    let bounds4 : PageBoundsValid p4 =
+      subst PageBoundsValid (sym known.page_update_checksum.ensures.value) (page_bounds-with_checksum p3 bounds3) in
+    let sc4 : slot_count_of p4 ≡ 0 =
+      ap slot_count_of known.page_update_checksum.ensures.value ∙ slot_count-with_checksum p3 l3 ∙ sc3 in
+    let fe4 : free_end_of p4 ≡ 4096 =
+      ap free_end_of known.page_update_checksum.ensures.value ∙ free_end-with_checksum p3 l3 ∙ fe3 in
+    let bytes3 : AreBytes (drop 8 p3) =
+      are_bytes_drop 8 p3 (each_item_to_are_bytes p3 known.ranges-returned-page-3.page-items) in
+    let ver4 : verify_checksum_spec p4 ≡ true =
+      ap verify_checksum_spec known.page_update_checksum.ensures.value
+      ∙ verify_with_checksum p3 l3 mag3 bytes3 in
+    (eq_p4, subst PageBoundsValid (sym known.end-page) bounds4,
+      ap slot_count_of known.end-page ∙ sc4,
+      ap free_end_of known.end-page ∙ fe4,
+      ap verify_checksum_spec known.end-page ∙ ver4)
+
+pub page_insert-returns-clause-ok {𝓁} : page_insert-returns-clause-ok-goal {𝓁}
+page_insert-returns-clause-ok known slot eq_some =
+    let slot_eq : slot ≡ known.count.result = sym (grind only eq_some) in
+    let p0 = known.args.page.old in
+    let payload = known.args.payload.now in
+    let cnt_eq : known.count.result ≡ slot_count_of p0 =
+      known.count.is ∙ known.decode_u32.ensures.value.0 in
+    let fe_eq : known.free_end.result ≡ free_end_of p0 =
+      known.free_end.is ∙ known.decode_u32-2.ensures.value.0 in
+    let plen_eq : known.len-plen.result ≡ length payload = known.len-plen.ensures.value in
+    let fits : length payload + 16 + 8 * (slot_count_of p0 + 1) ≤ free_end_of p0 =
+      omega only (cnt_eq, fe_eq, plen_eq, known.dir_end.is, known.need_dir.is,
+        known.if-plen-free_end.is, known.new_free_end.is, known.if-new_free_end-need_dir.is) in
+    let de_eq : known.dir_end.result ≡ 16 + 8 * slot_count_of p0 =
+      omega only (known.dir_end.is, cnt_eq) in
+    let nfe_eq : known.new_free_end.result ≡ free_end_of p0 - length payload =
+      omega only (known.new_free_end.is, fe_eq, plen_eq) in
+    let eq_p1 : known.borrow-write_bytes_at.new ≡ write_bytes_spec p0 (free_end_of p0 - length payload) payload =
+      known.write_bytes_at.ensures.value ∙ ap (λ a. write_bytes_spec p0 a payload) nfe_eq in
+    let eq_p2 : known.borrow-encode_u32.new
+              ≡ write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload)
+                  (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload) =
+      known.encode_u32.ensures.value
+      ∙ ap (λ d. write_u32_spec known.borrow-write_bytes_at.new d known.new_free_end.result) de_eq
+      ∙ ap₂ (λ x a. write_u32_spec x (16 + 8 * slot_count_of p0) a) eq_p1 nfe_eq in
+    let eq_p3 : known.borrow-encode_u32-2.new
+              ≡ write_u32_spec (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload)
+                  (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload))
+                  (16 + 8 * slot_count_of p0 + 4) (length payload) =
+      known.encode_u32-2.ensures.value
+      ∙ ap₂ (λ d l. write_u32_spec known.borrow-encode_u32.new (d + 4) l) de_eq plen_eq
+      ∙ ap (λ x. write_u32_spec x (16 + 8 * slot_count_of p0 + 4) (length payload)) eq_p2 in
+    let eq_p4 : known.borrow-encode_u32-3.new
+              ≡ write_u32_spec (write_u32_spec (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload)
+                  (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload))
+                  (16 + 8 * slot_count_of p0 + 4) (length payload))
+                  8 (slot_count_of p0 + 1) =
+      known.encode_u32-3.ensures.value
+      ∙ ap (λ c. write_u32_spec known.borrow-encode_u32-2.new 8 (c + 1)) cnt_eq
+      ∙ ap (λ x. write_u32_spec x 8 (slot_count_of p0 + 1)) eq_p3 in
+    let eq_p5 : known.borrow-encode_u32-4.new
+              ≡ write_u32_spec (write_u32_spec (write_u32_spec (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload)
+                  (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload))
+                  (16 + 8 * slot_count_of p0 + 4) (length payload))
+                  8 (slot_count_of p0 + 1))
+                  12 (free_end_of p0 - length payload) =
+      known.encode_u32-4.ensures.value ∙ ap₂ (λ x a. write_u32_spec x 12 a) eq_p4 nfe_eq in
+    let eq_spec : known.args.page.new ≡ insert_page_spec p0 payload =
+      known.end-page ∙ known.page_update_checksum.ensures.value ∙ ap with_checksum eq_p5 in
+    let (get_ok, bounds_ok) =
+      get_after_insert p0 payload known.requires.1 fits
+        (each_item_to_are_bytes payload known.ranges.payload-items) in
+    let p5 = known.borrow-encode_u32-4.new in
+    let l5 : length p5 ≡ 4096 =
+      let q1_len : length (write_bytes_spec p0 (free_end_of p0 - length payload) payload) ≡ 4096 =
+        length-write_bytes p0 (free_end_of p0 - length payload) payload (omega only (known.requires.0, known.requires.1.3, fits)) ∙ known.requires.0 in
+      let q2_fit : (16 + 8 * slot_count_of p0) + 4 ≤ length (write_bytes_spec p0 (free_end_of p0 - length payload) payload) =
+        omega only (q1_len, known.requires.1.3, fits) in
+      let q2_len : length (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload) (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload)) ≡ 4096 =
+        length-write_u32 _ (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload) q2_fit ∙ q1_len in
+      let q3_fit : (16 + 8 * slot_count_of p0 + 4) + 4 ≤ length (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload) (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload)) =
+        let b : (16 + 8 * slot_count_of p0 + 4) + 4 ≤ 4096 = omega only (known.requires.1.3, fits) in
+        omega only (q2_len, b) in
+      let q3_len : length (write_u32_spec (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload) (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload)) (16 + 8 * slot_count_of p0 + 4) (length payload)) ≡ 4096 =
+        length-write_u32 _ (16 + 8 * slot_count_of p0 + 4) (length payload) q3_fit ∙ q2_len in
+      let q4_len : length (write_u32_spec (write_u32_spec (write_u32_spec (write_bytes_spec p0 (free_end_of p0 - length payload) payload) (16 + 8 * slot_count_of p0) (free_end_of p0 - length payload)) (16 + 8 * slot_count_of p0 + 4) (length payload)) 8 (slot_count_of p0 + 1)) ≡ 4096 =
+        length-write_u32 _ 8 (slot_count_of p0 + 1) (omega only q3_len) ∙ q3_len in
+      ap length eq_p5 ∙ length-write_u32 _ 12 (free_end_of p0 - length payload) (omega only q4_len) ∙ q4_len in
+    let mag5 : magic_of p5 ≡ 0x52504147 =
+      let (_, mm, _, _, _, _) = bounds_ok in
+      sym (magic-with_checksum p5 l5) ∙ ap magic_of (ap with_checksum eq_p5) ∙ mm in
+    let ver_ok : verify_checksum_spec (insert_page_spec p0 payload) ≡ true =
+      let bytes5 : AreBytes (drop 8 p5) =
+        are_bytes_drop 8 p5 (each_item_to_are_bytes p5 known.ranges-returned-page-5.page-items) in
+      ap verify_checksum_spec (ap with_checksum (sym eq_p5)) ∙ verify_with_checksum p5 l5 mag5 bytes5 in
+    let sc_new : slot_count_of (insert_page_spec p0 payload) ≡ suc (slot_count_of p0) =
+      let count = slot_count_of p0 in
+      let fe = free_end_of p0 in
+      let plen = length payload in
+      let nfe = fe - plen in
+      let de = 16 + 8 * count in
+      let p1 = write_bytes_spec p0 nfe payload in
+      let p2 = write_u32_spec p1 de nfe in
+      let p3 = write_u32_spec p2 (de + 4) plen in
+      let p4 = write_u32_spec p3 8 (count + 1) in
+      let q5 = write_u32_spec p4 12 nfe in
+      let q1_len : length p1 ≡ 4096 = length-write_bytes p0 nfe payload (omega only (known.requires.0, known.requires.1.3, fits)) ∙ known.requires.0 in
+      let q2_fit : de + 4 ≤ length p1 = omega only (q1_len, known.requires.1.3, fits) in
+      let q2_len : length p2 ≡ 4096 = length-write_u32 p1 de nfe q2_fit ∙ q1_len in
+      let q3_fit : (de + 4) + 4 ≤ length p2 =
+        let b : (de + 4) + 4 ≤ 4096 = omega only (known.requires.1.3, fits) in
+        omega only (q2_len, b) in
+      let q3_len : length p3 ≡ 4096 = length-write_u32 p2 (de + 4) plen q3_fit ∙ q2_len in
+      let q4_len : length p4 ≡ 4096 = length-write_u32 p3 8 (count + 1) (omega only q3_len) ∙ q3_len in
+      let q5_len : length q5 ≡ 4096 = length-write_u32 p4 12 nfe (omega only q4_len) ∙ q4_len in
+      slot_count-with_checksum q5 q5_len
+      ∙ read_write_u32_left p4 12 8 nfe (omega only) (omega only q4_len)
+      ∙ read_write_u32_same p3 8 (count + 1) (omega only q3_len) (omega only (known.requires.1.3, fits))
+      ∙ omega only in
+    (eq_spec, subst PageBoundsValid (sym eq_spec) bounds_ok,
+      slot_eq ∙ cnt_eq,
+      ap slot_count_of eq_spec ∙ sc_new,
+      ap₂ page_get_spec eq_spec (slot_eq ∙ cnt_eq) ∙ get_ok,
+      ap verify_checksum_spec eq_spec ∙ ver_ok)
+
+pub page_get-split_at-after_off-requires {𝓁} : page_get-split_at-after_off-requires-goal {𝓁}
+page_get-split_at-after_off-requires known =
+    let (_, _, _, _, _, all_ok) = known.requires.1 in
+    let lt : known.args.slot < slot_count_of known.args.page.now =
+      omega only (known.if-slot-count.is, known.count.is, known.decode_u32.ensures.value.0) in
+    let off_eq : known.off.result ≡ slot_off_of known.args.page.now known.args.slot =
+      known.off.is ∙ known.decode_u32-2.ensures.value.0 ∙ ap (λ p. read_u32_spec known.args.page.now p) (omega only known.pos.is) in
+    let sv = all_slots_get known.args.page.now (free_end_of known.args.page.now) (slot_count_of known.args.page.now) known.args.slot all_ok lt in
+    elim sv [
+      | inl (o0, _) ↦ absurd (omega only (known.if-off-eq0.is, off_eq, o0))
+      | inr (_, hi) ↦ omega only (known.requires.0, off_eq, hi)
+    ]
+
+pub page_get-split_at-payload-requires {𝓁} : page_get-split_at-payload-requires-goal {𝓁}
+page_get-split_at-payload-requires known =
+    let (_, _, _, _, _, all_ok) = known.requires.1 in
+    let lt : known.args.slot < slot_count_of known.args.page.now =
+      omega only (known.if-slot-count.is, known.count.is, known.decode_u32.ensures.value.0) in
+    let off_eq : known.off.result ≡ slot_off_of known.args.page.now known.args.slot =
+      known.off.is ∙ known.decode_u32-2.ensures.value.0 ∙ ap (λ p. read_u32_spec known.args.page.now p) (omega only known.pos.is) in
+    let len_eq : known.len.result ≡ slot_len_of known.args.page.now known.args.slot =
+      known.len.is ∙ known.decode_u32-3.ensures.value.0 ∙ ap (λ p. read_u32_spec known.args.page.now (p + 4)) (omega only known.pos.is) in
+    let rest_len : length known.split_at-after_off.result.1.now ≡ 4096 - known.off.result =
+      ap length known.split_at-after_off.ensures.rest ∙ length-drop known.off.result known.args.page.now ∙ ap (λ n. n - known.off.result) known.requires.0 in
+    let sv = all_slots_get known.args.page.now (free_end_of known.args.page.now) (slot_count_of known.args.page.now) known.args.slot all_ok lt in
+    elim sv [
+      | inl (o0, _) ↦ absurd (omega only (known.if-off-eq0.is, off_eq, o0))
+      | inr (_, hi) ↦ omega only (rest_len, off_eq, len_eq, hi)
+    ]
+
+pub page_delete-returns-clause-deleted {𝓁} : page_delete-returns-clause-deleted-goal {𝓁}
+page_delete-returns-clause-deleted known _ =
+    let p0 = known.args.page.old in
+    let slot = known.args.slot in
+    let (len0, mag0, dir0, fe0, sum0, all0) = known.requires.1 in
+    let lt : slot < slot_count_of p0 =
+      omega only (known.if-slot-count.is, known.count.is, known.decode_u32.ensures.value.0) in
+    let pos = 16 + 8 * slot in
+    let pos_eq : known.pos.result ≡ pos = omega only known.pos.is in
+    let pos_fit : pos + 8 ≤ 4096 = omega only (lt, dir0, fe0) in
+    let p1 = known.borrow-encode_u32.new in
+    let p2 = known.borrow-encode_u32-2.new in
+    let p3 = known.borrow-page_update_checksum.new in
+    let eq_p1 : p1 ≡ write_u32_spec p0 pos 0 = known.encode_u32.ensures.value ∙ ap (λ x. write_u32_spec p0 x 0) pos_eq in
+    let eq_p2 : p2 ≡ write_u32_spec p1 (pos + 4) 0 = known.encode_u32-2.ensures.value ∙ ap (λ x. write_u32_spec p1 (x + 4) 0) pos_eq in
+    let eq_spec : known.args.page.new ≡ delete_page_spec p0 slot =
+      known.end-page ∙ known.page_update_checksum.ensures.value ∙ ap with_checksum (eq_p2 ∙ ap (λ x. write_u32_spec x (pos + 4) 0) eq_p1) in
+    let l1 : length p1 ≡ 4096 = ap length eq_p1 ∙ length-write_u32 p0 pos 0 (omega only (len0, pos_fit)) ∙ len0 in
+    let l2 : length p2 ≡ 4096 = ap length eq_p2 ∙ length-write_u32 p1 (pos + 4) 0 (omega only (l1, pos_fit)) ∙ l1 in
+    let mag2 : magic_of p2 ≡ 0x52504147 =
+      ap magic_of eq_p2 ∙ read_write_u32_left p1 (pos + 4) 0 0 (omega only) (omega only (l1, pos_fit))
+      ∙ ap magic_of eq_p1 ∙ read_write_u32_left p0 pos 0 0 (omega only) (omega only (len0, pos_fit)) ∙ mag0 in
+    let sc2 : slot_count_of p2 ≡ slot_count_of p0 =
+      ap slot_count_of eq_p2 ∙ read_write_u32_left p1 (pos + 4) 8 0 (omega only) (omega only (l1, pos_fit))
+      ∙ ap slot_count_of eq_p1 ∙ read_write_u32_left p0 pos 8 0 (omega only) (omega only (len0, pos_fit)) in
+    let fe2 : free_end_of p2 ≡ free_end_of p0 =
+      ap free_end_of eq_p2 ∙ read_write_u32_left p1 (pos + 4) 12 0 (omega only) (omega only (l1, pos_fit))
+      ∙ ap free_end_of eq_p1 ∙ read_write_u32_left p0 pos 12 0 (omega only) (omega only (len0, pos_fit)) in
+    let del_off : slot_off_of p2 slot ≡ 0 =
+      ap (λ x. slot_off_of x slot) eq_p2
+      ∙ read_write_u32_left p1 (pos + 4) pos 0 (omega only) (omega only (l1, pos_fit))
+      ∙ ap (λ x. slot_off_of x slot) eq_p1
+      ∙ read_write_u32_same p0 pos 0 (omega only (len0, pos_fit)) (omega only) in
+    let del_len : slot_len_of p2 slot ≡ 0 =
+      ap (λ x. slot_len_of x slot) eq_p2
+      ∙ read_write_u32_same p1 (pos + 4) 0 (omega only (l1, pos_fit)) (omega only) in
+    let other_eq : (i : ℕ) → (i < slot ⊎ slot < i)
+                 → (slot_off_of p2 i ≡ slot_off_of p0 i) × (slot_len_of p2 i ≡ slot_len_of p0 i) =
+      λ i ne.
+        elim ne [
+          | inl ilt ↦
+              (ap (λ x. slot_off_of x i) eq_p2 ∙ read_write_u32_left p1 (pos + 4) (16 + 8 * i) 0 (omega only ilt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_off_of x i) eq_p1 ∙ read_write_u32_left p0 pos (16 + 8 * i) 0 (omega only ilt) (omega only (len0, pos_fit)),
+               ap (λ x. slot_len_of x i) eq_p2 ∙ read_write_u32_left p1 (pos + 4) (16 + 8 * i + 4) 0 (omega only ilt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_len_of x i) eq_p1 ∙ read_write_u32_left p0 pos (16 + 8 * i + 4) 0 (omega only ilt) (omega only (len0, pos_fit)))
+          | inr igt ↦
+              (ap (λ x. slot_off_of x i) eq_p2 ∙ read_write_u32_right p1 (pos + 4) (16 + 8 * i) 0 (omega only igt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_off_of x i) eq_p1 ∙ read_write_u32_right p0 pos (16 + 8 * i) 0 (omega only igt) (omega only (len0, pos_fit)),
+               ap (λ x. slot_len_of x i) eq_p2 ∙ read_write_u32_right p1 (pos + 4) (16 + 8 * i + 4) 0 (omega only igt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_len_of x i) eq_p1 ∙ read_write_u32_right p0 pos (16 + 8 * i + 4) 0 (omega only igt) (omega only (len0, pos_fit)))
+        ] in
+    let sum_le_go : (n : ℕ) → sum_live_lens p2 n ≤ sum_live_lens p0 n =
+      λ n. elim n as (λ m. sum_live_lens p2 m ≤ sum_live_lens p0 m) [
+        | zero ↦ omega only
+        | suc (k → ih) ↦
+            let tri : (k ≡ slot) ⊎ (k < slot ⊎ slot < k) = omega only in
+            elim tri [
+              | inl eq ↦
+                  let o0 : slot_off_of p2 k ≡ 0 = ap (slot_off_of p2) eq ∙ del_off in
+                  let z : slot_live_len p2 k ≡ 0 = grind_qf o0 in
+                  omega only (ih, z)
+              | inr ne ↦
+                  let (oe, le) = other_eq k ne in
+                  let same : slot_live_len p2 k ≡ slot_live_len p0 k = grind_qf (oe, le) in
+                  omega only (ih, same)
+            ]
+      ] in
+    let all_le_go : (k : ℕ) → AllSlotsValid p0 (free_end_of p0) k → AllSlotsValid p2 (free_end_of p0) k =
+      λ k. elim k as (λ n. AllSlotsValid p0 (free_end_of p0) n → AllSlotsValid p2 (free_end_of p0) n) [
+        | zero ↦ λ _. tt
+        | suc (m → ih) ↦ λ (hd, tl).
+            let tri : (m ≡ slot) ⊎ (m < slot ⊎ slot < m) = omega only in
+            let hd' : SlotValid p2 (free_end_of p0) m =
+              elim tri [
+                | inl eq ↦ inl (ap (slot_off_of p2) eq ∙ del_off, ap (slot_len_of p2) eq ∙ del_len)
+                | inr ne ↦
+                    let (oe, le) = other_eq m ne in
+                    elim hd [
+                      | inl (o0, l0) ↦ inl (oe ∙ o0, le ∙ l0)
+                      | inr (lo, hi) ↦ inr (omega only (lo, oe), omega only (hi, oe, le))
+                    ]
+              ] in
+            (hd', ih tl)
+      ] in
+    let bounds2 : PageBoundsValid p2 =
+      (l2, mag2, omega only (dir0, sc2, fe2), omega only (fe0, fe2),
+        omega only (sum0, ap (sum_live_lens p2) sc2, fe2, sum_le_go (slot_count_of p0)),
+        subst (λ fe. AllSlotsValid p2 fe (slot_count_of p2)) (sym fe2)
+          (subst (λ k. AllSlotsValid p2 (free_end_of p0) k) (sym sc2) (all_le_go (slot_count_of p0) all0))) in
+    let bounds3 : PageBoundsValid p3 =
+      subst PageBoundsValid (sym known.page_update_checksum.ensures.value) (page_bounds-with_checksum p2 bounds2) in
+    let sc3 : slot_count_of p3 ≡ slot_count_of p0 =
+      ap slot_count_of known.page_update_checksum.ensures.value ∙ slot_count-with_checksum p2 l2 ∙ sc2 in
+    let fe3 : free_end_of p3 ≡ free_end_of p0 =
+      ap free_end_of known.page_update_checksum.ensures.value ∙ free_end-with_checksum p2 l2 ∙ fe2 in
+    let get3 : page_get_spec p3 slot ≡ None =
+      ap (λ x. page_get_spec x slot) known.page_update_checksum.ensures.value
+      ∙ page_get_spec-with_checksum p2 slot l2 bounds2
+      ∙ grind_qf (sc2, lt, del_off) in
+    let bytes2 : AreBytes (drop 8 p2) =
+      are_bytes_drop 8 p2 (each_item_to_are_bytes p2 known.ranges-returned-page-2.page-items) in
+    let ver3 : verify_checksum_spec p3 ≡ true =
+      ap verify_checksum_spec known.page_update_checksum.ensures.value
+      ∙ verify_with_checksum p2 l2 mag2 bytes2 in
+    (eq_spec, subst PageBoundsValid (sym known.end-page) bounds3,
+      ap slot_count_of known.end-page ∙ sc3,
+      ap free_end_of known.end-page ∙ fe3,
+      ap (λ x. page_get_spec x slot) known.end-page ∙ get3,
+      ap verify_checksum_spec known.end-page ∙ ver3)
+
+pub page_compact-overflow_sub-cur_free {𝓁} : page_compact-overflow_sub-cur_free-goal {𝓁}
+page_compact-overflow_sub-cur_free known =
+    let ih = known.compact.invariant in
+    let p0 = known.args.page.old in
+    let (_, _, _, _, sum0, _) = known.requires.1 in
+    let i = known.compact.i in
+    let pos_eq : known.pos.result ≡ 16 + 8 * i = omega only known.pos.is in
+    let off_eq : known.off.result ≡ slot_off_of p0 i =
+      known.off.is ∙ known.decode_u32-2.ensures.value.0 ∙ ap (λ p. read_u32_spec p0 p) pos_eq in
+    let len_eq : known.len.result ≡ slot_len_of p0 i =
+      known.len.is ∙ known.decode_u32-3.ensures.value.0 ∙ ap (λ p. read_u32_spec p0 (p + 4)) pos_eq in
+    let live_eq : slot_live_len p0 i ≡ slot_len_of p0 i = grind_qf (off_eq, known.if-off-eq0.is) in
+    let step_le : sum_live_lens p0 (suc i) ≤ sum_live_lens p0 (slot_count_of p0) =
+      sum_live_lens-mono p0 (suc i) (slot_count_of p0) (omega only (known.compact-test.is, ih.1)) in
+    omega only (ih.5, step_le, sum0, live_eq, len_eq, known.requires.1.3)
+
+pub page_compact-split_at-after_off-requires {𝓁} : page_compact-split_at-after_off-requires-goal {𝓁}
+page_compact-split_at-after_off-requires known =
+    let (_, _, _, _, _, all0) = known.requires.1 in
+    let i = known.compact.i in
+    let lt : i < slot_count_of known.args.page.old = omega only (known.compact-test.is, known.compact.invariant.1) in
+    let pos_eq : known.pos.result ≡ 16 + 8 * i = omega only known.pos.is in
+    let off_eq : known.off.result ≡ slot_off_of known.args.page.old i =
+      known.off.is ∙ known.decode_u32-2.ensures.value.0 ∙ ap (λ p. read_u32_spec known.args.page.old p) pos_eq in
+    let sv = all_slots_get known.args.page.old (free_end_of known.args.page.old) (slot_count_of known.args.page.old) i all0 lt in
+    elim sv [
+      | inl (o0, _) ↦ absurd (omega only (known.if-off-eq0.is, off_eq, o0))
+      | inr (_, hi) ↦ omega only (known.requires.0, off_eq, hi)
+    ]
+
+pub page_compact-split_at-payload-requires {𝓁} : page_compact-split_at-payload-requires-goal {𝓁}
+page_compact-split_at-payload-requires known =
+    let (_, _, _, _, _, all0) = known.requires.1 in
+    let i = known.compact.i in
+    let lt : i < slot_count_of known.args.page.old = omega only (known.compact-test.is, known.compact.invariant.1) in
+    let pos_eq : known.pos.result ≡ 16 + 8 * i = omega only known.pos.is in
+    let off_eq : known.off.result ≡ slot_off_of known.args.page.old i =
+      known.off.is ∙ known.decode_u32-2.ensures.value.0 ∙ ap (λ p. read_u32_spec known.args.page.old p) pos_eq in
+    let len_eq : known.len.result ≡ slot_len_of known.args.page.old i =
+      known.len.is ∙ known.decode_u32-3.ensures.value.0 ∙ ap (λ p. read_u32_spec known.args.page.old (p + 4)) pos_eq in
+    let rest_len : length known.split_at-after_off.result.1.now ≡ 4096 - known.off.result =
+      ap length known.split_at-after_off.ensures.rest ∙ length-drop known.off.result known.args.page.old ∙ ap (λ n. n - known.off.result) known.requires.0 in
+    let sv = all_slots_get known.args.page.old (free_end_of known.args.page.old) (slot_count_of known.args.page.old) i all0 lt in
+    elim sv [
+      | inl (o0, _) ↦ absurd (omega only (known.if-off-eq0.is, off_eq, o0))
+      | inr (_, hi) ↦ omega only (rest_len, off_eq, len_eq, hi)
+    ]
+
+pub page_compact-compact-preserved {𝓁} : page_compact-compact-preserved-goal {𝓁}
+page_compact-compact-preserved known =
+    let ih = known.compact.invariant in
+    let p0 = known.args.page.old in
+    let (len0, _, dir0, fe0, sum0, all0) = known.requires.1 in
+    let count = known.count.result in
+    let i = known.compact.i in
+    let pos = 16 + 8 * i in
+    let i_suc : known.i.result ≡ suc i = omega only known.i.is in
+    let pos_eq : known.pos.result ≡ pos = omega only known.pos.is in
+    let off_eq : known.off.result ≡ slot_off_of p0 i =
+      known.off.is ∙ known.decode_u32-2.ensures.value.0 ∙ ap (λ p. read_u32_spec p0 p) pos_eq in
+    let len_eq : known.len.result ≡ slot_len_of p0 i =
+      known.len.is ∙ known.decode_u32-3.ensures.value.0 ∙ ap (λ p. read_u32_spec p0 (p + 4)) pos_eq in
+    let pos_fit : pos + 8 ≤ 4096 = omega only (known.compact-test.is, ih.1, dir0, fe0) in
+    let step_le : sum_live_lens p0 (suc i) ≤ sum_live_lens p0 (slot_count_of p0) =
+      sum_live_lens-mono p0 (suc i) (slot_count_of p0) (omega only (known.compact-test.is, ih.1)) in
+    elim known.if-off-eq0.branch [
+      | inl way ↦
+          let d1 = way.borrow-encode_u32-then-off-eq0.new in
+          let d2 = way.borrow-encode_u32-then-off-eq0-2.new in
+          let e1 : d1 ≡ write_u32_spec known.compact.dst pos 0 =
+            way.encode_u32-then-off-eq0.ensures.value ∙ ap (λ x. write_u32_spec known.compact.dst x 0) pos_eq in
+          let e2 : d2 ≡ write_u32_spec d1 (pos + 4) 0 =
+            way.encode_u32-then-off-eq0-2.ensures.value ∙ ap (λ x. write_u32_spec d1 (x + 4) 0) pos_eq in
+          let l1 : length d1 ≡ 4096 = ap length e1 ∙ length-write_u32 known.compact.dst pos 0 (omega only (ih.2, pos_fit)) ∙ ih.2 in
+          let l2 : length d2 ≡ 4096 = ap length e2 ∙ length-write_u32 d1 (pos + 4) 0 (omega only (l1, pos_fit)) ∙ l1 in
+          let mag2 : magic_of d2 ≡ 0x52504147 =
+            ap magic_of e2 ∙ read_write_u32_left d1 (pos + 4) 0 0 (omega only) (omega only (l1, pos_fit))
+            ∙ ap magic_of e1 ∙ read_write_u32_left known.compact.dst pos 0 0 (omega only) (omega only (ih.2, pos_fit)) ∙ ih.3 in
+          let sc2 : slot_count_of d2 ≡ count =
+            ap slot_count_of e2 ∙ read_write_u32_left d1 (pos + 4) 8 0 (omega only) (omega only (l1, pos_fit))
+            ∙ ap slot_count_of e1 ∙ read_write_u32_left known.compact.dst pos 8 0 (omega only) (omega only (ih.2, pos_fit)) ∙ ih.4 in
+          let o0 : slot_off_of p0 i ≡ 0 = sym off_eq ∙ way.if-off-eq0.is in
+          let sv0 = all_slots_get p0 (free_end_of p0) (slot_count_of p0) i all0 (omega only (known.compact-test.is, ih.1)) in
+          let l0 : slot_len_of p0 i ≡ 0 =
+            elim sv0 [
+              | inl (_, l) ↦ l
+              | inr (lo, _) ↦ absurd (omega only (dir0, lo, o0))
+            ] in
+          let new_o : slot_off_of d2 i ≡ 0 =
+            ap (λ x. slot_off_of x i) e2 ∙ read_write_u32_left d1 (pos + 4) pos 0 (omega only) (omega only (l1, pos_fit))
+            ∙ ap (λ x. slot_off_of x i) e1 ∙ read_write_u32_same known.compact.dst pos 0 (omega only (ih.2, pos_fit)) (omega only) in
+          let new_l : slot_len_of d2 i ≡ 0 =
+            ap (λ x. slot_len_of x i) e2 ∙ read_write_u32_same d1 (pos + 4) 0 (omega only (l1, pos_fit)) (omega only) in
+          let old_eq : (j : ℕ) → j < i → (slot_off_of d2 j ≡ slot_off_of known.compact.dst j) × (slot_len_of d2 j ≡ slot_len_of known.compact.dst j) =
+            λ j jlt.
+              (ap (λ x. slot_off_of x j) e2 ∙ read_write_u32_left d1 (pos + 4) (16 + 8 * j) 0 (omega only jlt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_off_of x j) e1 ∙ read_write_u32_left known.compact.dst pos (16 + 8 * j) 0 (omega only jlt) (omega only (ih.2, pos_fit)),
+               ap (λ x. slot_len_of x j) e2 ∙ read_write_u32_left d1 (pos + 4) (16 + 8 * j + 4) 0 (omega only jlt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_len_of x j) e1 ∙ read_write_u32_left known.compact.dst pos (16 + 8 * j + 4) 0 (omega only jlt) (omega only (ih.2, pos_fit))) in
+          let sum_dst : sum_live_lens d2 (suc i) ≡ sum_live_lens p0 (suc i) =
+            ap₂ ◌+◌ (sum_live_lens-congr d2 known.compact.dst i old_eq ∙ ih.8) (grind_qf (new_o, o0)) in
+          let all_d2 : AllSlotsValid d2 known.compact.cur_free (suc i) =
+            (inl (new_o, new_l), all_slots_congr known.compact.dst d2 known.compact.cur_free known.compact.cur_free i (omega only) old_eq ih.9) in
+          let slots_d2 : (j : ℕ) → j < suc i →
+              (slot_off_of d2 j ≡ 0 → slot_off_of p0 j ≡ 0)
+              × (slot_off_of p0 j ≡ 0 → slot_off_of d2 j ≡ 0)
+              × (slot_len_of d2 j ≡ slot_len_of p0 j)
+              × (take (slot_len_of d2 j) (drop (slot_off_of d2 j) d2)
+                 ≡ take (slot_len_of p0 j) (drop (slot_off_of p0 j) p0)) =
+            λ j jlt.
+              let sp : (j ≡ i) ⊎ (j < i) = omega only jlt in
+              elim sp [
+                | inl eq ↦
+                    let oj : slot_off_of d2 j ≡ 0 = ap (slot_off_of d2) eq ∙ new_o in
+                    let opj : slot_off_of p0 j ≡ 0 = ap (slot_off_of p0) eq ∙ o0 in
+                    let lj : slot_len_of d2 j ≡ 0 = ap (slot_len_of d2) eq ∙ new_l in
+                    let lpj : slot_len_of p0 j ≡ 0 = ap (slot_len_of p0) eq ∙ l0 in
+                    (λ _. opj, λ _. oj, lj ∙ sym lpj, grind_qf (lj, lpj))
+                | inr lt ↦
+                    let (oe, le) = old_eq j lt in
+                    let (z1, z2, l_old, pay_old) = ih.10 j lt in
+                    let svj = all_slots_get known.compact.dst known.compact.cur_free i j ih.9 lt in
+                    let pay_eq : take (slot_len_of d2 j) (drop (slot_off_of d2 j) d2)
+                               ≡ take (slot_len_of known.compact.dst j) (drop (slot_off_of known.compact.dst j) known.compact.dst) =
+                      elim svj [
+                        | inl (_, lj0) ↦ grind_qf (le, lj0)
+                        | inr (lo, hi) ↦
+                            let disj : pos + 8 ≤ slot_off_of known.compact.dst j = omega only (ih.6, lo, known.compact-test.is) in
+                            ap₂ (λ l o. take l (drop o d2)) le oe
+                            ∙ ap (take (slot_len_of known.compact.dst j))
+                                (ap (drop (slot_off_of known.compact.dst j)) e2
+                                 ∙ drop_write_u32_right d1 (pos + 4) (slot_off_of known.compact.dst j) 0 (omega only disj) (omega only (l1, pos_fit))
+                                 ∙ ap (drop (slot_off_of known.compact.dst j)) e1
+                                 ∙ drop_write_u32_right known.compact.dst pos (slot_off_of known.compact.dst j) 0 (omega only disj) (omega only (ih.2, pos_fit)))
+                      ] in
+                    (λ h. z1 (sym oe ∙ h), λ h. oe ∙ z2 h, le ∙ l_old, pay_eq ∙ pay_old)
+              ] in
+          let sum_zero_step : sum_live_lens p0 (suc i) ≡ sum_live_lens p0 i + 0 = grind_qf o0 in
+          let cur_eq : known.if-off-eq0.cur_free ≡ 4096 - sum_live_lens p0 known.i.result =
+            way.cur_free-is ∙ ih.5 ∙ omega only sum_zero_step ∙ ap (λ k. 4096 - sum_live_lens p0 k) (sym i_suc) in
+          let dst_eq = way.dst-is in
+          let cf_eq = way.cur_free-is in
+          (omega only (known.compact-test.is, known.i.is), ih.1,
+            ap length dst_eq ∙ l2,
+            ap magic_of dst_eq ∙ mag2,
+            ap slot_count_of dst_eq ∙ sc2,
+            cur_eq,
+            omega only (cf_eq, ih.6),
+            omega only (cf_eq, ih.7),
+            ap₂ sum_live_lens dst_eq i_suc ∙ sum_dst ∙ ap (sum_live_lens p0) (sym i_suc),
+            subst (λ d. AllSlotsValid d known.if-off-eq0.cur_free known.i.result) (sym dst_eq)
+              (subst (λ cf. AllSlotsValid d2 cf known.i.result) (sym cf_eq)
+                (subst (λ k. AllSlotsValid d2 known.compact.cur_free k) (sym i_suc) all_d2)),
+            λ j jlt.
+              let (z1, z2, le, pe) = slots_d2 j (omega only (jlt, i_suc)) in
+              (λ h. z1 (ap (λ d. slot_off_of d j) (sym dst_eq) ∙ h),
+               λ h. ap (λ d. slot_off_of d j) dst_eq ∙ z2 h,
+               ap (λ d. slot_len_of d j) dst_eq ∙ le,
+               ap (λ d. take (slot_len_of d j) (drop (slot_off_of d j) d)) dst_eq ∙ pe))
+      | inr way ↦
+          let ncf = way.cur_free.result in
+          let d1 = way.borrow-write_bytes_at.new in
+          let d2 = way.borrow-encode_u32-else-off-eq0.new in
+          let d3 = way.borrow-encode_u32-else-off-eq0-2.new in
+          let payload = way.split_at-payload.result.0.now in
+          let pay_eq_src : payload ≡ take (slot_len_of p0 i) (drop (slot_off_of p0 i) p0) =
+            way.split_at-payload.ensures.front
+            ∙ ap₂ (λ l r. take l r) len_eq (way.split_at-after_off.ensures.rest ∙ ap (λ o. drop o p0) off_eq) in
+          let pay_len : length payload ≡ slot_len_of p0 i =
+            ap length pay_eq_src ∙ length-take_of_le (slot_len_of p0 i) (drop (slot_off_of p0 i) p0)
+              (let sv0 = all_slots_get p0 (free_end_of p0) (slot_count_of p0) i all0 (omega only (known.compact-test.is, ih.1)) in
+               elim sv0 [
+                 | inl (o0, _) ↦ absurd (omega only (way.if-off-eq0.is, off_eq, o0))
+                 | inr (_, hi) ↦ omega only (length-drop (slot_off_of p0 i) p0, len0, hi)
+               ]) in
+          let live_eq : slot_live_len p0 i ≡ slot_len_of p0 i = grind_qf (off_eq, way.if-off-eq0.is) in
+          let ncf_eq : ncf ≡ 4096 - sum_live_lens p0 (suc i) =
+            omega only (way.cur_free.is, ih.5, len_eq, live_eq, step_le, sum0, fe0) in
+          let ncf_ge_dir : 16 + 8 * count ≤ ncf =
+            omega only (ncf_eq, step_le, sum0, fe0, dir0, ih.1) in
+          let ncf_pos : 0 < ncf = omega only ncf_ge_dir in
+          let len_le_cf : slot_len_of p0 i ≤ known.compact.cur_free =
+            omega only (ih.5, step_le, sum0, fe0, live_eq) in
+          let ncf_fit : ncf + length payload ≤ 4096 =
+            omega only (way.cur_free.is, pay_len, len_eq, len_le_cf, ih.7) in
+          let e1 : d1 ≡ write_bytes_spec known.compact.dst ncf payload = way.write_bytes_at.ensures.value in
+          let e2 : d2 ≡ write_u32_spec d1 pos ncf = way.encode_u32-else-off-eq0.ensures.value ∙ ap (λ x. write_u32_spec d1 x ncf) pos_eq in
+          let e3 : d3 ≡ write_u32_spec d2 (pos + 4) (slot_len_of p0 i) =
+            way.encode_u32-else-off-eq0-2.ensures.value ∙ ap₂ (λ x l. write_u32_spec d2 (x + 4) l) pos_eq len_eq in
+          let l1 : length d1 ≡ 4096 = ap length e1 ∙ length-write_bytes known.compact.dst ncf payload (omega only (ih.2, ncf_fit)) ∙ ih.2 in
+          let l2 : length d2 ≡ 4096 = ap length e2 ∙ length-write_u32 d1 pos ncf (omega only (l1, pos_fit)) ∙ l1 in
+          let l3 : length d3 ≡ 4096 = ap length e3 ∙ length-write_u32 d2 (pos + 4) (slot_len_of p0 i) (omega only (l2, pos_fit)) ∙ l2 in
+          let mag3 : magic_of d3 ≡ 0x52504147 =
+            ap magic_of e3 ∙ read_write_u32_left d2 (pos + 4) 0 (slot_len_of p0 i) (omega only) (omega only (l2, pos_fit))
+            ∙ ap magic_of e2 ∙ read_write_u32_left d1 pos 0 ncf (omega only) (omega only (l1, pos_fit))
+            ∙ ap magic_of e1 ∙ read_write_bytes_left known.compact.dst ncf 0 payload (omega only ncf_ge_dir) (omega only (ih.2, ncf_fit)) ∙ ih.3 in
+          let sc3 : slot_count_of d3 ≡ count =
+            ap slot_count_of e3 ∙ read_write_u32_left d2 (pos + 4) 8 (slot_len_of p0 i) (omega only) (omega only (l2, pos_fit))
+            ∙ ap slot_count_of e2 ∙ read_write_u32_left d1 pos 8 ncf (omega only) (omega only (l1, pos_fit))
+            ∙ ap slot_count_of e1 ∙ read_write_bytes_left known.compact.dst ncf 8 payload (omega only ncf_ge_dir) (omega only (ih.2, ncf_fit)) ∙ ih.4 in
+          let new_o : slot_off_of d3 i ≡ ncf =
+            ap (λ x. slot_off_of x i) e3 ∙ read_write_u32_left d2 (pos + 4) pos (slot_len_of p0 i) (omega only) (omega only (l2, pos_fit))
+            ∙ ap (λ x. slot_off_of x i) e2 ∙ read_write_u32_same d1 pos ncf (omega only (l1, pos_fit)) (omega only (ncf_fit)) in
+          let new_l : slot_len_of d3 i ≡ slot_len_of p0 i =
+            ap (λ x. slot_len_of x i) e3 ∙ read_write_u32_same d2 (pos + 4) (slot_len_of p0 i) (omega only (l2, pos_fit)) (omega only (ncf_fit, pay_len)) in
+          let old_eq : (j : ℕ) → j < i → (slot_off_of d3 j ≡ slot_off_of known.compact.dst j) × (slot_len_of d3 j ≡ slot_len_of known.compact.dst j) =
+            λ j jlt.
+              (ap (λ x. slot_off_of x j) e3 ∙ read_write_u32_left d2 (pos + 4) (16 + 8 * j) (slot_len_of p0 i) (omega only jlt) (omega only (l2, pos_fit))
+                ∙ ap (λ x. slot_off_of x j) e2 ∙ read_write_u32_left d1 pos (16 + 8 * j) ncf (omega only jlt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_off_of x j) e1 ∙ read_write_bytes_left known.compact.dst ncf (16 + 8 * j) payload (omega only (jlt, ncf_ge_dir, known.compact-test.is)) (omega only (ih.2, ncf_fit)),
+               ap (λ x. slot_len_of x j) e3 ∙ read_write_u32_left d2 (pos + 4) (16 + 8 * j + 4) (slot_len_of p0 i) (omega only jlt) (omega only (l2, pos_fit))
+                ∙ ap (λ x. slot_len_of x j) e2 ∙ read_write_u32_left d1 pos (16 + 8 * j + 4) ncf (omega only jlt) (omega only (l1, pos_fit))
+                ∙ ap (λ x. slot_len_of x j) e1 ∙ read_write_bytes_left known.compact.dst ncf (16 + 8 * j + 4) payload (omega only (jlt, ncf_ge_dir, known.compact-test.is)) (omega only (ih.2, ncf_fit))) in
+          let sum_dst : sum_live_lens d3 (suc i) ≡ sum_live_lens p0 (suc i) =
+            ap₂ ◌+◌ (sum_live_lens-congr d3 known.compact.dst i old_eq ∙ ih.8)
+              (grind_qf (new_o, new_l, ncf_pos, live_eq)) in
+          let all_d3 : AllSlotsValid d3 ncf (suc i) =
+            (inr (omega only new_o, omega only (new_o, new_l, ncf_fit, pay_len)),
+              all_slots_congr known.compact.dst d3 known.compact.cur_free ncf i (omega only way.cur_free.is) old_eq ih.9) in
+          let new_pay : take (slot_len_of d3 i) (drop (slot_off_of d3 i) d3) ≡ take (slot_len_of p0 i) (drop (slot_off_of p0 i) p0) =
+            ap₂ (λ l o. take l (drop o d3)) new_l new_o
+            ∙ ap (take (slot_len_of p0 i)) (ap (drop ncf) e3
+               ∙ drop_write_u32_right d2 (pos + 4) ncf (slot_len_of p0 i) (omega only (ncf_ge_dir, known.compact-test.is)) (omega only (l2, pos_fit))
+               ∙ ap (drop ncf) e2
+               ∙ drop_write_u32_right d1 pos ncf ncf (omega only (ncf_ge_dir, known.compact-test.is)) (omega only (l1, pos_fit)))
+            ∙ ap (λ l. take l (drop ncf d1)) (sym pay_len)
+            ∙ ap (λ x. take (length payload) (drop ncf x)) e1
+            ∙ take_drop_write_bytes_same known.compact.dst ncf payload (omega only (ih.2, ncf_fit))
+            ∙ pay_eq_src in
+          let dst_eq = way.dst-is in
+          let cf_eq = way.cur_free-is in
+          (omega only (known.compact-test.is, known.i.is), ih.1,
+            ap length dst_eq ∙ l3,
+            ap magic_of dst_eq ∙ mag3,
+            ap slot_count_of dst_eq ∙ sc3,
+            cf_eq ∙ ncf_eq ∙ ap (λ k. 4096 - sum_live_lens p0 k) (sym i_suc),
+            omega only (cf_eq, ncf_ge_dir),
+            omega only (cf_eq, ncf_fit, pay_len),
+            ap₂ sum_live_lens dst_eq i_suc ∙ sum_dst ∙ ap (sum_live_lens p0) (sym i_suc),
+            subst (λ d. AllSlotsValid d known.if-off-eq0.cur_free known.i.result) (sym dst_eq)
+              (subst (λ cf. AllSlotsValid d3 cf known.i.result) (sym cf_eq)
+                (subst (λ k. AllSlotsValid d3 ncf k) (sym i_suc) all_d3)),
+            λ j jlt.
+              let sp : (j ≡ i) ⊎ (j < i) = omega only (jlt, i_suc) in
+              elim sp [
+                | inl eq ↦
+                    let oj : slot_off_of d3 j ≡ ncf = ap (slot_off_of d3) eq ∙ new_o in
+                    let lj : slot_len_of d3 j ≡ slot_len_of p0 i = ap (slot_len_of d3) eq ∙ new_l in
+                    let lpj : slot_len_of p0 j ≡ slot_len_of p0 i = ap (slot_len_of p0) eq in
+                    (λ h. absurd (omega only (ap (λ d. slot_off_of d j) (sym dst_eq) ∙ h, oj, ncf_pos)),
+                     λ h. absurd (omega only (ap (slot_off_of p0) (sym eq) ∙ h, way.if-off-eq0.is, off_eq)),
+                     ap (λ d. slot_len_of d j) dst_eq ∙ lj ∙ sym lpj,
+                     ap (λ d. take (slot_len_of d j) (drop (slot_off_of d j) d)) dst_eq
+                     ∙ ap₂ (λ l o. take l (drop o d3)) (ap (slot_len_of d3) eq) (ap (slot_off_of d3) eq)
+                     ∙ new_pay
+                     ∙ ap₂ (λ l o. take l (drop o p0)) (ap (slot_len_of p0) (sym eq)) (ap (slot_off_of p0) (sym eq)))
+                | inr lt ↦
+                    let (oe, le) = old_eq j lt in
+                    let (z1, z2, l_old, pay_old) = ih.10 j lt in
+                    let svj = all_slots_get known.compact.dst known.compact.cur_free i j ih.9 lt in
+                    let pay_eq : take (slot_len_of d3 j) (drop (slot_off_of d3 j) d3)
+                               ≡ take (slot_len_of known.compact.dst j) (drop (slot_off_of known.compact.dst j) known.compact.dst) =
+                      elim svj [
+                        | inl (_, lj0) ↦ grind_qf (le, lj0)
+                        | inr (lo, _) ↦
+                            let d_ge_pay : ncf + length payload ≤ slot_off_of known.compact.dst j =
+                              omega only (way.cur_free.is, pay_len, len_eq, len_le_cf, lo) in
+                            let d_ge_pos : pos + 8 ≤ slot_off_of known.compact.dst j =
+                              omega only (ncf_ge_dir, known.compact-test.is, d_ge_pay) in
+                            ap₂ (λ l o. take l (drop o d3)) le oe
+                            ∙ ap (take (slot_len_of known.compact.dst j))
+                                (ap (drop (slot_off_of known.compact.dst j)) e3
+                                 ∙ drop_write_u32_right d2 (pos + 4) (slot_off_of known.compact.dst j) (slot_len_of p0 i) (omega only d_ge_pos) (omega only (l2, pos_fit))
+                                 ∙ ap (drop (slot_off_of known.compact.dst j)) e2
+                                 ∙ drop_write_u32_right d1 pos (slot_off_of known.compact.dst j) ncf (omega only d_ge_pos) (omega only (l1, pos_fit))
+                                 ∙ ap (drop (slot_off_of known.compact.dst j)) e1
+                                 ∙ drop_write_bytes_right known.compact.dst ncf (slot_off_of known.compact.dst j) payload d_ge_pay (omega only (ih.2, ncf_fit)))
+                      ] in
+                    (λ h. z1 (sym oe ∙ ap (λ d. slot_off_of d j) (sym dst_eq) ∙ h),
+                     λ h. ap (λ d. slot_off_of d j) dst_eq ∙ oe ∙ z2 h,
+                     ap (λ d. slot_len_of d j) dst_eq ∙ le ∙ l_old,
+                     ap (λ d. take (slot_len_of d j) (drop (slot_off_of d j) d)) dst_eq ∙ pay_eq ∙ pay_old)
+              ])
+    ]
+
+compact_final_bounds : (page dst cur_dst : List ℕ) (cf : ℕ)
+    → PageBoundsValid page
+    → length dst ≡ 4096
+    → magic_of dst ≡ 0x52504147
+    → slot_count_of dst ≡ slot_count_of page
+    → cf ≡ 4096 - sum_live_lens page (slot_count_of page)
+    → 16 + 8 * slot_count_of page ≤ cf
+    → cf ≤ 4096
+    → sum_live_lens dst (slot_count_of page) ≡ sum_live_lens page (slot_count_of page)
+    → AllSlotsValid dst cf (slot_count_of page)
+    → cur_dst ≡ write_u32_spec dst 12 cf
+    → PageBoundsValid cur_dst
+compact_final_bounds page dst cur_dst cf (_, _, _, pfe, psum, _) dlen dmag dsc dcf ddir dfe dsum dall eq_c =
+    let l1 : length cur_dst ≡ 4096 = ap length eq_c ∙ length-write_u32 dst 12 cf (omega only dlen) ∙ dlen in
+    let mag1 : magic_of cur_dst ≡ 0x52504147 =
+      ap magic_of eq_c ∙ read_write_u32_left dst 12 0 cf (omega only) (omega only dlen) ∙ dmag in
+    let sc1 : slot_count_of cur_dst ≡ slot_count_of page =
+      ap slot_count_of eq_c ∙ read_write_u32_left dst 12 8 cf (omega only) (omega only dlen) ∙ dsc in
+    let fe1 : free_end_of cur_dst ≡ cf =
+      ap free_end_of eq_c ∙ read_write_u32_same dst 12 cf (omega only dlen) (omega only dfe) in
+    let slot_eqs : (i : ℕ) → i < slot_count_of page
+                 → (slot_off_of cur_dst i ≡ slot_off_of dst i) × (slot_len_of cur_dst i ≡ slot_len_of dst i) =
+      λ i _.
+        (ap (λ x. slot_off_of x i) eq_c ∙ read_write_u32_right dst 12 (16 + 8 * i) cf (omega only) (omega only dlen),
+         ap (λ x. slot_len_of x i) eq_c ∙ read_write_u32_right dst 12 (16 + 8 * i + 4) cf (omega only) (omega only dlen)) in
+    let sum1 : sum_live_lens cur_dst (slot_count_of cur_dst) ≤ 4096 - free_end_of cur_dst =
+      let s_eq : sum_live_lens cur_dst (slot_count_of cur_dst) ≡ sum_live_lens page (slot_count_of page) =
+        ap (sum_live_lens cur_dst) sc1 ∙ sum_live_lens-congr cur_dst dst (slot_count_of page) slot_eqs ∙ dsum in
+      omega only (s_eq, fe1, dcf, dfe, psum, pfe) in
+    let all1 : AllSlotsValid cur_dst (free_end_of cur_dst) (slot_count_of cur_dst) =
+      subst (λ fe. AllSlotsValid cur_dst fe (slot_count_of cur_dst)) (sym fe1)
+        (subst (λ k. AllSlotsValid cur_dst cf k) (sym sc1)
+          (all_slots_congr dst cur_dst cf cf (slot_count_of page) (omega only) slot_eqs dall)) in
+    (l1, mag1, omega only (sc1, fe1, ddir), omega only (fe1, dfe), sum1, all1)
+
+pub page_compact-returns-clause-bounds {𝓁} : page_compact-returns-clause-bounds-goal {𝓁}
+page_compact-returns-clause-bounds known =
+    let ih = known.compact.invariant in
+    let i_eq : known.compact.i ≡ slot_count_of known.args.page.old = omega only (known.compact-test.is, ih.0, ih.1) in
+    let b3 = compact_final_bounds known.args.page.old known.compact.dst known.borrow-encode_u32-3.new known.compact.cur_free
+      known.requires.1 ih.2 ih.3 (ih.4 ∙ ih.1)
+      (ih.5 ∙ ap (λ k. 4096 - sum_live_lens known.args.page.old k) i_eq)
+      (omega only (ih.6, ih.1)) ih.7
+      (ap (sum_live_lens known.compact.dst) (sym i_eq) ∙ ih.8 ∙ ap (sum_live_lens known.args.page.old) i_eq)
+      (subst (AllSlotsValid known.compact.dst known.compact.cur_free) i_eq ih.9)
+      known.encode_u32-3.ensures.value in
+    let b4 = subst PageBoundsValid (sym known.page_update_checksum.ensures.value) (page_bounds-with_checksum known.borrow-encode_u32-3.new b3) in
+    subst PageBoundsValid (sym (known.end-page ∙ known.copy_from_slice.ensures.value)) b4
+
+pub page_compact-returns-clause-checksum {𝓁} : page_compact-returns-clause-checksum-goal {𝓁}
+page_compact-returns-clause-checksum known =
+    let ih = known.compact.invariant in
+    let d3 = known.borrow-encode_u32-3.new in
+    let l3 : length d3 ≡ 4096 = ap length known.encode_u32-3.ensures.value ∙ length-write_u32 known.compact.dst 12 known.compact.cur_free (omega only ih.2) ∙ ih.2 in
+    let mag3 : magic_of d3 ≡ 0x52504147 =
+      ap magic_of known.encode_u32-3.ensures.value ∙ read_write_u32_left known.compact.dst 12 0 known.compact.cur_free (omega only) (omega only ih.2) ∙ ih.3 in
+    let bytes3 : AreBytes (drop 8 d3) =
+      are_bytes_drop 8 d3 (each_item_to_are_bytes d3 known.ranges-returned-dst-3.dst-items) in
+    ap verify_checksum_spec (known.end-page ∙ known.copy_from_slice.ensures.value ∙ known.page_update_checksum.ensures.value)
+    ∙ verify_with_checksum d3 l3 mag3 bytes3
+
+pub page_compact-returns-clause-live {𝓁} : page_compact-returns-clause-live-goal {𝓁}
+page_compact-returns-clause-live known i ilt =
+    let ih = known.compact.invariant in
+    let p0 = known.args.page.old in
+    let i_eq : known.compact.i ≡ slot_count_of p0 = omega only (known.compact-test.is, ih.0, ih.1) in
+    let d3 = known.borrow-encode_u32-3.new in
+    let b3 = compact_final_bounds p0 known.compact.dst d3 known.compact.cur_free
+      known.requires.1 ih.2 ih.3 (ih.4 ∙ ih.1)
+      (ih.5 ∙ ap (λ k. 4096 - sum_live_lens p0 k) i_eq)
+      (omega only (ih.6, ih.1)) ih.7
+      (ap (sum_live_lens known.compact.dst) (sym i_eq) ∙ ih.8 ∙ ap (sum_live_lens p0) i_eq)
+      (subst (AllSlotsValid known.compact.dst known.compact.cur_free) i_eq ih.9)
+      known.encode_u32-3.ensures.value in
+    let (l3, _, _, _, _, _) = b3 in
+    let (z1, z2, l_eq, pay_eq) = ih.10 i (omega only (ilt, i_eq)) in
+    let sc3 : slot_count_of d3 ≡ slot_count_of p0 =
+      ap slot_count_of known.encode_u32-3.ensures.value
+      ∙ read_write_u32_left known.compact.dst 12 8 known.compact.cur_free (omega only) (omega only ih.2)
+      ∙ ih.4 ∙ ih.1 in
+    let o3 : slot_off_of d3 i ≡ slot_off_of known.compact.dst i =
+      ap (λ x. slot_off_of x i) known.encode_u32-3.ensures.value
+      ∙ read_write_u32_right known.compact.dst 12 (16 + 8 * i) known.compact.cur_free (omega only) (omega only ih.2) in
+    let len3 : slot_len_of d3 i ≡ slot_len_of known.compact.dst i =
+      ap (λ x. slot_len_of x i) known.encode_u32-3.ensures.value
+      ∙ read_write_u32_right known.compact.dst 12 (16 + 8 * i + 4) known.compact.cur_free (omega only) (omega only ih.2) in
+    let sv_dst = all_slots_get known.compact.dst known.compact.cur_free known.compact.i i ih.9 (omega only (ilt, i_eq)) in
+    let pay3 : take (slot_len_of d3 i) (drop (slot_off_of d3 i) d3)
+             ≡ take (slot_len_of known.compact.dst i) (drop (slot_off_of known.compact.dst i) known.compact.dst) =
+      elim sv_dst [
+        | inl (_, l0) ↦ grind_qf (len3, l0)
+        | inr (lo, _) ↦
+            ap₂ (λ l o. take l (drop o d3)) len3 o3
+            ∙ ap (take (slot_len_of known.compact.dst i))
+                (ap (drop (slot_off_of known.compact.dst i)) known.encode_u32-3.ensures.value
+                 ∙ drop_write_u32_right known.compact.dst 12 (slot_off_of known.compact.dst i) known.compact.cur_free
+                     (omega only (ih.6, lo)) (omega only ih.2))
+      ] in
+    let get_eq : page_get_spec d3 i ≡ page_get_spec p0 i =
+      grind_qf (sc3, ilt, o3, z1, z2, len3, l_eq, pay3, pay_eq) in
+    ap (λ x. page_get_spec x i) (known.end-page ∙ known.copy_from_slice.ensures.value ∙ known.page_update_checksum.ensures.value)
+    ∙ page_get_spec-with_checksum d3 i l3 b3
+    ∙ get_eq
+
+pub compact_preserves_live : (page compacted : List ℕ)
+    → PageBoundsValid page
+    → PageBoundsValid compacted
+    → slot_count_of compacted ≡ slot_count_of page
+    → ((i : ℕ) → i < slot_count_of page → page_get_spec compacted i ≡ page_get_spec page i)
+    → (i : ℕ) → i < slot_count_of page
+    → page_get_spec compacted i ≡ page_get_spec page i
+compact_preserves_live _ _ _ _ _ h i lt = h i lt
+
+pub page_is_valid-check-preserved {𝓁} : page_is_valid-check-preserved-goal {𝓁}
+page_is_valid-check-preserved known =
+    let ih = known.check.invariant in
+    let p0 = known.args.page.now in
+    let i = known.check.i in
+    let i_suc : known.i.result ≡ suc i = omega only known.i.is in
+    let pos_eq : known.pos.result ≡ 16 + 8 * i = omega only known.pos.is in
+    let off_eq : known.off.result ≡ slot_off_of p0 i =
+      known.off.is ∙ known.decode_u32-3.ensures.value.0 ∙ ap (λ p. read_u32_spec p0 p) pos_eq in
+    let len_eq : known.len.result ≡ slot_len_of p0 i =
+      known.len.is ∙ known.decode_u32-4.ensures.value.0 ∙ ap (λ p. read_u32_spec p0 (p + 4)) pos_eq in
+    elim known.if-off-eq0.branch [
+      | inl way ↦
+          let o0 : slot_off_of p0 i ≡ 0 = sym off_eq ∙ way.if-off-eq0.is in
+          let l0 : slot_len_of p0 i ≡ 0 = sym len_eq ∙ way.if-len-ne0.is in
+          let sum_step : sum_live_lens p0 (suc i) ≡ sum_live_lens p0 i + 0 = grind_qf o0 in
+          let sum_eq : known.if-off-eq0.sum_live ≡ sum_live_lens p0 known.i.result =
+            way.sum_live-is ∙ ih.3 ∙ omega only sum_step ∙ ap (sum_live_lens p0) (sym i_suc) in
+          let all_next : AllSlotsValid p0 known.free_end.result (suc i) = (inl (o0, l0), ih.5) in
+          (omega only (known.check-test.is, known.i.is), ih.1, ih.2, sum_eq,
+            omega only (way.sum_live-is, ih.4),
+            subst (AllSlotsValid p0 known.free_end.result) (sym i_suc) all_next)
+      | inr way ↦
+          let live_eq : slot_live_len p0 i ≡ slot_len_of p0 i = grind_qf (off_eq, way.if-off-eq0.is) in
+          let sum_eq : known.if-off-eq0.sum_live ≡ sum_live_lens p0 known.i.result =
+            omega only (way.sum_live-is, way.sum_live.is, ih.3, len_eq, live_eq, ap (sum_live_lens p0) i_suc) in
+          let sv : SlotValid p0 known.free_end.result i =
+            inr (omega only (off_eq, way.if-off-free_end.is),
+              omega only (off_eq, len_eq, way.if-off-gt4096.is, way.if-len-off.is)) in
+          let all_next : AllSlotsValid p0 known.free_end.result (suc i) = (sv, ih.5) in
+          (omega only (known.check-test.is, known.i.is), ih.1, ih.2, sum_eq,
+            omega only (way.sum_live-is, way.sum_live.is, way.if-len-free_end.is, ih.4),
+            subst (AllSlotsValid p0 known.free_end.result) (sym i_suc) all_next)
+    ]
+
+pub page_is_valid-returns {𝓁} : page_is_valid-returns-goal {𝓁}
+page_is_valid-returns known _ =
+    let ih = known.check.invariant in
+    let p0 = known.args.page.now in
+    let i_eq : known.check.i ≡ slot_count_of p0 = omega only (known.check-test.is, ih.0, ih.1) in
+    let mag_ok : magic_of p0 ≡ 0x52504147 = sym known.decode_u32-magic.ensures.value.0 ∙ known.if-magic-ne1380991303.is in
+    let dir_ok : 16 + 8 * slot_count_of p0 ≤ free_end_of p0 =
+      omega only (known.if-dir_end-free_end.is, known.dir_end.is, ih.1, ih.2) in
+    let fe_ok : free_end_of p0 ≤ 4096 = omega only (known.if-free_end-gt4096.is, ih.2) in
+    let sum_ok : sum_live_lens p0 (slot_count_of p0) ≤ 4096 - free_end_of p0 =
+      omega only (ih.4, ih.3, ih.2, ap (sum_live_lens p0) i_eq) in
+    let all_ok : AllSlotsValid p0 (free_end_of p0) (slot_count_of p0) =
+      subst (λ fe. AllSlotsValid p0 fe (slot_count_of p0)) ih.2
+        (subst (AllSlotsValid p0 known.free_end.result) i_eq ih.5) in
+    (known.requires, mag_ok, dir_ok, fe_ok, sum_ok, all_ok)

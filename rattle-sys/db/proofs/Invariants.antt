@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_db.crate.given use
+    build_bloom-given, db_compact_pair-given, db_get_at-given, db_put-given, lookup_mem-given
+from Rattle.rattle_db.specs use lookup_spec, put_keys_spec, put_vals_spec
+from RattleGenerated.Prelude use Bool, drop, false, length, true, ◌++◌, ◌≡◌
+from std.List use List
+
+abbrev pub put_keys_step : Bool → ℕ → List ℕ → List ℕ
+put_keys_step true _ rest = rest
+put_keys_step false k rest = put_keys_spec k rest
+
+abbrev pub put_vals_step : Bool → ℕ → ℕ → List ℕ → List ℕ → List ℕ
+put_vals_step true _ _ _ rv = rv
+put_vals_step false k v rk rv = put_vals_spec k v rk rv
+
+abbrev pub db_put {𝓁} : db_put-given {𝓁, _}
+db_put = record {
+  ins = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.keys.old)
+      × (now.nk ++ put_keys_step now.inserted now.args.key (drop now.i now.args.keys.old)
+         ≡ put_keys_spec now.args.key now.args.keys.old)
+      × (now.nv ++ put_vals_step now.inserted now.args.key now.args.val
+            (drop now.i now.args.keys.old) (drop now.i now.args.vals.old)
+         ≡ put_vals_spec now.args.key now.args.val now.args.keys.old now.args.vals.old);
+  ins-measure = λ now. now.n - now.i;
+}
+
+abbrev pub lookup_mem {𝓁} : lookup_mem-given {𝓁, _}
+lookup_mem = record {
+  lk = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.keys.now)
+      × (lookup_spec (drop now.i now.args.keys.now) (drop now.i now.args.vals.now) now.args.target
+         ≡ lookup_spec now.args.keys.now now.args.vals.now now.args.target);
+  lk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub build_bloom {𝓁} : build_bloom-given {𝓁, _}
+build_bloom = record {
+  loop-i = λ now. length now.buf ≡ 32;
+  loop-i-measure = λ now. length now.keys - now.i;
+}
+
+abbrev pub db_get_at {𝓁} : db_get_at-given {𝓁, _}
+db_get_at = record {
+  loop-i = λ now. now.i ≤ length now.args.runs.now;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub db_compact_pair {𝓁} : db_compact_pair-given {𝓁, _}
+db_compact_pair = record {
+  loop-bi = λ now. (length now.bloom_buf ≡ 32) × (now.bi ≤ 32);
+  loop-bi-measure = λ now. 32 - now.bi;
+}

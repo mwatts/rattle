@@ -1,0 +1,110 @@
+//! Verified 256-bit (32-byte) Bloom filter with k = 3 CRC32C-derived hash positions
+//! (Kirsch-Mitzenmacher double hashing).
+
+#![targets("x86_64-linux")]
+
+use rattle_sys::crc32c::crc32c;
+
+ghost { from native.List use replicate };
+
+pub const BLOOM_BYTES: usize = 32;
+pub const BLOOM_BITS: usize = 256;
+
+/// Sets bit `pos` (in `0..256`) in a 32-byte filter buffer.
+#[total]
+pub fn set_bit(filter: &mut [u8], pos: usize)
+    requires { (length filter.old ≡ 32) × (pos < 256) }
+    ensures exact { filter.new ≡ specs.set_bit_spec filter.old pos }
+    ensures len_eq { length filter.new ≡ 32 }
+    ensures hit { specs.get_bit_spec filter.new pos ≡ true }
+    ensures mono {
+        (p : ℕ) → p < 256 → specs.get_bit_spec filter.old p ≡ true → specs.get_bit_spec filter.new p ≡ true
+    }
+{
+    let idx = pos / 8;
+    let bit = pos % 8;
+    let mask = (1u8) << bit;
+    filter[idx] = filter[idx] | mask;
+}
+
+/// Tests bit `pos` (in `0..256`) in a 32-byte filter buffer.
+#[total]
+pub fn get_bit(filter: &[u8], pos: usize) -> bool
+    requires { (length filter.now ≡ 32) × (pos < 256) }
+    ensures { result ≡ specs.get_bit_spec filter.now pos }
+{
+    let idx = pos / 8;
+    let bit = pos % 8;
+    let mask = (1u8) << bit;
+    (filter[idx] & mask) != 0
+}
+
+/// Zero-initializes a 32-byte Bloom filter.
+#[total]
+pub fn bloom_init(filter: &mut [u8])
+    requires { length filter.old ≡ 32 }
+    ensures { filter.new ≡ replicate 32 0 }
+{
+    let mut i: usize = 0;
+    'init: while i < BLOOM_BYTES {
+        filter[i] = 0;
+        i += 1;
+    }
+}
+
+/// Inserts `key` by setting its 3 CRC32C-derived hash positions.
+/// Guarantees `bloom_may_contain` returns `true` for `key` and preserves all prior hits.
+#[total]
+pub fn bloom_insert(filter: &mut [u8], key: &[u8])
+    requires { length filter.old ≡ 32 }
+    ensures exact { filter.new ≡ specs.bloom_insert_spec filter.old key.now }
+    ensures len_eq { length filter.new ≡ 32 }
+    ensures no_false_negatives { specs.bloom_may_contain_spec filter.new key.now ≡ true }
+    ensures preserves {
+        (other : List ℕ) → specs.bloom_may_contain_spec filter.old other ≡ true
+        → specs.bloom_may_contain_spec filter.new other ≡ true
+    }
+{
+    let h = crc32c(key);
+    let p0 = (h & 0xFF) as usize;
+    let p1 = ((h >> 8) & 0xFF) as usize;
+    let p2 = (p0 + p1) & 0xFF;
+    set_bit(filter, p0);
+    set_bit(filter, p1);
+    set_bit(filter, p2);
+}
+
+/// Returns `true` if all 3 hash positions for `key` are set (zero false negatives).
+#[total]
+pub fn bloom_may_contain(filter: &[u8], key: &[u8]) -> bool
+    requires { length filter.now ≡ 32 }
+    ensures { result ≡ specs.bloom_may_contain_spec filter.now key.now }
+{
+    let h = crc32c(key);
+    let p0 = (h & 0xFF) as usize;
+    let p1 = ((h >> 8) & 0xFF) as usize;
+    let p2 = (p0 + p1) & 0xFF;
+    get_bit(filter, p0) && get_bit(filter, p1) && get_bit(filter, p2)
+}
+
+/// Computes the bitwise OR union of `other` into `dst`, preserving membership from both filters.
+#[total]
+pub fn bloom_union(dst: &mut [u8], other: &[u8])
+    requires { (length dst.old ≡ 32) × (length other.now ≡ 32) }
+    ensures exact { dst.new ≡ specs.bloom_union_spec dst.old other.now }
+    ensures len_eq { length dst.new ≡ 32 }
+    ensures preserves_left {
+        (k : List ℕ) → specs.bloom_may_contain_spec dst.old k ≡ true
+        → specs.bloom_may_contain_spec dst.new k ≡ true
+    }
+    ensures preserves_right {
+        (k : List ℕ) → specs.bloom_may_contain_spec other.now k ≡ true
+        → specs.bloom_may_contain_spec dst.new k ≡ true
+    }
+{
+    let mut i: usize = 0;
+    'or_loop: while i < BLOOM_BYTES {
+        dst[i] = dst[i] | other[i];
+        i += 1;
+    }
+}

@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_pagetable.crate.given use
+    pt_map-given, pt_translate-given, pt_unmap-given
+from Rattle.rattle_pagetable.specs use
+    PteSpec, set_pte_spec, translate_spec, unmap_spec
+from RattleGenerated.Prelude use Bool, drop, false, length, true, ◌++◌, ◌≡◌
+from std.List use List
+
+abbrev pub set_step : Bool → ℕ → ℕ → ℕ → List PteSpec → List PteSpec
+set_step true _ _ _ rest = rest
+set_step false vpn ppn perms rest = set_pte_spec rest vpn ppn perms
+
+abbrev pub unmap_step : Bool → ℕ → List PteSpec → List PteSpec
+unmap_step true _ rest = rest
+unmap_step false vpn rest = unmap_spec vpn rest
+
+abbrev pub pt_translate {𝓁} : pt_translate-given {𝓁, _}
+pt_translate = record {
+  tr = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.pt.now)
+      × (translate_spec (drop now.i now.args.pt.now) now.args.vpn
+         ≡ translate_spec now.args.pt.now now.args.vpn);
+  tr-measure = λ now. now.n - now.i;
+}
+
+abbrev pub pt_map {𝓁} : pt_map-given {𝓁, _}
+pt_map = record {
+  mp = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.pt.old)
+      × (now.out ++ set_step now.replaced now.args.vpn now.args.ppn now.args.perms (drop now.i now.args.pt.old)
+         ≡ set_pte_spec now.args.pt.old now.args.vpn now.args.ppn now.args.perms);
+  mp-measure = λ now. now.n - now.i;
+}
+
+abbrev pub pt_unmap {𝓁} : pt_unmap-given {𝓁, _}
+pt_unmap = record {
+  un = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.pt.old)
+      × (now.out ++ unmap_step now.removed now.args.vpn (drop now.i now.args.pt.old)
+         ≡ unmap_spec now.args.vpn now.args.pt.old);
+  un-measure = λ now. now.n - now.i;
+}

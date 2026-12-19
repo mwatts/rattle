@@ -1,0 +1,35 @@
+-- Specifications for a verified fixed-capacity FIFO SPSC ring buffer (CAP = 8).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, true
+from native.List use get_or, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub RB_CAP : ℕ
+RB_CAP = 8
+
+-- Structural bounds invariant for the ring buffer.
+abbrev pub BoundsValid : ℕ → ℕ → Type 0
+BoundsValid head count = (head < RB_CAP) × (count ≤ RB_CAP)
+
+-- Logical FIFO queue extracted from `(buf, head, count)`.
+abbrev pub to_queue : List ℕ → ℕ → ℕ → List ℕ
+to_queue _ _ zero = []
+to_queue buf head (suc cnt) =
+    get_or buf (head % RB_CAP) 0 ∷ to_queue buf ((head + 1) % RB_CAP) cnt
+
+-- Pure model state: (buf, head, count).
+abbrev pub RbState : Type 0
+RbState = List ℕ × (ℕ × ℕ)
+
+abbrev pub rb_push_spec : RbState → ℕ → (RbState × Bool)
+rb_push_spec (buf, (head, count)) val =
+    cond (ltb count RB_CAP)
+      ((set buf ((head + count) % RB_CAP) val, (head, suc count)), true)
+      ((buf, (head, count)), false)
+
+abbrev pub rb_pop_spec : RbState → (RbState × Option ℕ)
+rb_pop_spec (buf, (head, zero)) = ((buf, (head, zero)), None)
+rb_pop_spec (buf, (head, suc cnt)) =
+    ((buf, ((head + 1) % RB_CAP, cnt)), Some (get_or buf (head % RB_CAP) 0))

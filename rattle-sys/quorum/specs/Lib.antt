@@ -1,0 +1,17 @@
+-- Specifications for a verified distributed quorum read/write protocol (N = 5, R = 3, W = 3).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use max
+from std.Path use ◌≡◌
+
+abbrev pub N_REPLICAS : ℕ
+N_REPLICAS = 5
+
+abbrev pub R_QUORUM : ℕ
+R_QUORUM = 3
+
+abbrev pub W_QUORUM : ℕ
+W_QUORUM = 3
+
+abbrev pub update_ver_spec : ℕ → ℕ → ℕ
+update_ver_spec old new = max old new

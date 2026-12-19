@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_wal_group.specs use
+    CommittedLeNext, GcSpec, MAX_LSN, gc_enqueue_spec, gc_flush_spec, gc_init_spec
+from RattleGenerated.Prelude use Bool, cond, eqb, false, length, ltb, true, ◌≡◌
+from std.List use []
+from std.Path use refl
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named Group-Commit WAL Safety Theorems
+
+pub committed_le_next_init : CommittedLeNext gc_init_spec
+committed_le_next_init = omega only
+
+pub committed_le_next_enqueue : (s : GcSpec)
+    → CommittedLeNext s
+    → CommittedLeNext (gc_enqueue_spec s).0
+committed_le_next_enqueue (committed, (next, pending)) inv =
+    grind_qf inv
+
+pub committed_le_next_flush : (s : GcSpec)
+    → CommittedLeNext s
+    → CommittedLeNext (gc_flush_spec s).0
+committed_le_next_flush (committed, (next, pending)) inv =
+    grind_qf inv
+
+pub lsn_monotone_enqueue : (s : GcSpec)
+    → s.1.0 ≤ (gc_enqueue_spec s).0.1.0
+lsn_monotone_enqueue (committed, (next, pending)) =
+    grind_qf
+
+pub lsn_monotone_flush : (s : GcSpec)
+    → CommittedLeNext s
+    → s.0 ≤ (gc_flush_spec s).0.0
+lsn_monotone_flush (committed, (next, pending)) inv =
+    grind_qf inv
+
+pub flush_clears_pending : (s : GcSpec)
+    → (gc_flush_spec s).0.1.1 ≡ []
+flush_clears_pending (committed, (next, pending)) =
+    grind_qf

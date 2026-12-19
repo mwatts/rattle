@@ -1,0 +1,106 @@
+-- Specifications for verified immutable sorted LSM runs and 2-way merge compaction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+pub from Rattle.rattle_sys.specs use crc32c_bytes, le32, le64, of_le32, of_le64
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, take, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub RUN_MAGIC : ℕ
+RUN_MAGIC = 0x524C534D
+
+abbrev pub SortedKeys : List ℕ → Type 0
+SortedKeys [] = Unit {0}
+SortedKeys (_ ∷ []) = Unit {0}
+SortedKeys (x ∷ y ∷ rest) = (x < y) × SortedKeys (y ∷ rest)
+
+abbrev pub AllGt : ℕ → List ℕ → Type 0
+AllGt _ [] = Unit {0}
+AllGt bound (x ∷ xs) = (bound < x) × AllGt bound xs
+
+abbrev pub lookup_spec : List ℕ → List ℕ → ℕ → Option ℕ
+lookup_spec [] _ _ = None
+lookup_spec (_ ∷ _) [] _ = None
+lookup_spec (k ∷ ks) (v ∷ vs) target =
+    cond (eqb k target) (Some v) (lookup_spec ks vs target)
+
+abbrev pub lookup_latest : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option ℕ
+lookup_latest ok ov nk nv target =
+    elim (lookup_spec nk nv target) [
+      | Some v ↦ Some v
+      | None ↦ lookup_spec ok ov target
+    ]
+
+abbrev pub encode_entries : List ℕ → List ℕ → List ℕ
+encode_entries [] _ = []
+encode_entries (_ ∷ _) [] = []
+encode_entries (k ∷ ks) (v ∷ vs) = le64 k ++ le64 v ++ encode_entries ks vs
+
+abbrev pub encode_run_body : List ℕ → List ℕ → List ℕ
+encode_run_body ks vs = le32 RUN_MAGIC ++ le32 (length ks) ++ encode_entries ks vs
+
+abbrev pub encode_run_spec : List ℕ → List ℕ → List ℕ
+encode_run_spec ks vs =
+    let body = encode_run_body ks vs in
+    body ++ le32 (crc32c_bytes body)
+
+abbrev pub verify_run_checksum_spec : List ℕ → Bool
+verify_run_checksum_spec bytes =
+    cond (ltb (length bytes) 12) false
+      (let body_len = length bytes - 4 in
+       let body = take body_len bytes in
+       let trailer = of_le32 (take 4 (drop body_len bytes)) in
+       eqb (of_le32 (take 4 bytes)) RUN_MAGIC && eqb trailer (crc32c_bytes body))
+
+abbrev pub decode_entries : ℕ → List ℕ → (List ℕ × List ℕ)
+decode_entries zero _ = ([], [])
+decode_entries (suc n) bytes =
+    let k = of_le64 (take 8 bytes) in
+    let v = of_le64 (take 8 (drop 8 bytes)) in
+    let rest = decode_entries n (drop 16 bytes) in
+    (k ∷ rest.0, v ∷ rest.1)
+
+abbrev pub is_sorted_bool : List ℕ → Bool
+is_sorted_bool [] = true
+is_sorted_bool (_ ∷ []) = true
+is_sorted_bool (x ∷ y ∷ rest) = ltb x y && is_sorted_bool (y ∷ rest)
+
+abbrev pub decode_run_spec : List ℕ → Option (List ℕ × List ℕ)
+decode_run_spec bytes =
+    cond (verify_run_checksum_spec bytes)
+      (let count = of_le32 (take 4 (drop 4 bytes)) in
+       cond (eqb (12 + 16 * count) (length bytes))
+         (let decoded = decode_entries count (drop 8 bytes) in
+          cond (is_sorted_bool decoded.0) (Some decoded) None)
+         None)
+      None
+
+abbrev pub merge_keys_fuel : ℕ → List ℕ → List ℕ → List ℕ
+merge_keys_fuel zero _ _ = []
+merge_keys_fuel (suc _) [] ns = ns
+merge_keys_fuel (suc _) os [] = os
+merge_keys_fuel (suc fuel) (ok ∷ os) (nk ∷ ns) =
+    cond (ltb ok nk)
+      (ok ∷ merge_keys_fuel fuel os (nk ∷ ns))
+      (cond (ltb nk ok)
+        (nk ∷ merge_keys_fuel fuel (ok ∷ os) ns)
+        (nk ∷ merge_keys_fuel fuel os ns))
+
+abbrev pub merge_keys : List ℕ → List ℕ → List ℕ
+merge_keys os ns = merge_keys_fuel (length os + length ns) os ns
+
+abbrev pub merge_vals_fuel : ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+merge_vals_fuel zero _ _ _ _ = []
+merge_vals_fuel (suc _) [] _ _ nv = nv
+merge_vals_fuel (suc _) _ [] _ nv = nv
+merge_vals_fuel (suc _) _ ov [] _ = ov
+merge_vals_fuel (suc _) _ ov _ [] = ov
+merge_vals_fuel (suc fuel) (ok ∷ os) (ov ∷ ovs) (nk ∷ ns) (nv ∷ nvs) =
+    cond (ltb ok nk)
+      (ov ∷ merge_vals_fuel fuel os ovs (nk ∷ ns) (nv ∷ nvs))
+      (cond (ltb nk ok)
+        (nv ∷ merge_vals_fuel fuel (ok ∷ os) (ov ∷ ovs) ns nvs)
+        (nv ∷ merge_vals_fuel fuel os ovs ns nvs))
+
+abbrev pub merge_vals : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+merge_vals ok ov nk nv = merge_vals_fuel (length ok + length nk) ok ov nk nv

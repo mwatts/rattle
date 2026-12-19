@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "db_cli",
+    deps = [
+        "//:rattle_sys",
+        "//bloom:rattle_bloom",
+        "//db:rattle_db",
+        "//lsm:rattle_lsm",
+        "//manifest:rattle_manifest",
+        "//mvcc:rattle_mvcc",
+        "//wal:rattle_wal",
+        "@rattle//library/std",
+    ],
+)

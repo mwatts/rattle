@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rattle_btree.crate.given use
+    bsearch_key-given, lower_bound-given, node_insert-given, node_range_scan-given,
+    node_split-given
+from Rattle.rattle_btree.specs use range_spec_keys, range_spec_vals
+from RattleGenerated.Prelude use Some, drop, length, take, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?
+from std.List use []
+
+abbrev pub bsearch_key {𝓁} : bsearch_key-given {𝓁, _}
+bsearch_key = record {
+  search = λ now.
+      (now.lo ≤ now.hi)
+      × (now.hi ≤ length now.args.keys.now)
+      × ((i : ℕ) → i < now.lo → get_elem? now.args.keys.now i ≢ Some now.args.key)
+      × ((i : ℕ) → now.hi ≤ i → get_elem? now.args.keys.now i ≢ Some now.args.key);
+  search-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub lower_bound {𝓁} : lower_bound-given {𝓁, _}
+lower_bound = record {
+  lb = λ now.
+      (now.lo ≤ now.hi)
+      × (now.hi ≤ length now.args.keys.now)
+      × ((i : ℕ) (k : ℕ) → i < now.lo → get_elem? now.args.keys.now i ≡ Some k → k < now.args.key)
+      × ((i : ℕ) (k : ℕ) → now.hi ≤ i → get_elem? now.args.keys.now i ≡ Some k → now.args.key ≤ k);
+  lb-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub node_insert {𝓁} : node_insert-given {𝓁, _}
+node_insert = record {
+  prefix = λ now.
+      (now.i ≤ now.pos)
+      × (now.new_keys ≡ take now.i now.args.keys.old)
+      × (now.new_vals ≡ take now.i now.args.vals.old);
+  prefix-measure = λ now. now.pos - now.i;
+  suffix = λ now.
+      (now.pos ≤ now.j)
+      × (now.j ≤ now.n)
+      × (now.new_keys ≡ take now.pos now.args.keys.old ++ [ now.args.key ] ++ take (now.j - now.pos) (drop now.pos now.args.keys.old))
+      × (now.new_vals ≡ take now.pos now.args.vals.old ++ [ now.args.val ] ++ take (now.j - now.pos) (drop now.pos now.args.vals.old));
+  suffix-measure = λ now. now.n - now.j;
+}
+
+abbrev pub node_split {𝓁} : node_split-given {𝓁, _}
+node_split = record {
+  left = λ now.
+      (now.i ≤ now.mid)
+      × (now.left_keys ≡ take now.i now.args.keys.now)
+      × (now.left_vals ≡ take now.i now.args.vals.now);
+  left-measure = λ now. now.mid - now.i;
+  right = λ now.
+      (now.mid + 1 ≤ now.j)
+      × (now.j ≤ now.n)
+      × (now.right_keys ≡ take (now.j - (now.mid + 1)) (drop (now.mid + 1) now.args.keys.now))
+      × (now.right_vals ≡ take (now.j - (now.mid + 1)) (drop (now.mid + 1) now.args.vals.now));
+  right-measure = λ now. now.n - now.j;
+}
+
+abbrev pub node_range_scan {𝓁} : node_range_scan-given {𝓁, _}
+node_range_scan = record {
+  scan = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.keys.now)
+      × (now.out_keys ≡ range_spec_keys (take now.i now.args.keys.now) now.args.lo now.args.hi)
+      × (now.out_vals ≡ range_spec_vals (take now.i now.args.keys.now) (take now.i now.args.vals.now) now.args.lo now.args.hi);
+  scan-measure = λ now. now.n - now.i;
+}

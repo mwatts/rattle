@@ -1,0 +1,728 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, drop_next, has_some, take_next
+from Rattle.rattle_btree.crate.needs use
+    bsearch_key-returns-clause-hit-goal, bsearch_key-returns-clause-miss-goal,
+    bsearch_key-search-init-goal, bsearch_key-search-preserved-goal, lower_bound-lb-init-goal,
+    lower_bound-lb-preserved-goal, lower_bound-returns-clause-bound-goal,
+    lower_bound-returns-clause-left_lt-goal, lower_bound-returns-clause-right_ge-goal,
+    node_insert-prefix-preserved-goal, node_insert-returns-clause-inserted-goal,
+    node_insert-returns-clause-lookup_hit-goal, node_insert-returns-clause-lookup_other-goal,
+    node_insert-returns-clause-same_len-goal, node_insert-returns-clause-sorted-goal,
+    node_insert-returns-clause-updated-goal,
+    node_insert-returns-then-deref-key-clause-lookup_hit-goal,
+    node_insert-returns-then-deref-key-clause-lookup_other-goal,
+    node_insert-suffix-preserved-goal, node_range_scan-returns-clause-keys_match-goal,
+    node_range_scan-returns-clause-same_len-goal, node_range_scan-returns-clause-sorted-goal,
+    node_range_scan-returns-clause-vals_match-goal, node_range_scan-scan-preserved-goal,
+    node_split-left-preserved-goal, node_split-returns-clause-split-goal,
+    node_split-right-preserved-goal
+from Rattle.rattle_btree.specs use
+    AllGt, AllLt, SortedKeys, lookup_spec, lookup_split, range_spec_keys, range_spec_vals
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, drop, eqb, false, leb, length, ltb, min, take, true, ◌&&◌,
+    ◌++◌, ◌∷◌, ◌≡◌
+from native.List use
+    drop-drop, get_elem?, get_elem?-eq-none, length-append, length-drop, length-set, length-take,
+    length-take_of_le, set, take-append-drop, take-length, take_of_length-le
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Ordered key lemmas
+
+pub get_elem?-drop : (xs : List ℕ) (m k : ℕ)
+    → get_elem? (drop m xs) k ≡ get_elem? xs (m + k)
+get_elem?-drop xs zero k = ap (get_elem? xs) (omega only)
+get_elem?-drop [] (suc m) k = sym (get_elem?-eq-none [] {n = suc m + k} (omega only))
+get_elem?-drop (x ∷ xs) (suc m) k =
+    let s_eq : suc (m + k) ≡ suc m + k = omega only in
+    get_elem?-drop xs m k ∙ ap (get_elem? (x ∷ xs)) s_eq
+
+pub sorted_tail : (x : ℕ) (xs : List ℕ) → SortedKeys (x ∷ xs) → SortedKeys xs
+sorted_tail _ [] _ = tt
+sorted_tail _ (_ ∷ _) (_, rest) = rest
+
+pub sorted_head_lt : (x y : ℕ) (xs : List ℕ) → SortedKeys (x ∷ y ∷ xs) → x < y
+sorted_head_lt _ _ _ (lt, _) = lt
+
+pub sorted_head_lt_get : (x : ℕ) (xs : List ℕ) (j b : ℕ)
+    → SortedKeys (x ∷ xs)
+    → get_elem? xs j ≡ Some b
+    → x < b
+sorted_head_lt_get _ [] _ _ _ eq = absurd (grind only eq)
+sorted_head_lt_get x (y ∷ _) zero b (lt, _) eq =
+    let yb : y ≡ b = grind only eq in
+    omega only (lt, yb)
+sorted_head_lt_get x (y ∷ ys) (suc j) b (lt, rest) eq =
+    let ih = sorted_head_lt_get y ys j b rest eq in
+    omega only (lt, ih)
+
+pub sorted_get_lt : (xs : List ℕ) (i j a b : ℕ)
+    → SortedKeys xs
+    → i < j
+    → get_elem? xs i ≡ Some a
+    → get_elem? xs j ≡ Some b
+    → a < b
+sorted_get_lt [] _ _ _ _ _ _ eq _ = absurd (grind only eq)
+sorted_get_lt (x ∷ xs) zero (suc j) a b s _ eq_i eq_j =
+    let xa : x ≡ a = grind only eq_i in
+    omega only (xa, sorted_head_lt_get x xs j b s eq_j)
+sorted_get_lt (_ ∷ _) zero zero _ _ _ lt _ _ = absurd (omega only lt)
+sorted_get_lt (x ∷ xs) (suc i) zero _ _ _ lt _ _ = absurd (omega only lt)
+sorted_get_lt (x ∷ xs) (suc i) (suc j) a b s lt eq_i eq_j =
+    sorted_get_lt xs i j a b (sorted_tail x xs s) (omega only lt) eq_i eq_j
+
+pub sorted_take : (n : ℕ) (xs : List ℕ) → SortedKeys xs → SortedKeys (take n xs)
+sorted_take zero _ _ = tt
+sorted_take (suc _) [] _ = tt
+sorted_take (suc zero) (_ ∷ _) _ = tt
+sorted_take (suc (suc _)) (_ ∷ []) _ = tt
+sorted_take (suc (suc n)) (x ∷ y ∷ xs) (lt, rest) = (lt, sorted_take (suc n) (y ∷ xs) rest)
+
+pub sorted_drop : (n : ℕ) (xs : List ℕ) → SortedKeys xs → SortedKeys (drop n xs)
+sorted_drop zero _ s = s
+sorted_drop (suc _) [] _ = tt
+sorted_drop (suc n) (x ∷ xs) s = sorted_drop n xs (sorted_tail x xs s)
+
+pub sorted_append_mid : (lk rk : List ℕ) (pk : ℕ)
+    → SortedKeys lk
+    → SortedKeys rk
+    → AllLt pk lk
+    → AllGt pk rk
+    → SortedKeys (lk ++ [ pk ] ++ rk)
+sorted_append_mid [] [] _ _ _ _ _ = tt
+sorted_append_mid [] (r ∷ _) _ _ sr _ (gt, _) = (gt, sr)
+sorted_append_mid (l ∷ []) rk pk _ sr (lt, _) gt_r =
+    (lt, sorted_append_mid [] rk pk tt sr tt gt_r)
+sorted_append_mid (l ∷ l2 ∷ ls) rk pk (l_lt, sl) sr (_, al) gt_r =
+    (l_lt, sorted_append_mid (l2 ∷ ls) rk pk sl sr al gt_r)
+
+pub all_lt_take_of_sorted : (xs : List ℕ) (pos key : ℕ)
+    → SortedKeys xs
+    → ((i : ℕ) (k : ℕ) → i < pos → get_elem? xs i ≡ Some k → k < key)
+    → AllLt key (take pos xs)
+all_lt_take_of_sorted [] pos _ _ _ = grind only
+all_lt_take_of_sorted _ zero _ _ _ = tt
+all_lt_take_of_sorted (x ∷ xs) (suc pos) key s h =
+    (h zero x (omega only) refl,
+      all_lt_take_of_sorted xs pos key (sorted_tail x xs s)
+        (λ i k lt eq. h (suc i) k (omega only lt) eq))
+
+pub all_gt_drop_of_sorted : (xs : List ℕ) (pos key : ℕ)
+    → SortedKeys xs
+    → ((i : ℕ) (k : ℕ) → pos ≤ i → get_elem? xs i ≡ Some k → key < k)
+    → AllGt key (drop pos xs)
+all_gt_drop_of_sorted [] pos _ _ _ = grind only
+all_gt_drop_of_sorted (x ∷ xs) zero key s h =
+    (h zero x (omega only) refl,
+      all_gt_drop_of_sorted xs zero key (sorted_tail x xs s)
+        (λ i k le eq. h (suc i) k (omega only le) eq))
+all_gt_drop_of_sorted (x ∷ xs) (suc pos) key s h =
+    all_gt_drop_of_sorted xs pos key (sorted_tail x xs s)
+      (λ i k le eq. h (suc i) k (omega only le) eq)
+
+pub sorted_insert_pos : (xs : List ℕ) (pos key : ℕ)
+    → SortedKeys xs
+    → ((i : ℕ) (k : ℕ) → i < pos → get_elem? xs i ≡ Some k → k < key)
+    → ((i : ℕ) (k : ℕ) → pos ≤ i → get_elem? xs i ≡ Some k → key < k)
+    → SortedKeys (take pos xs ++ [ key ] ++ drop pos xs)
+sorted_insert_pos xs pos key s hlt hgt =
+    sorted_append_mid (take pos xs) (drop pos xs) key
+      (sorted_take pos xs s) (sorted_drop pos xs s)
+      (all_lt_take_of_sorted xs pos key s hlt)
+      (all_gt_drop_of_sorted xs pos key s hgt)
+
+-- ---- Lookup lemmas
+
+pub lookup_spec-append : (k1 v1 k2 v2 : List ℕ) (target : ℕ)
+    → length k1 ≡ length v1
+    → lookup_spec (k1 ++ k2) (v1 ++ v2) target
+      ≡ elim (lookup_spec k1 v1 target) [
+          | Some v ↦ Some v
+          | None ↦ lookup_spec k2 v2 target
+        ]
+lookup_spec-append [] [] _ _ _ _ = refl
+lookup_spec-append [] (_ ∷ _) _ _ _ eq = absurd (omega only eq)
+lookup_spec-append (_ ∷ _) [] _ _ _ eq = absurd (omega only eq)
+lookup_spec-append (k ∷ ks) (v ∷ vs) k2 v2 target eq =
+    let ih = lookup_spec-append ks vs k2 v2 target (omega only eq) in
+    grind_qf ih
+
+pub lookup_split-eq : (lk lv rk rv : List ℕ) (pk pv target : ℕ)
+    → length lk ≡ length lv
+    → lookup_split lk lv pk pv rk rv target
+      ≡ lookup_spec (lk ++ [ pk ] ++ rk) (lv ++ [ pv ] ++ rv) target
+lookup_split-eq lk lv rk rv pk pv target eq =
+    let assoc_k : lk ++ [ pk ] ++ rk ≡ lk ++ ([ pk ] ++ rk) = append_assoc lk [ pk ] rk in
+    let assoc_v : lv ++ [ pv ] ++ rv ≡ lv ++ ([ pv ] ++ rv) = append_assoc lv [ pv ] rv in
+    let ap_eq = lookup_spec-append lk lv ([ pk ] ++ rk) ([ pv ] ++ rv) target eq in
+    sym (ap₂ (λ a b. lookup_spec a b target) assoc_k assoc_v ∙ ap_eq)
+
+pub lookup_spec_set_same : (ks vs : List ℕ) (pos key val : ℕ)
+    → SortedKeys ks
+    → get_elem? ks pos ≡ Some key
+    → length ks ≡ length vs
+    → lookup_spec ks (set vs pos val) key ≡ Some val
+lookup_spec_set_same [] _ _ _ _ _ eq _ = absurd (grind only eq)
+lookup_spec_set_same (_ ∷ _) [] _ _ _ _ _ eq = absurd (omega only eq)
+lookup_spec_set_same (k ∷ ks) (v ∷ vs) zero key val _ eq_k _ =
+    let kk : k ≡ key = grind only eq_k in
+    grind_qf kk
+lookup_spec_set_same (k ∷ ks) (v ∷ vs) (suc pos) key val s eq_k eq_l =
+    let k_lt : k < key = sorted_head_lt_get k ks pos key s eq_k in
+    let ne : eqb k key ≡ false = grind_qf k_lt in
+    grind_qf (ne, lookup_spec_set_same ks vs pos key val (sorted_tail k ks s) eq_k (omega only eq_l))
+
+pub lookup_spec_set_other : (ks vs : List ℕ) (pos key val target : ℕ)
+    → get_elem? ks pos ≡ Some key
+    → target ≢ key
+    → length ks ≡ length vs
+    → lookup_spec ks (set vs pos val) target ≡ lookup_spec ks vs target
+lookup_spec_set_other [] _ _ _ _ _ eq _ _ = absurd (grind only eq)
+lookup_spec_set_other (_ ∷ _) [] _ _ _ _ _ _ eq = absurd (omega only eq)
+lookup_spec_set_other (k ∷ ks) (v ∷ vs) zero key val target eq_k ne _ =
+    let kk : k ≡ key = grind only eq_k in
+    let f : eqb k target ≡ false = grind_qf (kk, ne) in
+    grind_qf f
+lookup_spec_set_other (k ∷ ks) (v ∷ vs) (suc pos) key val target eq_k ne eq_l =
+    grind_qf (lookup_spec_set_other ks vs pos key val target eq_k ne (omega only eq_l))
+
+pub lookup_spec_none_of_all_lt : (ks vs : List ℕ) (key : ℕ)
+    → length ks ≡ length vs
+    → AllLt key ks
+    → lookup_spec ks vs key ≡ None
+lookup_spec_none_of_all_lt [] [] _ _ _ = refl
+lookup_spec_none_of_all_lt [] (_ ∷ _) _ eq _ = absurd (omega only eq)
+lookup_spec_none_of_all_lt (_ ∷ _) [] _ eq _ = absurd (omega only eq)
+lookup_spec_none_of_all_lt (k ∷ ks) (v ∷ vs) key eq (lt, rest) =
+    let ne : eqb k key ≡ false = grind_qf lt in
+    grind_qf (ne, lookup_spec_none_of_all_lt ks vs key (omega only eq) rest)
+
+pub lookup_spec_insert_same : (ks vs : List ℕ) (pos key val : ℕ)
+    → SortedKeys ks
+    → ((i : ℕ) (k : ℕ) → i < pos → get_elem? ks i ≡ Some k → k < key)
+    → length ks ≡ length vs
+    → lookup_spec (take pos ks ++ [ key ] ++ drop pos ks) (take pos vs ++ [ val ] ++ drop pos vs) key ≡ Some val
+lookup_spec_insert_same ks vs pos key val s hlt eq_l =
+    let take_len : length (take pos ks) ≡ length (take pos vs) =
+      length-take pos ks ∙ ap (λ n. min pos n) eq_l ∙ sym (length-take pos vs) in
+    let alt : AllLt key (take pos ks) = all_lt_take_of_sorted ks pos key s hlt in
+    let none_left : lookup_spec (take pos ks) (take pos vs) key ≡ None =
+      lookup_spec_none_of_all_lt (take pos ks) (take pos vs) key take_len alt in
+    let assoc_k : take pos ks ++ [ key ] ++ drop pos ks ≡ take pos ks ++ ([ key ] ++ drop pos ks) =
+      append_assoc (take pos ks) [ key ] (drop pos ks) in
+    let assoc_v : take pos vs ++ [ val ] ++ drop pos vs ≡ take pos vs ++ ([ val ] ++ drop pos vs) =
+      append_assoc (take pos vs) [ val ] (drop pos vs) in
+    ap₂ (λ a b. lookup_spec a b key) assoc_k assoc_v
+    ∙ lookup_spec-append (take pos ks) (take pos vs) ([ key ] ++ drop pos ks) ([ val ] ++ drop pos vs) key take_len
+    ∙ grind_qf none_left
+
+pub lookup_spec_insert_other : (ks vs : List ℕ) (pos key val target : ℕ)
+    → target ≢ key
+    → length ks ≡ length vs
+    → lookup_spec (take pos ks ++ [ key ] ++ drop pos ks) (take pos vs ++ [ val ] ++ drop pos vs) target
+      ≡ lookup_spec ks vs target
+lookup_spec_insert_other ks vs pos key val target ne eq_l =
+    let take_len : length (take pos ks) ≡ length (take pos vs) =
+      length-take pos ks ∙ ap (λ n. min pos n) eq_l ∙ sym (length-take pos vs) in
+    let assoc_k : take pos ks ++ [ key ] ++ drop pos ks ≡ take pos ks ++ ([ key ] ++ drop pos ks) =
+      append_assoc (take pos ks) [ key ] (drop pos ks) in
+    let assoc_v : take pos vs ++ [ val ] ++ drop pos vs ≡ take pos vs ++ ([ val ] ++ drop pos vs) =
+      append_assoc (take pos vs) [ val ] (drop pos vs) in
+    let ap_ins = ap₂ (λ a b. lookup_spec a b target) assoc_k assoc_v
+      ∙ lookup_spec-append (take pos ks) (take pos vs) ([ key ] ++ drop pos ks) ([ val ] ++ drop pos vs) target take_len in
+    let ap_orig : lookup_spec ks vs target
+                ≡ elim (lookup_spec (take pos ks) (take pos vs) target) [
+                    | Some v ↦ Some v
+                    | None ↦ lookup_spec (drop pos ks) (drop pos vs) target
+                  ] =
+      ap₂ (λ a b. lookup_spec a b target) (sym (take-append-drop pos ks)) (sym (take-append-drop pos vs))
+      ∙ lookup_spec-append (take pos ks) (take pos vs) (drop pos ks) (drop pos vs) target take_len in
+    ap_ins ∙ grind_qf ne ∙ sym ap_orig
+
+-- ---- Range scan lemmas
+
+pub range_spec_keys-append : (xs ys : List ℕ) (lo hi : ℕ)
+    → range_spec_keys (xs ++ ys) lo hi ≡ range_spec_keys xs lo hi ++ range_spec_keys ys lo hi
+range_spec_keys-append [] _ _ _ = refl
+range_spec_keys-append (x ∷ xs) ys lo hi =
+    grind_qf (range_spec_keys-append xs ys lo hi)
+
+pub range_spec_vals-append : (k1 v1 k2 v2 : List ℕ) (lo hi : ℕ)
+    → length k1 ≡ length v1
+    → range_spec_vals (k1 ++ k2) (v1 ++ v2) lo hi
+      ≡ range_spec_vals k1 v1 lo hi ++ range_spec_vals k2 v2 lo hi
+range_spec_vals-append [] [] _ _ _ _ _ = refl
+range_spec_vals-append [] (_ ∷ _) _ _ _ _ eq = absurd (omega only eq)
+range_spec_vals-append (_ ∷ _) [] _ _ _ _ eq = absurd (omega only eq)
+range_spec_vals-append (k ∷ ks) (v ∷ vs) k2 v2 lo hi eq =
+    grind_qf (range_spec_vals-append ks vs k2 v2 lo hi (omega only eq))
+
+pub length-range_spec : (ks vs : List ℕ) (lo hi : ℕ)
+    → length ks ≡ length vs
+    → length (range_spec_keys ks lo hi) ≡ length (range_spec_vals ks vs lo hi)
+length-range_spec [] [] _ _ _ = refl
+length-range_spec [] (_ ∷ _) _ _ eq = absurd (omega only eq)
+length-range_spec (_ ∷ _) [] _ _ eq = absurd (omega only eq)
+length-range_spec (k ∷ ks) (v ∷ vs) lo hi eq =
+    let ih = length-range_spec ks vs lo hi (omega only eq) in
+    grind_qf ih
+
+pub all_gt_range_spec : (ys : List ℕ) (b lo hi : ℕ)
+    → AllGt b ys
+    → AllGt b (range_spec_keys ys lo hi)
+all_gt_range_spec [] _ _ _ _ = tt
+all_gt_range_spec (y ∷ ys) b lo hi (gt, rest) =
+    let ih = all_gt_range_spec ys b lo hi rest in
+    grind_qf (gt, ih)
+
+pub all_gt_of_sorted : (a : ℕ) (ys : List ℕ) → SortedKeys (a ∷ ys) → AllGt a ys
+all_gt_of_sorted _ [] _ = tt
+all_gt_of_sorted a (y ∷ ys) (lt, rest) =
+    let rec_mono : (ws : List ℕ) (p q : ℕ) → p < q → AllGt q ws → AllGt p ws =
+      λ ws. elim ws as (λ us. (p q : ℕ) → p < q → AllGt q us → AllGt p us) [
+        | [] ↦ λ _ _ _ _. tt
+        | w ∷ (ws' → gm) ↦ λ p q pq (qw, gws). (omega only (pq, qw), gm p q pq gws)
+      ] in
+    (lt, rec_mono ys a y lt (all_gt_of_sorted y ys rest))
+
+pub sorted_range_spec : (ks : List ℕ) (lo hi : ℕ)
+    → SortedKeys ks
+    → SortedKeys (range_spec_keys ks lo hi)
+sorted_range_spec [] _ _ _ = tt
+sorted_range_spec (k ∷ ks) lo hi s =
+    let ih = sorted_range_spec ks lo hi (sorted_tail k ks s) in
+    let head_gt : AllGt k ks = all_gt_of_sorted k ks s in
+    let cons_sorted : (r : List ℕ) → AllGt k r → SortedKeys r → SortedKeys (k ∷ r) =
+      λ r. elim r as (λ zs. AllGt k zs → SortedKeys zs → SortedKeys (k ∷ zs)) [
+        | [] ↦ λ _ _. tt
+        | y ∷ _ ↦ λ (gt, _) sr. (gt, sr)
+      ] in
+    elim (leb lo k && leb k hi) as (λ b. SortedKeys (cond b (k ∷ range_spec_keys ks lo hi) (range_spec_keys ks lo hi))) [
+      | true ↦ cons_sorted (range_spec_keys ks lo hi) (all_gt_range_spec ks k lo hi head_gt) ih
+      | false ↦ ih
+    ]
+
+-- ---- Crate goal proofs
+
+pub bsearch_key-search-init {𝓁} : bsearch_key-search-init-goal {𝓁}
+bsearch_key-search-init known =
+    let ks = known.args.keys.now in
+    (omega only, omega only known.len-hi.ensures.value,
+      λ i lt. absurd (omega only lt),
+      λ i ge eq.
+        let none_eq : get_elem? ks i ≡ None = get_elem?-eq-none ks {n = i} (omega only (ge, known.len-hi.ensures.value)) in
+        absurd (grind only (none_eq, eq)))
+
+pub bsearch_key-search-preserved {𝓁} : bsearch_key-search-preserved-goal {𝓁}
+bsearch_key-search-preserved known =
+    let ih = known.search.invariant in
+    let ks = known.args.keys.now in
+    let key = known.args.key in
+    let mid = known.mid.result in
+    let kv = known.element-keys.value in
+    let k_at : get_elem? ks mid ≡ Some kv = known.element-keys.is in
+    elim known.if-k-key-else-k-key.branch [
+      | inl way ↦
+          let lo_gt : (i : ℕ) → i < known.if-k-key-else-k-key.lo → get_elem? ks i ≢ Some key =
+            λ i ilt eq.
+              let sp : (i < mid) ⊎ (i ≡ mid) = omega only (ilt, way.lo-is, way.lo.is) in
+              elim sp [
+                | inl im ↦ absurd (omega only (sorted_get_lt ks i mid key kv known.requires im eq k_at, way.if-k-key-else-k-key.is))
+                | inr ieq ↦
+                    let k_eq : key ≡ kv = grind only (ap (get_elem? ks) ieq ∙ k_at, eq) in
+                    absurd (omega only (k_eq, way.if-k-key-else-k-key.is))
+              ] in
+          (omega only (ih.0, known.mid.is, known.search-test.is, way.lo-is, way.lo.is, way.hi-is),
+            omega only (ih.1, way.hi-is), lo_gt,
+            λ i ge. ih.3 i (omega only (ge, way.hi-is)))
+      | inr way ↦
+          let hi_gt : (i : ℕ) → known.if-k-key-else-k-key.hi ≤ i → get_elem? ks i ≢ Some key =
+            λ i ile eq.
+              let kgt : key < kv = omega only (known.if-k-key.is, way.if-k-key-else-k-key.is) in
+              let sp : (i ≡ mid) ⊎ (mid < i) = omega only (ile, way.hi-is) in
+              elim sp [
+                | inl ieq ↦
+                    let k_eq : key ≡ kv = grind only (ap (get_elem? ks) ieq ∙ k_at, eq) in
+                    absurd (omega only (k_eq, kgt))
+                | inr mlt ↦ absurd (omega only (sorted_get_lt ks mid i kv key known.requires mlt k_at eq, kgt))
+              ] in
+          (omega only (ih.0, known.mid.is, known.search-test.is, way.lo-is, way.hi-is),
+            omega only (ih.1, known.mid.is, known.search-test.is, way.hi-is),
+            λ i lt. ih.2 i (omega only (lt, way.lo-is)), hi_gt)
+    ]
+
+pub lower_bound-lb-init {𝓁} : lower_bound-lb-init-goal {𝓁}
+lower_bound-lb-init known =
+    let ks = known.args.keys.now in
+    (omega only, omega only known.len-hi.ensures.value,
+      λ i _ lt _. absurd (omega only lt),
+      λ i _ ge eq.
+        let none_eq : get_elem? ks i ≡ None = get_elem?-eq-none ks {n = i} (omega only (ge, known.len-hi.ensures.value)) in
+        absurd (grind only (none_eq, eq)))
+
+pub lower_bound-lb-preserved {𝓁} : lower_bound-lb-preserved-goal {𝓁}
+lower_bound-lb-preserved known =
+    let ih = known.lb.invariant in
+    let ks = known.args.keys.now in
+    let key = known.args.key in
+    let mid = known.mid.result in
+    let kv = known.element-keys.value in
+    let k_at : get_elem? ks mid ≡ Some kv = known.element-keys.is in
+    elim known.if-keys-key.branch [
+      | inl way ↦
+          let lt_left : (i k : ℕ) → i < known.if-keys-key.lo → get_elem? ks i ≡ Some k → k < key =
+            λ i k ilt eq.
+              let sp : (i < mid) ⊎ (i ≡ mid) = omega only (ilt, way.lo-is, way.lo.is) in
+              elim sp [
+                | inl im ↦ omega only (sorted_get_lt ks i mid k kv known.requires im eq k_at, way.if-keys-key.is)
+                | inr ieq ↦
+                    let k_eq : k ≡ kv = grind only (ap (get_elem? ks) ieq ∙ k_at, eq) in
+                    omega only (k_eq, way.if-keys-key.is)
+              ] in
+          (omega only (ih.0, known.mid.is, known.lb-test.is, way.lo-is, way.lo.is, way.hi-is),
+            omega only (ih.1, way.hi-is), lt_left,
+            λ i k ge. ih.3 i k (omega only (ge, way.hi-is)))
+      | inr way ↦
+          let ge_right : (i k : ℕ) → known.if-keys-key.hi ≤ i → get_elem? ks i ≡ Some k → key ≤ k =
+            λ i k ile eq.
+              let sp : (i ≡ mid) ⊎ (mid < i) = omega only (ile, way.hi-is) in
+              elim sp [
+                | inl ieq ↦
+                    let k_eq : k ≡ kv = grind only (ap (get_elem? ks) ieq ∙ k_at, eq) in
+                    omega only (k_eq, way.if-keys-key.is)
+                | inr mlt ↦ omega only (sorted_get_lt ks mid i kv k known.requires mlt k_at eq, way.if-keys-key.is)
+              ] in
+          (omega only (ih.0, known.mid.is, known.lb-test.is, way.lo-is, way.hi-is),
+            omega only (ih.1, known.mid.is, known.lb-test.is, way.hi-is),
+            λ i k lt. ih.2 i k (omega only (lt, way.lo-is)), ge_right)
+    ]
+
+pub node_insert-prefix-preserved {𝓁} : node_insert-prefix-preserved-goal {𝓁}
+node_insert-prefix-preserved known =
+    let ih = known.prefix.invariant in
+    let i = known.prefix.i in
+    let k_at : get_elem? known.args.keys.old i ≡ Some known.element-value.value =
+      ap (λ xs. get_elem? xs i) (sym known.deref-2.ensures.value) ∙ known.element-value.is in
+    let v_at : get_elem? known.args.vals.old i ≡ Some known.element-value-2.value =
+      ap (λ xs. get_elem? xs i) (sym known.deref-3.ensures.value) ∙ known.element-value-2.is in
+    (omega only (known.prefix-test.is, known.i.is),
+      known.push.ensures.value ∙ ap (λ xs. xs ++ [ known.element-value.value ]) ih.1
+        ∙ sym (take_next known.args.keys.old i k_at) ∙ ap (λ n. take n known.args.keys.old) (sym known.i.is),
+      known.push-2.ensures.value ∙ ap (λ xs. xs ++ [ known.element-value-2.value ]) ih.2
+        ∙ sym (take_next known.args.vals.old i v_at) ∙ ap (λ n. take n known.args.vals.old) (sym known.i.is))
+
+pub node_insert-suffix-preserved {𝓁} : node_insert-suffix-preserved-goal {𝓁}
+node_insert-suffix-preserved known =
+    let ih = known.suffix.invariant in
+    let pos = known.lower_bound-pos.result in
+    let j = known.suffix.j in
+    let k_at : get_elem? known.args.keys.old j ≡ Some known.element-value.value =
+      ap (λ xs. get_elem? xs j) (sym known.deref-4.ensures.value) ∙ known.element-value.is in
+    let v_at : get_elem? known.args.vals.old j ≡ Some known.element-value-2.value =
+      ap (λ xs. get_elem? xs j) (sym known.deref-5.ensures.value) ∙ known.element-value-2.is in
+    let j_add : pos + (j - pos) ≡ j = omega only ih.0 in
+    let d_k : get_elem? (drop pos known.args.keys.old) (j - pos) ≡ Some known.element-value.value =
+      get_elem?-drop known.args.keys.old pos (j - pos) ∙ ap (get_elem? known.args.keys.old) j_add ∙ k_at in
+    let d_v : get_elem? (drop pos known.args.vals.old) (j - pos) ≡ Some known.element-value-2.value =
+      get_elem?-drop known.args.vals.old pos (j - pos) ∙ ap (get_elem? known.args.vals.old) j_add ∙ v_at in
+    let jsub : known.j.result - pos ≡ j - pos + 1 = omega only (known.j.is, ih.0) in
+    let tk_step : take (known.j.result - pos) (drop pos known.args.keys.old)
+                ≡ take (j - pos) (drop pos known.args.keys.old) ++ [ known.element-value.value ] =
+      ap (λ m. take m (drop pos known.args.keys.old)) jsub
+      ∙ take_next (drop pos known.args.keys.old) (j - pos) d_k in
+    let tv_step : take (known.j.result - pos) (drop pos known.args.vals.old)
+                ≡ take (j - pos) (drop pos known.args.vals.old) ++ [ known.element-value-2.value ] =
+      ap (λ m. take m (drop pos known.args.vals.old)) jsub
+      ∙ take_next (drop pos known.args.vals.old) (j - pos) d_v in
+    (omega only (ih.0, known.j.is),
+      omega only (known.suffix-test.is, known.j.is),
+      known.push-5.ensures.value ∙ ap (λ xs. xs ++ [ known.element-value.value ]) ih.2
+        ∙ append_assoc (take pos known.args.keys.old ++ [ known.args.key ]) (take (j - pos) (drop pos known.args.keys.old)) [ known.element-value.value ]
+        ∙ ap (λ t. take pos known.args.keys.old ++ [ known.args.key ] ++ t) (sym tk_step),
+      known.push-6.ensures.value ∙ ap (λ xs. xs ++ [ known.element-value-2.value ]) ih.3
+        ∙ append_assoc (take pos known.args.vals.old ++ [ known.args.val ]) (take (j - pos) (drop pos known.args.vals.old)) [ known.element-value-2.value ]
+        ∙ ap (λ t. take pos known.args.vals.old ++ [ known.args.val ] ++ t) (sym tv_step))
+
+pub node_split-left-preserved {𝓁} : node_split-left-preserved-goal {𝓁}
+node_split-left-preserved known =
+    let ih = known.left.invariant in
+    let i = known.left.i in
+    (omega only (known.left-test.is, known.i.is),
+      known.push.ensures.value ∙ ap (λ xs. xs ++ [ known.element-keys.value ]) ih.1
+        ∙ sym (take_next known.args.keys.now i known.element-keys.is) ∙ ap (λ n. take n known.args.keys.now) (sym known.i.is),
+      known.push-2.ensures.value ∙ ap (λ xs. xs ++ [ known.element-vals.value ]) ih.2
+        ∙ sym (take_next known.args.vals.now i known.element-vals.is) ∙ ap (λ n. take n known.args.vals.now) (sym known.i.is))
+
+pub node_split-right-preserved {𝓁} : node_split-right-preserved-goal {𝓁}
+node_split-right-preserved known =
+    let ih = known.right.invariant in
+    let m1 = known.mid.result + 1 in
+    let j = known.right.j in
+    let j_add : m1 + (j - m1) ≡ j = omega only ih.0 in
+    let d_k : get_elem? (drop m1 known.args.keys.now) (j - m1) ≡ Some known.element-keys-2.value =
+      get_elem?-drop known.args.keys.now m1 (j - m1) ∙ ap (get_elem? known.args.keys.now) j_add ∙ known.element-keys-2.is in
+    let d_v : get_elem? (drop m1 known.args.vals.now) (j - m1) ≡ Some known.element-vals-2.value =
+      get_elem?-drop known.args.vals.now m1 (j - m1) ∙ ap (get_elem? known.args.vals.now) j_add ∙ known.element-vals-2.is in
+    let jsub : known.j-2.result - m1 ≡ (j - m1) + 1 = omega only (known.j-2.is, ih.0) in
+    (omega only (ih.0, known.j-2.is),
+      omega only (known.right-test.is, known.j-2.is),
+      known.push-3.ensures.value ∙ ap (λ xs. xs ++ [ known.element-keys-2.value ]) ih.2
+        ∙ sym (take_next (drop m1 known.args.keys.now) (j - m1) d_k)
+        ∙ ap (λ m. take m (drop m1 known.args.keys.now)) (sym jsub),
+      known.push-4.ensures.value ∙ ap (λ xs. xs ++ [ known.element-vals-2.value ]) ih.3
+        ∙ sym (take_next (drop m1 known.args.vals.now) (j - m1) d_v)
+        ∙ ap (λ m. take m (drop m1 known.args.vals.now)) (sym jsub))
+
+pub node_split-returns-clause-split {𝓁} : node_split-returns-clause-split-goal {𝓁}
+node_split-returns-clause-split known sr eq_some =
+    let sr_eq : sr ≡ (known.left.left_keys, known.left.left_vals, known.element-keys.value, known.element-vals.value, known.right.right_keys, known.right.right_vals) =
+      sym (grind only eq_some) in
+    let ks = known.args.keys.now in
+    let vs = known.args.vals.now in
+    let mid = known.mid.result in
+    let n = known.len-n.result in
+    let li_eq : known.left.i ≡ mid = omega only (known.left-test.is, known.left.invariant.0) in
+    let rj_eq : known.right.j ≡ n = omega only (known.right-test.is, known.right.invariant.1) in
+    let lk_eq : known.left.left_keys ≡ take mid ks =
+      known.left.invariant.1 ∙ ap (λ i. take i ks) li_eq in
+    let lv_eq : known.left.left_vals ≡ take mid vs =
+      known.left.invariant.2 ∙ ap (λ i. take i vs) li_eq in
+    let rk_eq : known.right.right_keys ≡ drop (mid + 1) ks =
+      known.right.invariant.2
+      ∙ ap (λ j. take (j - (mid + 1)) (drop (mid + 1) ks)) rj_eq
+      ∙ take_of_length-le (drop (mid + 1) ks) (omega only (length-drop (mid + 1) ks, known.len-n.ensures.value, rj_eq)) in
+    let rv_eq : known.right.right_vals ≡ drop (mid + 1) vs =
+      known.right.invariant.3
+      ∙ ap (λ j. take (j - (mid + 1)) (drop (mid + 1) vs)) rj_eq
+      ∙ take_of_length-le (drop (mid + 1) vs) (omega only (length-drop (mid + 1) vs, known.len-n.ensures.value, known.requires.1, rj_eq)) in
+    let rejoin_k : take mid ks ++ [ known.element-keys.value ] ++ drop (mid + 1) ks ≡ ks =
+      append_assoc (take mid ks) [ known.element-keys.value ] (drop (mid + 1) ks)
+      ∙ ap₂ (λ a b. a ++ b) refl (sym (drop_next ks mid known.element-keys.is))
+      ∙ take-append-drop mid ks in
+    let rejoin_v : take mid vs ++ [ known.element-vals.value ] ++ drop (mid + 1) vs ≡ vs =
+      append_assoc (take mid vs) [ known.element-vals.value ] (drop (mid + 1) vs)
+      ∙ ap₂ (λ a b. a ++ b) refl (sym (drop_next vs mid known.element-vals.is))
+      ∙ take-append-drop mid vs in
+    let l_lk : length known.left.left_keys ≡ mid =
+      ap length lk_eq ∙ length-take_of_le mid ks (omega only (known.mid.is, known.len-n.ensures.value)) in
+    let l_lv : length known.left.left_vals ≡ mid =
+      ap length lv_eq ∙ length-take_of_le mid vs (omega only (known.mid.is, known.len-n.ensures.value, known.requires.1)) in
+    let l_rk : length known.right.right_keys ≡ length known.right.right_vals =
+      ap length rk_eq ∙ length-drop (mid + 1) ks ∙ ap (λ x. x - (mid + 1)) known.requires.1
+      ∙ sym (length-drop (mid + 1) vs) ∙ sym (ap length rv_eq) in
+    let s_lk : SortedKeys known.left.left_keys = subst SortedKeys (sym lk_eq) (sorted_take mid ks known.requires.0) in
+    let s_rk : SortedKeys known.right.right_keys = subst SortedKeys (sym rk_eq) (sorted_drop (mid + 1) ks known.requires.0) in
+    let l_mid : length known.left.left_keys ≡ length ks / 2 =
+      l_lk ∙ known.mid.is ∙ ap (λ x. x / 2) known.len-n.ensures.value in
+    let rk_full : known.left.left_keys ++ [ known.element-keys.value ] ++ known.right.right_keys ≡ ks =
+      ap₂ (λ a b. a ++ [ known.element-keys.value ] ++ b) lk_eq rk_eq ∙ rejoin_k in
+    let rv_full : known.left.left_vals ++ [ known.element-vals.value ] ++ known.right.right_vals ≡ vs =
+      ap₂ (λ a b. a ++ [ known.element-vals.value ] ++ b) lv_eq rv_eq ∙ rejoin_v in
+    let lk_lookup : (k : ℕ) → lookup_split known.left.left_keys known.left.left_vals known.element-keys.value known.element-vals.value known.right.right_keys known.right.right_vals k ≡ lookup_spec ks vs k =
+      λ k. lookup_split-eq known.left.left_keys known.left.left_vals known.right.right_keys known.right.right_vals known.element-keys.value known.element-vals.value k (l_lk ∙ sym l_lv)
+        ∙ ap₂ (λ a b. lookup_spec a b k) rk_full rv_full in
+    subst (λ s. SortedKeys s.0 × SortedKeys s.4 × (length s.0 ≡ length s.1) × (length s.4 ≡ length s.5)
+      × (length s.0 ≡ length ks / 2) × (s.0 ++ [ s.2 ] ++ s.4 ≡ ks) × (s.1 ++ [ s.3 ] ++ s.5 ≡ vs)
+      × ((k : ℕ) → lookup_split s.0 s.1 s.2 s.3 s.4 s.5 k ≡ lookup_spec ks vs k))
+      (sym sr_eq)
+      (s_lk, s_rk, l_lk ∙ sym l_lv, l_rk, l_mid, rk_full, rv_full, lk_lookup)
+
+pub node_range_scan-scan-preserved {𝓁} : node_range_scan-scan-preserved-goal {𝓁}
+node_range_scan-scan-preserved known =
+    let ih = known.scan.invariant in
+    let ks = known.args.keys.now in
+    let vs = known.args.vals.now in
+    let i = known.scan.i in
+    let k_step : take known.i.result ks ≡ take i ks ++ [ known.element-keys.value ] =
+      ap (λ n. take n ks) known.i.is ∙ take_next ks i known.element-keys.is in
+    let tk_len : length (take i ks) ≡ length (take i vs) =
+      length-take i ks ∙ ap (λ n. min i n) known.requires.1 ∙ sym (length-take i vs) in
+    let rk_step : range_spec_keys (take known.i.result ks) known.args.lo known.args.hi
+                ≡ range_spec_keys (take i ks) known.args.lo known.args.hi
+                  ++ cond (leb known.args.lo known.element-keys.value && leb known.element-keys.value known.args.hi)
+                       [ known.element-keys.value ] [] =
+      ap (λ xs. range_spec_keys xs known.args.lo known.args.hi) k_step
+      ∙ range_spec_keys-append (take i ks) [ known.element-keys.value ] known.args.lo known.args.hi in
+    elim known.after-if-k-lo.branch [
+      | inl way ↦
+          let v_step : take known.i.result vs ≡ take i vs ++ [ way.element-vals.value ] =
+            ap (λ n. take n vs) known.i.is ∙ take_next vs i way.element-vals.is in
+          let rv_step : range_spec_vals (take known.i.result ks) (take known.i.result vs) known.args.lo known.args.hi
+                      ≡ range_spec_vals (take i ks) (take i vs) known.args.lo known.args.hi
+                        ++ cond (leb known.args.lo known.element-keys.value && leb known.element-keys.value known.args.hi)
+                             [ way.element-vals.value ] [] =
+            ap₂ (λ a b. range_spec_vals a b known.args.lo known.args.hi) k_step v_step
+            ∙ range_spec_vals-append (take i ks) (take i vs) [ known.element-keys.value ] [ way.element-vals.value ] known.args.lo known.args.hi tk_len in
+          (omega only (known.scan-test.is, known.i.is), ih.1,
+            grind_qf (way.out_keys-is, way.push.ensures.value, ih.2, rk_step, way.if-k-lo.is, way.if-k-hi.is),
+            grind_qf (way.out_vals-is, way.push-then-k-hi.ensures.value, ih.3, rv_step, way.if-k-lo.is, way.if-k-hi.is))
+      | inr way ↦
+          let cond_false : (leb known.args.lo known.element-keys.value && leb known.element-keys.value known.args.hi) ≡ false =
+            elim way.not-then-k-lo.branch [
+              | inl w ↦ grind_qf w.if-k-lo.is
+              | inr w ↦ grind_qf w.if-k-hi.is
+            ] in
+          let k_lt : i < length vs = omega only (known.scan-test.is, ih.1, known.requires.1) in
+          let v_ex = has_some vs i k_lt in
+          let v_step : take known.i.result vs ≡ take i vs ++ [ v_ex.0 ] =
+            ap (λ n. take n vs) known.i.is ∙ take_next vs i v_ex.1 in
+          let rv_step : range_spec_vals (take known.i.result ks) (take known.i.result vs) known.args.lo known.args.hi
+                      ≡ range_spec_vals (take i ks) (take i vs) known.args.lo known.args.hi
+                        ++ cond (leb known.args.lo known.element-keys.value && leb known.element-keys.value known.args.hi)
+                             [ v_ex.0 ] [] =
+            ap₂ (λ a b. range_spec_vals a b known.args.lo known.args.hi) k_step v_step
+            ∙ range_spec_vals-append (take i ks) (take i vs) [ known.element-keys.value ] [ v_ex.0 ] known.args.lo known.args.hi tk_len in
+          (omega only (known.scan-test.is, known.i.is), ih.1,
+            grind (way.out_keys-is, ih.2, rk_step, cond_false, append-nil),
+            grind (way.out_vals-is, ih.3, rv_step, cond_false, append-nil))
+    ]
+
+pub node_range_scan-returns-clause-keys_match {𝓁} : node_range_scan-returns-clause-keys_match-goal {𝓁}
+node_range_scan-returns-clause-keys_match known =
+    let ih = known.scan.invariant in
+    let i_eq : known.scan.i ≡ length known.args.keys.now = omega only (known.scan-test.is, ih.0, ih.1) in
+    ih.2 ∙ ap (λ n. range_spec_keys (take n known.args.keys.now) known.args.lo known.args.hi) i_eq
+    ∙ ap (λ xs. range_spec_keys xs known.args.lo known.args.hi) (take-length known.args.keys.now)
+
+pub node_range_scan-returns-clause-vals_match {𝓁} : node_range_scan-returns-clause-vals_match-goal {𝓁}
+node_range_scan-returns-clause-vals_match known =
+    let ih = known.scan.invariant in
+    let i_eq : known.scan.i ≡ length known.args.keys.now = omega only (known.scan-test.is, ih.0, ih.1) in
+    ih.3 ∙ ap₂ (λ a b. range_spec_vals (take a known.args.keys.now) (take b known.args.vals.now) known.args.lo known.args.hi)
+      i_eq (i_eq ∙ known.requires.1)
+    ∙ ap₂ (λ a b. range_spec_vals a b known.args.lo known.args.hi) (take-length known.args.keys.now) (take-length known.args.vals.now)
+
+pub node_range_scan-returns-clause-same_len {𝓁} : node_range_scan-returns-clause-same_len-goal {𝓁}
+node_range_scan-returns-clause-same_len known =
+    let ih = known.scan.invariant in
+    let tk_len : length (take known.scan.i known.args.keys.now) ≡ length (take known.scan.i known.args.vals.now) =
+      length-take known.scan.i known.args.keys.now ∙ ap (λ n. min known.scan.i n) known.requires.1 ∙ sym (length-take known.scan.i known.args.vals.now) in
+    ap length ih.2 ∙ length-range_spec (take known.scan.i known.args.keys.now) (take known.scan.i known.args.vals.now) known.args.lo known.args.hi tk_len
+    ∙ sym (ap length ih.3)
+
+pub node_range_scan-returns-clause-sorted {𝓁} : node_range_scan-returns-clause-sorted-goal {𝓁}
+node_range_scan-returns-clause-sorted known =
+    let ih = known.scan.invariant in
+    subst SortedKeys (sym ih.2) (sorted_range_spec (take known.scan.i known.args.keys.now) known.args.lo known.args.hi (sorted_take known.scan.i known.args.keys.now known.requires.0))
+
+pub node_insert-returns-then-deref-key-clause-lookup_hit {𝓁} : node_insert-returns-then-deref-key-clause-lookup_hit-goal {𝓁}
+node_insert-returns-then-deref-key-clause-lookup_hit known =
+    let k_at : get_elem? known.args.keys.old known.lower_bound-pos.result ≡ Some known.args.key =
+      ap (λ xs. get_elem? xs known.lower_bound-pos.result) (sym known.deref.ensures.value)
+      ∙ known.element-value.is ∙ ap Some known.if-deref-key.is in
+    ap₂ (λ a b. lookup_spec a b known.args.key) known.end-keys
+      (sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ xs. set xs known.lower_bound-pos.result known.args.val) known.deref_mut.ensures.before)
+    ∙ lookup_spec_set_same known.args.keys.old known.args.vals.old known.lower_bound-pos.result
+        known.args.key known.args.val known.requires.0 k_at known.requires.1
+
+pub node_insert-returns-then-deref-key-clause-lookup_other {𝓁} : node_insert-returns-then-deref-key-clause-lookup_other-goal {𝓁}
+node_insert-returns-then-deref-key-clause-lookup_other known k ne =
+    let k_at : get_elem? known.args.keys.old known.lower_bound-pos.result ≡ Some known.args.key =
+      ap (λ xs. get_elem? xs known.lower_bound-pos.result) (sym known.deref.ensures.value)
+      ∙ known.element-value.is ∙ ap Some known.if-deref-key.is in
+    ap₂ (λ a b. lookup_spec a b k) known.end-keys
+      (sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ xs. set xs known.lower_bound-pos.result known.args.val) known.deref_mut.ensures.before)
+    ∙ lookup_spec_set_other known.args.keys.old known.args.vals.old known.lower_bound-pos.result
+        known.args.key known.args.val k k_at ne known.requires.1
+
+pub node_insert-returns-clause-sorted {𝓁} : node_insert-returns-clause-sorted-goal {𝓁}
+node_insert-returns-clause-sorted known =
+    let ih = known.suffix.invariant in
+    let ks = known.args.keys.old in
+    let pos = known.lower_bound-pos.result in
+    let j_eq : known.suffix.j ≡ length ks = omega only (known.suffix-test.is, ih.1, known.len-n.ensures.value) in
+    let k_new : known.args.keys.new ≡ take pos ks ++ [ known.args.key ] ++ drop pos ks =
+      known.end-keys ∙ ih.2
+      ∙ ap (λ j. take pos ks ++ [ known.args.key ] ++ take (j - pos) (drop pos ks)) j_eq
+      ∙ ap (λ t. take pos ks ++ [ known.args.key ] ++ t)
+          (take_of_length-le (drop pos ks) (omega only (length-drop pos ks, j_eq, ih.0))) in
+    let hlt : (i k : ℕ) → i < pos → get_elem? ks i ≡ Some k → k < known.args.key =
+      λ i k lt eq. known.lower_bound-pos.ensures.left_lt i k lt (ap (λ xs. get_elem? xs i) known.as_slice.ensures.value ∙ eq) in
+    let hgt : (i k : ℕ) → pos ≤ i → get_elem? ks i ≡ Some k → known.args.key < k =
+      λ i k le eq.
+        let ge = known.lower_bound-pos.ensures.right_ge i k le (ap (λ xs. get_elem? xs i) known.as_slice.ensures.value ∙ eq) in
+        let sp : (i ≡ pos) ⊎ (pos < i) = omega only le in
+        elim sp [
+          | inl ieq ↦
+              let p_lt : pos < length ks = omega only (ieq, at_bound ks i eq) in
+              let p_ex = has_some ks pos p_lt in
+              let pk_eq : p_ex.0 ≡ k = grind only (ap (get_elem? ks) ieq ∙ p_ex.1, eq) in
+              let k_ne : k ≢ known.args.key =
+                elim known.not-then-pos-n.branch [
+                  | inl w ↦ absurd (omega only (w.if-pos-n.is, p_lt, known.len-n.ensures.value))
+                  | inr w ↦
+                      λ keq.
+                        let el_eq : w.element-value.value ≡ p_ex.0 =
+                          grind only (ap (λ xs. get_elem? xs pos) (sym w.deref.ensures.value) ∙ w.element-value.is, p_ex.1) in
+                        w.if-deref-key.is (el_eq ∙ pk_eq ∙ keq)
+                ] in
+              omega only (ge, k_ne)
+          | inr plt ↦
+              let p_lt : pos < length ks = omega only (plt, at_bound ks i eq) in
+              let p_ex = has_some ks pos p_lt in
+              let p_ge = known.lower_bound-pos.ensures.right_ge pos p_ex.0 (omega only) (ap (λ xs. get_elem? xs pos) known.as_slice.ensures.value ∙ p_ex.1) in
+              omega only (p_ge, sorted_get_lt ks pos i p_ex.0 k known.requires.0 plt p_ex.1 eq)
+        ] in
+    subst SortedKeys (sym k_new) (sorted_insert_pos ks pos known.args.key known.requires.0 hlt hgt)
+
+pub node_insert-returns-clause-lookup_hit {𝓁} : node_insert-returns-clause-lookup_hit-goal {𝓁}
+node_insert-returns-clause-lookup_hit known =
+    let ih = known.suffix.invariant in
+    let ks = known.args.keys.old in
+    let vs = known.args.vals.old in
+    let pos = known.lower_bound-pos.result in
+    let j_eq : known.suffix.j ≡ length ks = omega only (known.suffix-test.is, ih.1, known.len-n.ensures.value) in
+    let k_new : known.args.keys.new ≡ take pos ks ++ [ known.args.key ] ++ drop pos ks =
+      known.end-keys ∙ ih.2
+      ∙ ap (λ j. take pos ks ++ [ known.args.key ] ++ take (j - pos) (drop pos ks)) j_eq
+      ∙ ap (λ t. take pos ks ++ [ known.args.key ] ++ t)
+          (take_of_length-le (drop pos ks) (omega only (length-drop pos ks, j_eq, ih.0))) in
+    let v_new : known.args.vals.new ≡ take pos vs ++ [ known.args.val ] ++ drop pos vs =
+      known.end-vals ∙ ih.3
+      ∙ ap (λ j. take pos vs ++ [ known.args.val ] ++ take (j - pos) (drop pos vs)) j_eq
+      ∙ ap (λ t. take pos vs ++ [ known.args.val ] ++ t)
+          (take_of_length-le (drop pos vs) (omega only (length-drop pos vs, known.requires.1, j_eq, ih.0))) in
+    let hlt : (i k : ℕ) → i < pos → get_elem? ks i ≡ Some k → k < known.args.key =
+      λ i k lt eq. known.lower_bound-pos.ensures.left_lt i k lt (ap (λ xs. get_elem? xs i) known.as_slice.ensures.value ∙ eq) in
+    ap₂ (λ a b. lookup_spec a b known.args.key) k_new v_new
+    ∙ lookup_spec_insert_same ks vs pos known.args.key known.args.val known.requires.0 hlt known.requires.1
+
+pub node_insert-returns-clause-lookup_other {𝓁} : node_insert-returns-clause-lookup_other-goal {𝓁}
+node_insert-returns-clause-lookup_other known k ne =
+    let ih = known.suffix.invariant in
+    let ks = known.args.keys.old in
+    let vs = known.args.vals.old in
+    let pos = known.lower_bound-pos.result in
+    let j_eq : known.suffix.j ≡ length ks = omega only (known.suffix-test.is, ih.1, known.len-n.ensures.value) in
+    let k_new : known.args.keys.new ≡ take pos ks ++ [ known.args.key ] ++ drop pos ks =
+      known.end-keys ∙ ih.2
+      ∙ ap (λ j. take pos ks ++ [ known.args.key ] ++ take (j - pos) (drop pos ks)) j_eq
+      ∙ ap (λ t. take pos ks ++ [ known.args.key ] ++ t)
+          (take_of_length-le (drop pos ks) (omega only (length-drop pos ks, j_eq, ih.0))) in
+    let v_new : known.args.vals.new ≡ take pos vs ++ [ known.args.val ] ++ drop pos vs =
+      known.end-vals ∙ ih.3
+      ∙ ap (λ j. take pos vs ++ [ known.args.val ] ++ take (j - pos) (drop pos vs)) j_eq
+      ∙ ap (λ t. take pos vs ++ [ known.args.val ] ++ t)
+          (take_of_length-le (drop pos vs) (omega only (length-drop pos vs, known.requires.1, j_eq, ih.0))) in
+    ap₂ (λ a b. lookup_spec a b k) k_new v_new
+    ∙ lookup_spec_insert_other ks vs pos known.args.key known.args.val k ne known.requires.1
+
+pub split_preserves_lookup : (lk lv rk rv : List ℕ) (pk pv target : ℕ)
+    → length lk ≡ length lv
+    → lookup_split lk lv pk pv rk rv target
+      ≡ lookup_spec (lk ++ [ pk ] ++ rk) (lv ++ [ pv ] ++ rv) target
+split_preserves_lookup = lookup_split-eq
+
+pub sorted_insert_preserves : (xs : List ℕ) (pos key : ℕ)
+    → SortedKeys xs
+    → ((i : ℕ) (k : ℕ) → i < pos → get_elem? xs i ≡ Some k → k < key)
+    → ((i : ℕ) (k : ℕ) → pos ≤ i → get_elem? xs i ≡ Some k → key < k)
+    → SortedKeys (take pos xs ++ [ key ] ++ drop pos xs)
+sorted_insert_preserves = sorted_insert_pos

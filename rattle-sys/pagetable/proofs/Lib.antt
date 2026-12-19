@@ -1,0 +1,147 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rattle_pagetable.crate.needs use
+    pt_map-mp-preserved-goal, pt_map-returns-clause-exact-goal,
+    pt_translate-returns-goal, pt_translate-returns-then-vpn-vpn-goal,
+    pt_translate-tr-preserved-goal,
+    pt_unmap-returns-clause-exact-goal, pt_unmap-un-preserved-goal
+from Rattle.rattle_pagetable.specs use
+    AllWx, NoDupVpns, PteSpec, contains_vpn, map_spec, set_pte_spec,
+    translate_spec, unmap_spec, wx_ok_bool
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?
+from std.List use List, [], append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named W^X Page Table Security Theorems
+
+translate_after_set_pte : (pt : List PteSpec) (vpn ppn perms : ℕ)
+    → translate_spec (set_pte_spec pt vpn ppn perms) vpn ≡ Some ppn
+translate_after_set_pte [] _ _ _ = grind_qf
+translate_after_set_pte (e ∷ rest) vpn ppn perms =
+    grind_qf (translate_after_set_pte rest vpn ppn perms)
+
+pub translate_after_map : (pt : List PteSpec) (vpn ppn perms : ℕ)
+    → wx_ok_bool perms ≡ true
+    → translate_spec (map_spec pt vpn ppn perms) vpn ≡ Some ppn
+translate_after_map pt vpn ppn perms wx =
+    grind_qf (wx, translate_after_set_pte pt vpn ppn perms)
+
+pub unmap_clears_translation : (pt : List PteSpec) (vpn : ℕ)
+    → NoDupVpns pt
+    → translate_spec (unmap_spec vpn pt) vpn ≡ None
+unmap_clears_translation [] _ _ = refl
+unmap_clears_translation (e ∷ rest) vpn (he, nd) =
+    let miss_none : (xs : List PteSpec) → contains_vpn vpn xs ≡ false → translate_spec xs vpn ≡ None =
+      λ xs. elim xs as (λ ys. contains_vpn vpn ys ≡ false → translate_spec ys vpn ≡ None) [
+        | [] ↦ λ _. refl
+        | (a ∷ (rs → go)) ↦ λ h. grind_qf (h, go (grind_qf h))
+      ] in
+    elim (eqb e.0 vpn) as (λ f.
+        eqb e.0 vpn ≡ f →
+        translate_spec (cond f rest (e ∷ unmap_spec vpn rest)) vpn ≡ None) [
+      | true ↦ λ eq. miss_none rest (subst (λ x. contains_vpn x rest ≡ false) (grind_qf eq) he)
+      | false ↦ λ ne. grind_qf (ne, unmap_clears_translation rest vpn nd)
+    ] refl
+
+all_wx_set_pte : (pt : List PteSpec) (vpn ppn perms : ℕ)
+    → AllWx pt
+    → wx_ok_bool perms ≡ true
+    → AllWx (set_pte_spec pt vpn ppn perms)
+all_wx_set_pte [] _ _ _ _ wx = (wx, tt)
+all_wx_set_pte (e ∷ rest) vpn ppn perms (he, hr) wx =
+    elim (eqb e.0 vpn) as (λ f. AllWx (cond f ((vpn, (ppn, perms)) ∷ rest) (e ∷ set_pte_spec rest vpn ppn perms))) [
+      | true ↦ (wx, hr)
+      | false ↦ (he, all_wx_set_pte rest vpn ppn perms hr wx)
+    ]
+
+pub wx_xor_enforced_map : (pt : List PteSpec) (vpn ppn perms : ℕ)
+    → AllWx pt
+    → AllWx (map_spec pt vpn ppn perms)
+wx_xor_enforced_map pt vpn ppn perms all =
+    elim (wx_ok_bool perms) as (λ f. wx_ok_bool perms ≡ f → AllWx (cond f (set_pte_spec pt vpn ppn perms) pt)) [
+      | true ↦ λ wx. all_wx_set_pte pt vpn ppn perms all wx
+      | false ↦ λ _. all
+    ] refl
+
+pub wx_xor_enforced_unmap : (pt : List PteSpec) (vpn : ℕ)
+    → AllWx pt
+    → AllWx (unmap_spec vpn pt)
+wx_xor_enforced_unmap [] _ _ = tt
+wx_xor_enforced_unmap (e ∷ rest) vpn (he, hr) =
+    elim (eqb e.0 vpn) as (λ f. AllWx (cond f rest (e ∷ unmap_spec vpn rest))) [
+      | true ↦ hr
+      | false ↦ (he, wx_xor_enforced_unmap rest vpn hr)
+    ]
+
+-- ---- Crate goal proofs
+
+pub pt_translate-tr-preserved {𝓁} : pt_translate-tr-preserved-goal {𝓁}
+pt_translate-tr-preserved known =
+    let ih = known.tr.invariant in
+    let xs = known.args.pt.now in
+    let i = known.tr.i in
+    let d_step : drop i xs ≡ known.element-pt.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-pt.is in
+    (omega only (known.tr-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.if-vpn-vpn.is))
+
+pub pt_translate-returns-then-vpn-vpn {𝓁} : pt_translate-returns-then-vpn-vpn-goal {𝓁}
+pt_translate-returns-then-vpn-vpn known =
+    let ih = known.tr.invariant in
+    let xs = known.args.pt.now in
+    let i = known.tr.i in
+    let d_step : drop i xs ≡ known.element-pt.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-pt.is in
+    sym (sym ih.2 ∙ ap (λ ys. translate_spec ys known.args.vpn) d_step ∙ grind_qf (known.fields_of-e.is, known.if-vpn-vpn.is))
+
+pub pt_translate-returns {𝓁} : pt_translate-returns-goal {𝓁}
+pt_translate-returns known =
+    let ih = known.tr.invariant in
+    let xs = known.args.pt.now in
+    let i_eq : known.tr.i ≡ length xs = omega only (known.tr-test.is, ih.0, ih.1) in
+    let d_nil : drop known.tr.i xs ≡ [] = drop_of_length-le xs {i = known.tr.i} (omega only i_eq) in
+    sym (sym ih.2 ∙ ap (λ ys. translate_spec ys known.args.vpn) d_nil)
+
+pub pt_map-mp-preserved {𝓁} : pt_map-mp-preserved-goal {𝓁}
+pt_map-mp-preserved known =
+    let ih = known.mp.invariant in
+    let xs = known.args.pt.old in
+    let i = known.mp.i in
+    let elem = known.element-value.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref-e.ensures.value known.element-value.is) in
+    (omega only (known.mp-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.after-if-not-replaced, append_assoc, append-nil))
+
+pub pt_map-returns-clause-exact {𝓁} : pt_map-returns-clause-exact-goal {𝓁}
+pt_map-returns-clause-exact known =
+    let ih = known.mp.invariant in
+    let xs = known.args.pt.old in
+    let i_eq : known.mp.i ≡ length xs = omega only (known.mp-test.is, ih.0, ih.1) in
+    let d_nil : drop known.mp.i xs ≡ [] = drop_of_length-le xs {i = known.mp.i} (omega only i_eq) in
+    grind (known.end-pt, ih.2, d_nil, known.if-not-is_wx_ok.is, known.is_wx_ok.ensures.value, known.if-not-replaced-2, append-nil)
+
+pub pt_unmap-un-preserved {𝓁} : pt_unmap-un-preserved-goal {𝓁}
+pt_unmap-un-preserved known =
+    let ih = known.un.invariant in
+    let xs = known.args.pt.old in
+    let i = known.un.i in
+    let elem = known.element-value.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref-e.ensures.value known.element-value.is) in
+    (omega only (known.un-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.after-if-not-removed, append_assoc, append-nil))
+
+pub pt_unmap-returns-clause-exact {𝓁} : pt_unmap-returns-clause-exact-goal {𝓁}
+pt_unmap-returns-clause-exact known =
+    let ih = known.un.invariant in
+    let xs = known.args.pt.old in
+    let i_eq : known.un.i ≡ length xs = omega only (known.un-test.is, ih.0, ih.1) in
+    let d_nil : drop known.un.i xs ≡ [] = drop_of_length-le xs {i = known.un.i} (omega only i_eq) in
+    grind (known.end-pt, ih.2, d_nil, append-nil)

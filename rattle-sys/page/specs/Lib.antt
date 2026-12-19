@@ -1,0 +1,127 @@
+-- Specifications for a verified 4 KiB slotted page with CRC32C checksum.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+pub from Rattle.rattle_sys.specs use crc32c_bytes, le32, of_le32
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, length, ltb, take, ◌&&◌
+from std.List use List, [], ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub PAGE_SIZE : ℕ
+PAGE_SIZE = 4096
+
+abbrev pub HEADER_SIZE : ℕ
+HEADER_SIZE = 16
+
+abbrev pub SLOT_SIZE : ℕ
+SLOT_SIZE = 8
+
+abbrev pub PAGE_MAGIC : ℕ
+PAGE_MAGIC = 0x52504147
+
+abbrev pub slot_pos : ℕ → ℕ
+slot_pos i = 16 + 8 * i
+
+abbrev pub read_u32_spec : List ℕ → ℕ → ℕ
+read_u32_spec page off = of_le32 (take 4 (drop off page))
+
+abbrev pub write_u32_spec : List ℕ → ℕ → ℕ → List ℕ
+write_u32_spec page off val = take off page ++ le32 val ++ drop (off + 4) page
+
+abbrev pub write_bytes_spec : List ℕ → ℕ → List ℕ → List ℕ
+write_bytes_spec page off bs = take off page ++ bs ++ drop (off + length bs) page
+
+abbrev pub magic_of : List ℕ → ℕ
+magic_of page = read_u32_spec page 0
+
+abbrev pub checksum_of : List ℕ → ℕ
+checksum_of page = read_u32_spec page 4
+
+abbrev pub slot_count_of : List ℕ → ℕ
+slot_count_of page = read_u32_spec page 8
+
+abbrev pub free_end_of : List ℕ → ℕ
+free_end_of page = read_u32_spec page 12
+
+abbrev pub slot_off_of : List ℕ → ℕ → ℕ
+slot_off_of page i = read_u32_spec page (16 + 8 * i)
+
+abbrev pub slot_len_of : List ℕ → ℕ → ℕ
+slot_len_of page i = read_u32_spec page (16 + 8 * i + 4)
+
+abbrev pub with_checksum : List ℕ → List ℕ
+with_checksum page = write_u32_spec page 4 (crc32c_bytes (drop 8 page))
+
+abbrev pub verify_checksum_spec : List ℕ → Bool
+verify_checksum_spec page =
+    eqb (magic_of page) 0x52504147 && eqb (checksum_of page) (crc32c_bytes (drop 8 page))
+
+abbrev pub page_get_spec : List ℕ → ℕ → Option (List ℕ)
+page_get_spec page i =
+    cond (ltb i (slot_count_of page))
+      (let off = slot_off_of page i in
+       cond (eqb off 0) None (Some (take (slot_len_of page i) (drop off page))))
+      None
+
+abbrev pub slot_live_len : List ℕ → ℕ → ℕ
+slot_live_len page i = cond (eqb (slot_off_of page i) 0) 0 (slot_len_of page i)
+
+abbrev pub sum_live_lens : List ℕ → ℕ → ℕ
+sum_live_lens _ zero = 0
+sum_live_lens page (suc k) = sum_live_lens page k + slot_live_len page k
+
+abbrev pub SlotValid : List ℕ → ℕ → ℕ → Type 0
+SlotValid page free_end i =
+    ((slot_off_of page i ≡ 0) × (slot_len_of page i ≡ 0))
+    ⊎ ((free_end ≤ slot_off_of page i) × (slot_off_of page i + slot_len_of page i ≤ 4096))
+
+abbrev pub AllSlotsValid : List ℕ → ℕ → ℕ → Type 0
+AllSlotsValid _ _ zero = Unit {0}
+AllSlotsValid page free_end (suc k) = SlotValid page free_end k × AllSlotsValid page free_end k
+
+abbrev pub PageBoundsValid : List ℕ → Type 0
+PageBoundsValid page =
+    (length page ≡ 4096)
+    × (magic_of page ≡ 0x52504147)
+    × (16 + 8 * slot_count_of page ≤ free_end_of page)
+    × (free_end_of page ≤ 4096)
+    × (sum_live_lens page (slot_count_of page) ≤ 4096 - free_end_of page)
+    × AllSlotsValid page (free_end_of page) (slot_count_of page)
+
+abbrev pub init_page_spec : List ℕ → List ℕ
+init_page_spec page =
+    with_checksum (write_u32_spec (write_u32_spec (write_u32_spec page 0 0x52504147) 8 0) 12 4096)
+
+abbrev pub insert_page_spec : List ℕ → List ℕ → List ℕ
+insert_page_spec page payload =
+    let count = slot_count_of page in
+    let free_end = free_end_of page in
+    let plen = length payload in
+    let new_free_end = free_end - plen in
+    let dir_end = 16 + 8 * count in
+    let p1 = write_bytes_spec page new_free_end payload in
+    let p2 = write_u32_spec p1 dir_end new_free_end in
+    let p3 = write_u32_spec p2 (dir_end + 4) plen in
+    let p4 = write_u32_spec p3 8 (count + 1) in
+    let p5 = write_u32_spec p4 12 new_free_end in
+    with_checksum p5
+
+abbrev pub delete_page_spec : List ℕ → ℕ → List ℕ
+delete_page_spec page slot =
+    let pos = 16 + 8 * slot in
+    let p1 = write_u32_spec page pos 0 in
+    let p2 = write_u32_spec p1 (pos + 4) 0 in
+    with_checksum p2
+
+abbrev pub compact_step_spec : List ℕ → List ℕ → ℕ → ℕ → (List ℕ × ℕ)
+compact_step_spec src dst i cur_free =
+    let off = slot_off_of src i in
+    let len = slot_len_of src i in
+    cond (eqb off 0)
+      (write_u32_spec (write_u32_spec dst (16 + 8 * i) 0) (16 + 8 * i + 4) 0, cur_free)
+      (let next_free = cur_free - len in
+       let payload = take len (drop off src) in
+       let d1 = write_bytes_spec dst next_free payload in
+       let d2 = write_u32_spec d1 (16 + 8 * i) next_free in
+       let d3 = write_u32_spec d2 (16 + 8 * i + 4) len in
+       (d3, next_free))

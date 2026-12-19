@@ -1,0 +1,117 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.rattle_ringbuf.specs use
+    BoundsValid, RB_CAP, RbState, rb_pop_spec, rb_push_spec, to_queue
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, set
+from std.List use List, [], append-nil
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil)
+
+-- ---- Self-contained get_or / set helpers
+
+get_elem?_set_eq : (xs : List ℕ) (idx v : ℕ)
+    → idx < length xs
+    → get_elem? (set xs idx v) idx ≡ Some v
+get_elem?_set_eq [] _ _ h = absurd (omega only h)
+get_elem?_set_eq (_ ∷ _) zero _ _ = refl
+get_elem?_set_eq (_ ∷ xs) (suc idx) v h = get_elem?_set_eq xs idx v (omega only h)
+
+get_elem?_set_ne : (xs : List ℕ) (idx other v : ℕ)
+    → idx ≢ other
+    → get_elem? (set xs idx v) other ≡ get_elem? xs other
+get_elem?_set_ne [] _ _ _ _ = refl
+get_elem?_set_ne (_ ∷ _) zero zero _ ne = absurd (ne refl)
+get_elem?_set_ne (_ ∷ _) zero (suc _) _ _ = refl
+get_elem?_set_ne (_ ∷ _) (suc _) zero _ _ = refl
+get_elem?_set_ne (_ ∷ xs) (suc idx) (suc other) v ne =
+    get_elem?_set_ne xs idx other v (λ eq. ne (ap suc eq))
+
+get_or_set_eq : (xs : List ℕ) (idx v def : ℕ)
+    → idx < length xs
+    → get_or (set xs idx v) idx def ≡ v
+get_or_set_eq [] _ _ _ h = absurd (omega only h)
+get_or_set_eq (_ ∷ _) zero _ _ _ = refl
+get_or_set_eq (_ ∷ xs) (suc idx) v def h = get_or_set_eq xs idx v def (omega only h)
+
+get_or_set_ne : (xs : List ℕ) (idx other v def : ℕ)
+    → idx ≢ other
+    → get_or (set xs idx v) other def ≡ get_or xs other def
+get_or_set_ne [] _ _ _ _ _ = refl
+get_or_set_ne (_ ∷ _) zero zero _ _ ne = absurd (ne refl)
+get_or_set_ne (_ ∷ _) zero (suc _) _ _ _ = refl
+get_or_set_ne (_ ∷ _) (suc _) zero _ _ _ = refl
+get_or_set_ne (_ ∷ xs) (suc idx) (suc other) v def ne =
+    get_or_set_ne xs idx other v def (λ eq. ne (ap suc eq))
+
+-- ---- Named Ring Buffer Safety Theorems
+
+pub bounds_valid_push : (buf : List ℕ) (head count val : ℕ)
+    → BoundsValid head count
+    → BoundsValid (rb_push_spec (buf, (head, count)) val).0.1.0
+                  (rb_push_spec (buf, (head, count)) val).0.1.1
+bounds_valid_push buf head count val (h_lt, c_le) =
+    grind_qf (h_lt, c_le)
+
+pub bounds_valid_pop : (buf : List ℕ) (head count : ℕ)
+    → BoundsValid head count
+    → BoundsValid (rb_pop_spec (buf, (head, count))).0.1.0
+                  (rb_pop_spec (buf, (head, count))).0.1.1
+bounds_valid_pop _ _ zero (h_lt, _) = (h_lt, omega only)
+bounds_valid_pop _ head (suc cnt) (_, c_le) = (omega only, omega only c_le)
+
+pub full_rejects_push : (buf : List ℕ) (head val : ℕ)
+    → rb_push_spec (buf, (head, RB_CAP)) val ≡ ((buf, (head, RB_CAP)), false)
+full_rejects_push buf head val = grind_qf
+
+to_queue_set_outside : (cnt : ℕ) (buf : List ℕ) (head idx val : ℕ)
+    → head < RB_CAP
+    → cnt < RB_CAP
+    → idx ≡ (head + cnt) % RB_CAP
+    → to_queue (set buf idx val) head cnt ≡ to_queue buf head cnt
+to_queue_set_outside zero _ _ _ _ _ _ _ = refl
+to_queue_set_outside (suc cnt) buf head idx val h_lt c_lt idx_eq =
+    let head_mod : head % RB_CAP ≡ head = omega only h_lt in
+    let ne : idx ≢ head % RB_CAP = omega only (h_lt, c_lt, idx_eq, head_mod) in
+    let hd_eq : get_or (set buf idx val) (head % RB_CAP) 0 ≡ get_or buf (head % RB_CAP) 0 =
+      get_or_set_ne buf idx (head % RB_CAP) val 0 ne in
+    let next_h : (head + 1) % RB_CAP < RB_CAP = omega only in
+    let next_idx : idx ≡ ((head + 1) % RB_CAP + cnt) % RB_CAP = omega only (h_lt, c_lt, idx_eq) in
+    let tl_eq = to_queue_set_outside cnt buf ((head + 1) % RB_CAP) idx val next_h (omega only c_lt) next_idx in
+    ap (λ x. x ∷ to_queue (set buf idx val) ((head + 1) % RB_CAP) cnt) hd_eq
+    ∙ ap (λ t. get_or buf (head % RB_CAP) 0 ∷ t) tl_eq
+
+pub fifo_push_exact : (buf : List ℕ) (head count val : ℕ)
+    → length buf ≡ RB_CAP
+    → head < RB_CAP
+    → count < RB_CAP
+    → to_queue (set buf ((head + count) % RB_CAP) val) head (suc count)
+      ≡ to_queue buf head count ++ [ val ]
+fifo_push_exact buf head zero val len_eq h_lt _ =
+    let idx_eq : (head + 0) % RB_CAP ≡ head % RB_CAP = omega only in
+    let h_in : head % RB_CAP < length buf = omega only len_eq in
+    let hd_eq : get_or (set buf ((head + 0) % RB_CAP) val) (head % RB_CAP) 0 ≡ val =
+      ap (λ i. get_or (set buf i val) (head % RB_CAP) 0) idx_eq
+      ∙ get_or_set_eq buf (head % RB_CAP) val 0 h_in in
+    ap (λ x. x ∷ []) hd_eq
+fifo_push_exact buf head (suc cnt) val len_eq h_lt c_lt =
+    let idx = (head + suc cnt) % RB_CAP in
+    let head_mod : head % RB_CAP ≡ head = omega only h_lt in
+    let ne : idx ≢ head % RB_CAP = omega only (h_lt, c_lt, head_mod) in
+    let hd_eq : get_or (set buf idx val) (head % RB_CAP) 0 ≡ get_or buf (head % RB_CAP) 0 =
+      get_or_set_ne buf idx (head % RB_CAP) val 0 ne in
+    let next_h = (head + 1) % RB_CAP in
+    let next_idx : idx ≡ (next_h + cnt) % RB_CAP = omega only (h_lt, c_lt) in
+    let ih = fifo_push_exact buf next_h cnt val len_eq (omega only) (omega only c_lt) in
+    ap (λ x. x ∷ to_queue (set buf idx val) next_h (suc cnt)) hd_eq
+    ∙ ap (λ i. get_or buf (head % RB_CAP) 0 ∷ to_queue (set buf i val) next_h (suc cnt)) next_idx
+    ∙ ap (λ t. get_or buf (head % RB_CAP) 0 ∷ t) ih
+
+pub fifo_push_pop_exact : (buf : List ℕ) (head count val : ℕ)
+    → to_queue buf head (suc count)
+      ≡ get_or buf (head % RB_CAP) 0 ∷ to_queue buf ((head + 1) % RB_CAP) count
+fifo_push_pop_exact _ _ _ _ = refl

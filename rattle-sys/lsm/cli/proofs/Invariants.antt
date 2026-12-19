@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.lsm_cli.crate.given use find_eq-given
+from RattleGenerated.Prelude use length
+
+abbrev pub find_eq {𝓁} : find_eq-given {𝓁, _}
+find_eq = record {
+  fe = λ now. now.i ≤ length now.args.bytes.now;
+  fe-measure = λ now. length now.args.bytes - now.i;
+}

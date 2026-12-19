@@ -1,0 +1,85 @@
+//! Verified Copy-on-Write (CoW) snapshot key-value store.
+//!
+//! `cow_set` takes an immutable `&[CowEntry]` snapshot and returns a brand-new
+//! `Vec<CowEntry>`, guaranteeing snapshot immutability by construction.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// A single key-value entry in an immutable snapshot.
+#[derive(Copy, Clone, Drop)]
+pub struct CowEntry {
+    pub key: u64,
+    pub val: u64,
+}
+
+impl Model for CowEntry {
+    ghost Value = { ℕ × ℕ };
+    ghost CowEntry = { λ key val. (key, val) };
+}
+
+/// Returns an empty initial snapshot.
+#[total]
+pub fn cow_init() -> Vec<CowEntry>
+    ensures { result ≡ [] }
+{
+    Vec::new()
+}
+
+/// Looks up `key` in an immutable snapshot.
+#[total]
+pub fn cow_get(snap: &[CowEntry], key: u64) -> Option<u64>
+    ensures { result ≡ specs.cow_get_spec snap.now key }
+{
+    let n = snap.len();
+    let mut i: usize = 0;
+    'lk: while i < n {
+        let e = snap[i];
+        if e.key == key {
+            return Some(e.val);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Produces a new snapshot with `(key, val)` inserted or updated, leaving `snap` untouched.
+#[total]
+pub fn cow_set(snap: &[CowEntry], key: u64, val: u64) -> Vec<CowEntry>
+    ensures { result ≡ specs.cow_set_spec snap.now key val }
+{
+    let n = snap.len();
+    let mut out: Vec<CowEntry> = Vec::new();
+    let mut replaced = false;
+    let mut i: usize = 0;
+    'cpy: while i < n {
+        let e = snap[i];
+        if !replaced && e.key == key {
+            out.push(CowEntry { key, val });
+            replaced = true;
+        } else {
+            out.push(e);
+        }
+        i += 1;
+    }
+    if !replaced {
+        out.push(CowEntry { key, val });
+    }
+    out
+}
+
+/// Captures an immutable snapshot copy identical to `snap`.
+#[total]
+pub fn cow_snapshot(snap: &[CowEntry]) -> Vec<CowEntry>
+    ensures { result ≡ snap.now }
+{
+    let n = snap.len();
+    let mut out: Vec<CowEntry> = Vec::new();
+    let mut i: usize = 0;
+    'snap: while i < n {
+        out.push(snap[i]);
+        i += 1;
+    }
+    out
+}

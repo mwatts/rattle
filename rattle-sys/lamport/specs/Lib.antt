@@ -1,0 +1,17 @@
+-- Specifications for a verified Lamport logical clock.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, ltb, max
+from std.Path use ◌≡◌
+
+abbrev pub clock_init_spec : ℕ
+clock_init_spec = 0
+
+abbrev pub clock_tick_spec : ℕ → ℕ
+clock_tick_spec c = c + 1
+
+abbrev pub clock_recv_spec : ℕ → ℕ → ℕ
+clock_recv_spec local msg = max local msg + 1
+
+abbrev pub happens_before_spec : ℕ → ℕ → Bool
+happens_before_spec a b = ltb a b

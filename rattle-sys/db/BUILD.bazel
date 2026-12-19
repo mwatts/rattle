@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_db",
+    deps = [
+        "//:rattle_sys",
+        "//bloom:rattle_bloom",
+        "//lsm:rattle_lsm",
+        "//manifest:rattle_manifest",
+        "//mvcc:rattle_mvcc",
+        "//wal:rattle_wal",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_cow.crate.given use cow_get-given, cow_set-given, cow_snapshot-given
+from Rattle.rattle_cow.specs use EntrySpec, cow_get_spec, cow_set_spec
+from RattleGenerated.Prelude use Bool, drop, false, length, take, true, ◌++◌, ◌≡◌
+from std.List use List
+
+abbrev pub set_step : Bool → ℕ → ℕ → List EntrySpec → List EntrySpec
+set_step true _ _ rest = rest
+set_step false k v rest = cow_set_spec rest k v
+
+abbrev pub cow_get {𝓁} : cow_get-given {𝓁, _}
+cow_get = record {
+  lk = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.snap.now)
+      × (cow_get_spec (drop now.i now.args.snap.now) now.args.key
+         ≡ cow_get_spec now.args.snap.now now.args.key);
+  lk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub cow_set {𝓁} : cow_set-given {𝓁, _}
+cow_set = record {
+  cpy = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.snap.now)
+      × (now.out ++ set_step now.replaced now.args.key now.args.val (drop now.i now.args.snap.now)
+         ≡ cow_set_spec now.args.snap.now now.args.key now.args.val);
+  cpy-measure = λ now. now.n - now.i;
+}
+
+abbrev pub cow_snapshot {𝓁} : cow_snapshot-given {𝓁, _}
+cow_snapshot = record {
+  snap = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.snap.now)
+      × (now.out ≡ take now.i now.args.snap.now);
+  snap-measure = λ now. now.n - now.i;
+}

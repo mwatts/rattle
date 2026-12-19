@@ -1,0 +1,110 @@
+//! Verified OS virtual-to-physical page table mapper enforcing W^X
+//! (Write XOR Execute) on every mapped entry.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+pub const PERM_READ: u8 = 1;
+pub const PERM_WRITE: u8 = 2;
+pub const PERM_EXEC: u8 = 4;
+
+/// A single virtual-to-physical page table entry.
+#[derive(Copy, Clone, Drop)]
+pub struct Pte {
+    pub vpn: u64,
+    pub ppn: u64,
+    pub perms: u8,
+}
+
+impl Model for Pte {
+    ghost Value = { ℕ × (ℕ × ℕ) };
+    ghost Pte = { λ vpn ppn perms. (vpn, (ppn, perms)) };
+}
+
+/// Clears all mappings from the page table.
+#[total]
+pub fn pt_init(pt: &mut Vec<Pte>)
+    ensures { pt.new ≡ [] }
+{
+    pt.clear();
+}
+
+/// Returns `true` iff `perms` satisfies W^X (not both writable and executable).
+#[total]
+pub fn is_wx_ok(perms: u8) -> bool
+    ensures { result ≡ specs.wx_ok_bool perms }
+{
+    (perms & PERM_WRITE) == 0 || (perms & PERM_EXEC) == 0
+}
+
+/// Translates virtual page number `vpn` to its mapped physical page number.
+#[total]
+pub fn pt_translate(pt: &[Pte], vpn: u64) -> Option<u64>
+    ensures { result ≡ specs.translate_spec pt.now vpn }
+{
+    let n = pt.len();
+    let mut i: usize = 0;
+    'tr: while i < n {
+        let e = pt[i];
+        if e.vpn == vpn {
+            return Some(e.ppn);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Maps `vpn -> (ppn, perms)`, enforcing W^X.
+/// Returns `false` and leaves `pt` unchanged if both write and execute bits are set.
+#[total]
+pub fn pt_map(pt: &mut Vec<Pte>, vpn: u64, ppn: u64, perms: u8) -> bool
+    ensures exact { pt.new ≡ specs.map_spec pt.old vpn ppn perms }
+    ensures ok { result ≡ true → specs.wx_ok_bool perms ≡ true }
+    ensures err { result ≡ false → pt.new ≡ pt.old }
+{
+    if !is_wx_ok(perms) {
+        return false;
+    }
+    let n = pt.len();
+    let mut out: Vec<Pte> = Vec::new();
+    let mut replaced = false;
+    let mut i: usize = 0;
+    'mp: while i < n {
+        let e = pt[i];
+        if !replaced && e.vpn == vpn {
+            out.push(Pte { vpn, ppn, perms });
+            replaced = true;
+        } else {
+            out.push(e);
+        }
+        i += 1;
+    }
+    if !replaced {
+        out.push(Pte { vpn, ppn, perms });
+    }
+    *pt = out;
+    true
+}
+
+/// Unmaps `vpn` from the page table. Returns `false` if `vpn` was not mapped.
+#[total]
+pub fn pt_unmap(pt: &mut Vec<Pte>, vpn: u64) -> bool
+    ensures exact { pt.new ≡ specs.unmap_spec vpn pt.old }
+{
+    let n = pt.len();
+    let mut out: Vec<Pte> = Vec::new();
+    let mut removed = false;
+    let mut i: usize = 0;
+    'un: while i < n {
+        let e = pt[i];
+        if !removed && e.vpn == vpn {
+            removed = true;
+        } else {
+            out.push(e);
+        }
+        i += 1;
+    }
+    *pt = out;
+    removed
+}

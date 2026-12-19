@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "bloom_cli",
+    deps = [
+        "//:rattle_sys",
+        "//bloom:rattle_bloom",
+        "@rattle//library/std",
+    ],
+)

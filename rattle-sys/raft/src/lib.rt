@@ -1,0 +1,151 @@
+//! Verified Raft election safety, term/commit monotonicity, and log prefix preservation core.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// A single replicated Raft log entry.
+#[derive(Copy, Clone, Drop)]
+pub struct LogEntry {
+    pub term: u64,
+    pub cmd: u64,
+}
+
+impl Model for LogEntry {
+    ghost Value = { ℕ × ℕ };
+    ghost LogEntry = { λ term cmd. (term, cmd) };
+}
+
+/// Per-node Raft consensus state.
+/// `voted_for == 0` denotes "no vote cast in `current_term`" (node IDs are `>= 1`).
+/// Log indices passed to `append_entries` and `advance_commit` are 1-based (`0` = before first entry).
+#[derive(Drop)]
+pub struct RaftState {
+    pub current_term: u64,
+    pub voted_for: u64,
+    pub commit_index: u64,
+    pub log: Vec<LogEntry>,
+}
+
+/// Handles a Raft `RequestVote` RPC while preserving term monotonicity and
+/// at-most-one vote per term.
+#[total]
+pub fn request_vote(
+    state: &mut RaftState,
+    cand_term: u64,
+    cand_id: u64,
+    last_log_idx: u64,
+    last_log_term: u64,
+) -> bool
+    requires { cand_id ≢ 0 }
+    ensures term_mono { state.old.current_term ≤ state.new.current_term }
+    ensures log_unchanged { state.new.log ≡ state.old.log }
+    ensures commit_unchanged { state.new.commit_index ≡ state.old.commit_index }
+    ensures single_vote {
+        (state.old.current_term ≡ cand_term)
+        × (state.old.voted_for ≢ 0)
+        × (state.old.voted_for ≢ cand_id)
+        → result ≡ false
+    }
+    ensures granted {
+        result ≡ true
+        → (state.new.current_term ≡ cand_term) × (state.new.voted_for ≡ cand_id)
+    }
+{
+    if cand_term < state.current_term {
+        return false;
+    }
+    if cand_term > state.current_term {
+        state.current_term = cand_term;
+        state.voted_for = 0;
+    }
+    let my_idx = state.log.len() as u64;
+    let my_term = if state.log.is_empty() {
+        0
+    } else {
+        state.log[state.log.len() - 1].term
+    };
+    let up_to_date =
+        (last_log_term > my_term) || (last_log_term == my_term && last_log_idx >= my_idx);
+    if up_to_date && (state.voted_for == 0 || state.voted_for == cand_id) {
+        state.voted_for = cand_id;
+        true
+    } else {
+        false
+    }
+}
+
+/// Handles a Raft `AppendEntries` RPC: verifies `(prev_log_idx, prev_log_term)`,
+/// preserves the matching log prefix `take prev_log_idx log`, truncates any conflicting
+/// suffix, and appends `entries`.
+#[total]
+pub fn append_entries(
+    state: &mut RaftState,
+    leader_term: u64,
+    prev_log_idx: usize,
+    prev_log_term: u64,
+    entries: &[LogEntry],
+) -> bool
+    ensures term_mono { state.old.current_term ≤ state.new.current_term }
+    ensures commit_unchanged { state.new.commit_index ≡ state.old.commit_index }
+    ensures prefix_ok {
+        result ≡ true
+        → state.new.log ≡ take prev_log_idx state.old.log ++ entries.now
+    }
+    ensures reject_unchanged {
+        result ≡ false → state.new.log ≡ state.old.log
+    }
+{
+    if leader_term < state.current_term {
+        return false;
+    }
+    if leader_term > state.current_term {
+        state.current_term = leader_term;
+        state.voted_for = 0;
+    }
+    if prev_log_idx > 0 {
+        if prev_log_idx > state.log.len() {
+            return false;
+        }
+        if state.log[prev_log_idx - 1].term != prev_log_term {
+            return false;
+        }
+    }
+    let mut next_log: Vec<LogEntry> = Vec::new();
+    let mut i: usize = 0;
+    'pref: while i < prev_log_idx {
+        next_log.push(state.log[i]);
+        i += 1;
+    }
+    let mut j: usize = 0;
+    'app: while j < entries.len() {
+        next_log.push(entries[j]);
+        j += 1;
+    }
+    state.log = next_log;
+    true
+}
+
+/// Advances `commit_index` monotonically toward `min(leader_commit, log.len())`.
+#[total]
+pub fn advance_commit(state: &mut RaftState, leader_commit: u64) -> u64
+    ensures term_unchanged { state.new.current_term ≡ state.old.current_term }
+    ensures vote_unchanged { state.new.voted_for ≡ state.old.voted_for }
+    ensures log_unchanged { state.new.log ≡ state.old.log }
+    ensures commit_mono { state.old.commit_index ≤ state.new.commit_index }
+    ensures ret_eq { result ≡ state.new.commit_index }
+    ensures exact {
+        state.new.commit_index ≡ specs.advance_commit_spec state.old.commit_index leader_commit (length state.old.log)
+    }
+{
+    let log_len = state.log.len() as u64;
+    let target = if leader_commit < log_len {
+        leader_commit
+    } else {
+        log_len
+    };
+    if target > state.commit_index {
+        state.commit_index = target;
+    }
+    state.commit_index
+}

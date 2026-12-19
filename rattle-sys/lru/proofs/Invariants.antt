@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattle_lru.crate.given use lru_get-given, lru_put-given
+from Rattle.rattle_lru.specs use EntrySpec, contains_key, lookup_val, remove_key
+from RattleGenerated.Prelude use Bool, drop, false, length, take, true, ◌++◌, ◌∷◌, ◌≡◌
+from std.List use List
+
+abbrev pub rem_step : Bool → ℕ → List EntrySpec → List EntrySpec
+rem_step true _ rest = rest
+rem_step false k rest = remove_key k rest
+
+abbrev pub lru_get {𝓁} : lru_get-given {𝓁, _}
+lru_get = record {
+  find = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.cache.old)
+      × (lookup_val now.args.key (drop now.i now.args.cache.old)
+         ≡ lookup_val now.args.key now.args.cache.old);
+  find-measure = λ now. now.n - now.i;
+  move_mru = λ now.
+      (now.j ≤ now.n)
+      × (now.n ≡ length now.args.cache.old)
+      × (now.out ++ rem_step now.skipped now.args.key (drop now.j now.args.cache.old)
+         ≡ (now.args.key, now.val) ∷ remove_key now.args.key now.args.cache.old);
+  move_mru-measure = λ now. now.n - now.j;
+}
+
+abbrev pub lru_put {𝓁} : lru_put-given {𝓁, _}
+lru_put = record {
+  chk = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.cache.old)
+      × (contains_key now.args.key (drop now.i now.args.cache.old)
+         ≡ contains_key now.args.key now.args.cache.old);
+  chk-measure = λ now. now.n - now.i;
+  upd = λ now.
+      (now.j ≤ now.n)
+      × (now.n ≡ length now.args.cache.old)
+      × (now.out ++ rem_step now.skipped now.args.key (drop now.j now.args.cache.old)
+         ≡ (now.args.key, now.args.val) ∷ remove_key now.args.key now.args.cache.old);
+  upd-measure = λ now. now.n - now.j;
+  copy_all = λ now.
+      (now.j ≤ now.n)
+      × (now.n ≡ length now.args.cache.old)
+      × (now.out ≡ (now.args.key, now.args.val) ∷ take now.j now.args.cache.old);
+  copy_all-measure = λ now. now.n - now.j;
+  copy_trunc = λ now.
+      (now.j ≤ now.n - 1)
+      × (now.n ≡ length now.args.cache.old)
+      × (now.out ≡ (now.args.key, now.args.val) ∷ take now.j now.args.cache.old);
+  copy_trunc-measure = λ now. (now.n - 1) - now.j;
+}

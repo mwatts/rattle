@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "manifest_cli",
+    deps = [
+        "//:rattle_sys",
+        "//manifest:rattle_manifest",
+        "//wal:rattle_wal",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,450 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, drop_next, take_next
+from Rattle.rattle_bloom.crate.needs use
+    bloom_init-init-preserved-goal, bloom_init-returns-goal,
+    bloom_insert-returns-clause-exact-goal, bloom_insert-returns-clause-len_eq-goal,
+    bloom_insert-returns-clause-no_false_negatives-goal,
+    bloom_insert-returns-clause-preserves-goal, bloom_may_contain-returns-goal,
+    bloom_union-or_loop-preserved-goal, bloom_union-returns-clause-exact-goal,
+    bloom_union-returns-clause-len_eq-goal, bloom_union-returns-clause-preserves_left-goal,
+    bloom_union-returns-clause-preserves_right-goal, get_bit-returns-goal,
+    set_bit-returns-clause-exact-goal, set_bit-returns-clause-hit-goal,
+    set_bit-returns-clause-len_eq-goal, set_bit-returns-clause-mono-goal
+from Rattle.rattle_bloom.specs use
+    bloom_insert_spec, bloom_may_contain_spec, bloom_union_spec, crc32c_bytes, get_bit_spec,
+    hash_pos_0, hash_pos_1, hash_pos_2, set_bit_spec
+from RattleGenerated.Prelude use
+    Bool, Some, bit_and, bit_or, drop, eqb, false, length, take, true, ◌&&◌, ◌++◌, ◌↔◌, ◌∷◌,
+    ◌≡◌, ◌||◌
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, eq_of_test_bit-eq, test_bit, test_bit-bit_and,
+    test_bit-bit_or, test_bit_def
+from native.List use
+    drop_of_length-le, get_elem?, get_or, length-set, length-take, replicate, set, take-length,
+    take_of_length-le
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Bitset & Bloom filter helper lemmas
+
+pub test_bit_two_pow_self : (i : ℕ) → test_bit (2 ^ i) i ≡ true
+test_bit_two_pow_self i =
+    rw (test_bit_def (2 ^ i) i) (grind)
+
+pub test_bit_or_mono : (a b i : ℕ) → test_bit a i ≡ true → test_bit (bit_or a b) i ≡ true
+test_bit_or_mono a b i h =
+    test_bit-bit_or a b i ∙ grind_qf h
+
+pub test_bit_or_mono_r : (a b i : ℕ) → test_bit b i ≡ true → test_bit (bit_or a b) i ≡ true
+test_bit_or_mono_r a b i h =
+    test_bit-bit_or a b i ∙ grind_qf h
+
+pub test_bit_or_pow_self : (a i : ℕ) → test_bit (bit_or a (2 ^ i)) i ≡ true
+test_bit_or_pow_self a i =
+    test_bit_or_mono_r a (2 ^ i) i (test_bit_two_pow_self i)
+
+pub get_or_set_same : (xs : List ℕ) (i v d : ℕ) → i < length xs → get_or (set xs i v) i d ≡ v
+get_or_set_same [] _ _ _ lt = absurd (omega only lt)
+get_or_set_same (_ ∷ _) zero _ _ _ = refl
+get_or_set_same (_ ∷ xs) (suc i) v d lt = get_or_set_same xs i v d (omega only lt)
+
+pub get_or_set_other : (xs : List ℕ) (i j v d : ℕ) → i ≢ j → get_or (set xs i v) j d ≡ get_or xs j d
+get_or_set_other [] _ _ _ _ _ = refl
+get_or_set_other (_ ∷ _) zero zero _ _ ne = absurd (ne refl)
+get_or_set_other (_ ∷ _) zero (suc _) _ _ _ = refl
+get_or_set_other (_ ∷ _) (suc _) zero _ _ _ = refl
+get_or_set_other (_ ∷ xs) (suc i) (suc j) v d ne =
+    get_or_set_other xs i j v d (λ eq. ne (ap suc eq))
+
+pub get_or_append_right : (xs ys : List ℕ) (i d : ℕ) → length xs ≤ i → get_or (xs ++ ys) i d ≡ get_or ys (i - length xs) d
+get_or_append_right [] ys i _ _ = ap (λ k. get_or ys k _) (omega only)
+get_or_append_right (_ ∷ _) _ zero _ le = absurd (omega only le)
+get_or_append_right (_ ∷ xs) ys (suc i) d le =
+    get_or_append_right xs ys i d (omega only le) ∙ ap (λ k. get_or ys k d) (omega only)
+
+pub get_elem?_append_right : (xs ys : List ℕ) (i : ℕ) → length xs ≤ i → get_elem? (xs ++ ys) i ≡ get_elem? ys (i - length xs)
+get_elem?_append_right [] ys i _ = ap (get_elem? ys) (omega only)
+get_elem?_append_right (_ ∷ _) _ zero le = absurd (omega only le)
+get_elem?_append_right (_ ∷ xs) ys (suc i) le =
+    get_elem?_append_right xs ys i (omega only le) ∙ ap (get_elem? ys) (omega only)
+
+pub get_elem?_drop : (xs : List ℕ) (m k : ℕ) → get_elem? (drop m xs) k ≡ get_elem? xs (m + k)
+get_elem?_drop xs zero k = ap (get_elem? xs) (omega only)
+get_elem?_drop [] (suc _) _ = refl
+get_elem?_drop (x ∷ xs) (suc m) k =
+    let s_eq : suc (m + k) ≡ suc m + k = omega only in
+    get_elem?_drop xs m k ∙ ap (get_elem? (x ∷ xs)) s_eq
+
+pub get_or_of_get_elem? : (xs : List ℕ) (i v d : ℕ) → get_elem? xs i ≡ Some v → get_or xs i d ≡ v
+get_or_of_get_elem? [] _ _ _ eq = absurd (grind only eq)
+get_or_of_get_elem? (_ ∷ _) zero _ _ eq = sym (grind only eq)
+get_or_of_get_elem? (_ ∷ xs) (suc i) v d eq = get_or_of_get_elem? xs i v d eq
+
+pub set_append_mid : (xs : List ℕ) (y : ℕ) (ys : List ℕ) (v : ℕ)
+    → set (xs ++ (y ∷ ys)) (length xs) v ≡ xs ++ (v ∷ ys)
+set_append_mid [] _ _ _ = refl
+set_append_mid (x ∷ xs) y ys v = ap (λ rest. x ∷ rest) (set_append_mid xs y ys v)
+
+pub length-replicate : (n v : ℕ) → length (replicate n v) ≡ n
+unfolding replicate
+length-replicate zero _ = refl
+length-replicate (suc n) v = ap suc (length-replicate n v)
+
+pub replicate_snoc : (n v : ℕ) → replicate (suc n) v ≡ replicate n v ++ [ v ]
+unfolding replicate
+replicate_snoc zero _ = refl
+replicate_snoc (suc n) v = ap (λ rest. v ∷ rest) (replicate_snoc n v)
+
+pub get_bit_set_same : (filter : List ℕ) (pos : ℕ)
+    → length filter ≡ 32 → pos < 256
+    → get_bit_spec (set_bit_spec filter pos) pos ≡ true
+get_bit_set_same filter pos len_eq pos_lt =
+    let idx = pos / 8 in
+    let bit = pos % 8 in
+    let idx_lt : idx < length filter = omega only (len_eq, pos_lt) in
+    let get_eq : get_or (set_bit_spec filter pos) idx 0 ≡ bit_or (get_or filter idx 0) (2 ^ bit) =
+      get_or_set_same filter idx (bit_or (get_or filter idx 0) (2 ^ bit)) 0 idx_lt in
+    ap (λ v. test_bit v bit) get_eq ∙ test_bit_or_pow_self (get_or filter idx 0) bit
+
+pub get_bit_set_mono : (filter : List ℕ) (pos p : ℕ)
+    → length filter ≡ 32 → pos < 256 → p < 256
+    → get_bit_spec filter p ≡ true
+    → get_bit_spec (set_bit_spec filter pos) p ≡ true
+get_bit_set_mono filter pos p len_eq pos_lt p_lt hit =
+    let sp : (p / 8 ≡ pos / 8) ⊎ (p / 8 ≢ pos / 8) = omega in
+    elim sp [
+      | inl same ↦
+          let idx_lt : pos / 8 < length filter = omega only (len_eq, pos_lt) in
+          let get_eq : get_or (set_bit_spec filter pos) (p / 8) 0 ≡ bit_or (get_or filter (pos / 8) 0) (2 ^ (pos % 8)) =
+            ap (λ i. get_or (set_bit_spec filter pos) i 0) same
+            ∙ get_or_set_same filter (pos / 8) (bit_or (get_or filter (pos / 8) 0) (2 ^ (pos % 8))) 0 idx_lt in
+          ap (λ v. test_bit v (p % 8)) (get_eq ∙ ap (λ i. bit_or (get_or filter i 0) (2 ^ (pos % 8))) (sym same))
+          ∙ test_bit_or_mono (get_or filter (p / 8) 0) (2 ^ (pos % 8)) (p % 8) hit
+      | inr diff ↦
+          let get_eq : get_or (set_bit_spec filter pos) (p / 8) 0 ≡ get_or filter (p / 8) 0 =
+            get_or_set_other filter (pos / 8) (p / 8) (bit_or (get_or filter (pos / 8) 0) (2 ^ (pos % 8))) 0 (λ eq. diff (sym eq)) in
+          ap (λ v. test_bit v (p % 8)) get_eq ∙ hit
+    ]
+
+pub bloom_union_spec-append : (a1 b1 a2 b2 : List ℕ)
+    → length a1 ≡ length b1
+    → bloom_union_spec (a1 ++ a2) (b1 ++ b2) ≡ bloom_union_spec a1 b1 ++ bloom_union_spec a2 b2
+bloom_union_spec-append [] [] _ _ _ = refl
+bloom_union_spec-append [] (_ ∷ _) _ _ eq = absurd (omega only eq)
+bloom_union_spec-append (_ ∷ _) [] _ _ eq = absurd (omega only eq)
+bloom_union_spec-append (a ∷ xs) (b ∷ ys) a2 b2 eq =
+    ap (λ rest. bit_or a b ∷ rest) (bloom_union_spec-append xs ys a2 b2 (omega only eq))
+
+pub length-bloom_union_spec : (a b : List ℕ)
+    → length a ≡ length b
+    → length (bloom_union_spec a b) ≡ length a
+length-bloom_union_spec [] [] _ = refl
+length-bloom_union_spec [] (_ ∷ _) eq = absurd (omega only eq)
+length-bloom_union_spec (_ ∷ _) [] eq = absurd (omega only eq)
+length-bloom_union_spec (_ ∷ xs) (_ ∷ ys) eq =
+    ap suc (length-bloom_union_spec xs ys (omega only eq))
+
+pub get_or-bloom_union_spec : (a b : List ℕ) (i : ℕ)
+    → length a ≡ length b → i < length a
+    → get_or (bloom_union_spec a b) i 0 ≡ bit_or (get_or a i 0) (get_or b i 0)
+get_or-bloom_union_spec [] _ _ _ lt = absurd (omega only lt)
+get_or-bloom_union_spec (_ ∷ _) [] _ eq _ = absurd (omega only eq)
+get_or-bloom_union_spec (x ∷ _) (y ∷ _) zero _ _ = refl
+get_or-bloom_union_spec (_ ∷ xs) (_ ∷ ys) (suc i) eq lt =
+    get_or-bloom_union_spec xs ys i (omega only eq) (omega only lt)
+
+pub get_bit-union_left : (a b : List ℕ) (p : ℕ)
+    → length a ≡ 32 → length b ≡ 32 → p < 256
+    → get_bit_spec a p ≡ true
+    → get_bit_spec (bloom_union_spec a b) p ≡ true
+get_bit-union_left a b p la lb p_lt hit =
+    let idx_lt : p / 8 < length a = omega only (la, p_lt) in
+    ap (λ v. test_bit v (p % 8)) (get_or-bloom_union_spec a b (p / 8) (la ∙ sym lb) idx_lt)
+    ∙ test_bit_or_mono (get_or a (p / 8) 0) (get_or b (p / 8) 0) (p % 8) hit
+
+pub get_bit-union_right : (a b : List ℕ) (p : ℕ)
+    → length a ≡ 32 → length b ≡ 32 → p < 256
+    → get_bit_spec b p ≡ true
+    → get_bit_spec (bloom_union_spec a b) p ≡ true
+get_bit-union_right a b p la lb p_lt hit =
+    let idx_lt : p / 8 < length a = omega only (la, p_lt) in
+    ap (λ v. test_bit v (p % 8)) (get_or-bloom_union_spec a b (p / 8) (la ∙ sym lb) idx_lt)
+    ∙ test_bit_or_mono_r (get_or a (p / 8) 0) (get_or b (p / 8) 0) (p % 8) hit
+
+-- ---- Standalone theorems
+
+pub no_false_negatives : (filter key : List ℕ)
+    → length filter ≡ 32
+    → bloom_may_contain_spec (bloom_insert_spec filter key) key ≡ true
+no_false_negatives filter key len_eq =
+    let p0 = hash_pos_0 key in
+    let p1 = hash_pos_1 key in
+    let p2 = hash_pos_2 key in
+    let f1 = set_bit_spec filter p0 in
+    let f2 = set_bit_spec f1 p1 in
+    let f3 = set_bit_spec f2 p2 in
+    let l1 : length f1 ≡ 32 = length-set filter (p0 / 8) _ ∙ len_eq in
+    let l2 : length f2 ≡ 32 = length-set f1 (p1 / 8) _ ∙ l1 in
+    let h0 : get_bit_spec f3 p0 ≡ true =
+      get_bit_set_mono f2 p2 p0 l2 (omega only) (omega only)
+        (get_bit_set_mono f1 p1 p0 l1 (omega only) (omega only)
+          (get_bit_set_same filter p0 len_eq (omega only))) in
+    let h1 : get_bit_spec f3 p1 ≡ true =
+      get_bit_set_mono f2 p2 p1 l2 (omega only) (omega only)
+        (get_bit_set_same f1 p1 l1 (omega only)) in
+    let h2 : get_bit_spec f3 p2 ≡ true =
+      get_bit_set_same f2 p2 l2 (omega only) in
+    grind_qf (h0, h1, h2)
+
+pub bloom_insert_preserves : (filter key other : List ℕ)
+    → length filter ≡ 32
+    → bloom_may_contain_spec filter other ≡ true
+    → bloom_may_contain_spec (bloom_insert_spec filter key) other ≡ true
+bloom_insert_preserves filter key other len_eq hit =
+    let p0 = hash_pos_0 key in
+    let p1 = hash_pos_1 key in
+    let p2 = hash_pos_2 key in
+    let f1 = set_bit_spec filter p0 in
+    let f2 = set_bit_spec f1 p1 in
+    let l1 : length f1 ≡ 32 = length-set filter (p0 / 8) _ ∙ len_eq in
+    let l2 : length f2 ≡ 32 = length-set f1 (p1 / 8) _ ∙ l1 in
+    let step : (q : ℕ) → q < 256 → get_bit_spec filter q ≡ true → get_bit_spec (bloom_insert_spec filter key) q ≡ true =
+      λ q q_lt qh.
+        get_bit_set_mono f2 p2 q l2 (omega only) q_lt
+          (get_bit_set_mono f1 p1 q l1 (omega only) q_lt
+            (get_bit_set_mono filter p0 q len_eq (omega only) q_lt qh)) in
+    grind_qf (hit, step (hash_pos_0 other) (omega only), step (hash_pos_1 other) (omega only), step (hash_pos_2 other) (omega only))
+
+pub bloom_union_preserves_left : (a b key : List ℕ)
+    → length a ≡ 32 → length b ≡ 32
+    → bloom_may_contain_spec a key ≡ true
+    → bloom_may_contain_spec (bloom_union_spec a b) key ≡ true
+bloom_union_preserves_left a b key la lb hit =
+    grind_qf (hit,
+      get_bit-union_left a b (hash_pos_0 key) la lb (omega only),
+      get_bit-union_left a b (hash_pos_1 key) la lb (omega only),
+      get_bit-union_left a b (hash_pos_2 key) la lb (omega only))
+
+pub bloom_union_preserves_right : (a b key : List ℕ)
+    → length a ≡ 32 → length b ≡ 32
+    → bloom_may_contain_spec b key ≡ true
+    → bloom_may_contain_spec (bloom_union_spec a b) key ≡ true
+bloom_union_preserves_right a b key la lb hit =
+    grind_qf (hit,
+      get_bit-union_right a b (hash_pos_0 key) la lb (omega only),
+      get_bit-union_right a b (hash_pos_1 key) la lb (omega only),
+      get_bit-union_right a b (hash_pos_2 key) la lb (omega only))
+
+-- ---- Crate goal proofs
+
+pow2_lt_256 : (b : ℕ) → b < 8 → 2 ^ b < 256
+pow2_lt_256 zero _ = omega only
+pow2_lt_256 (suc zero) _ = omega only
+pow2_lt_256 (suc (suc zero)) _ = omega only
+pow2_lt_256 (suc (suc (suc zero))) _ = omega only
+pow2_lt_256 (suc (suc (suc (suc zero)))) _ = omega only
+pow2_lt_256 (suc (suc (suc (suc (suc zero))))) _ = omega only
+pow2_lt_256 (suc (suc (suc (suc (suc (suc zero)))))) _ = omega only
+pow2_lt_256 (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega only
+pow2_lt_256 (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega only h)
+
+mask_eq_pow2 : (b : ℕ) → b < 8 → (1 * 2 ^ b) % 2 ^ 8 ≡ 2 ^ b
+mask_eq_pow2 b lt = omega only (pow2_lt_256 b lt)
+
+bit_and_255 : (x : ℕ) → bit_and x 255 ≡ x % 256
+bit_and_255 x = bit_and-two-pow-sub-one 8 x
+
+test_bit_eq_and_nz : (v b : ℕ) → b < 8 → eqb (bit_and v (2 ^ b)) 0 ≡ false ↔ test_bit v b ≡ true
+test_bit_eq_and_nz v b lt =
+    let bw = bit_and-two-pow b v in
+    let pos_pow : 0 < 2 ^ b = omega only (pow2_lt_256 b lt) in
+    elim (test_bit v b) as (λ t. (test_bit v b ≡ t) → eqb (bit_and v (2 ^ b)) 0 ≡ false ↔ t ≡ true) [
+      | true ↦ λ eq_t.
+          (λ _. refl, λ _. grind_qf (bw, eq_t, pos_pow))
+      | false ↦ λ eq_f.
+          (λ nz. absurd (grind_qf (bw, eq_f, nz)), λ ft. absurd (grind_qf ft))
+    ] refl
+
+pub set_bit-returns-clause-exact {𝓁} : set_bit-returns-clause-exact-goal {𝓁}
+set_bit-returns-clause-exact known =
+    let f = known.args.filter.old in
+    let idx = known.idx.result in
+    let bit = known.bit.result in
+    let get_eq : known.element-filter.value ≡ get_or f idx 0 =
+      sym (get_or_of_get_elem? f idx known.element-filter.value 0 known.element-filter.is) in
+    let bit_lt : bit < 8 = omega only (known.bit.is, known.requires.1) in
+    let mask_eq : known.mask.result ≡ 2 ^ bit =
+      known.mask.is ∙ mask_eq_pow2 bit bit_lt in
+    known.end-filter
+    ∙ ap₂ (λ i m. set f i (bit_or known.element-filter.value m)) known.idx.is mask_eq
+    ∙ ap₂ (λ v b. set f (known.args.pos / 8) (bit_or v (2 ^ b)))
+        (get_eq ∙ ap (λ i. get_or f i 0) known.idx.is) known.bit.is
+
+pub set_bit-returns-clause-len_eq {𝓁} : set_bit-returns-clause-len_eq-goal {𝓁}
+set_bit-returns-clause-len_eq known =
+    ap length (set_bit-returns-clause-exact known)
+    ∙ length-set known.args.filter.old (known.args.pos / 8) _
+    ∙ known.requires.0
+
+pub set_bit-returns-clause-hit {𝓁} : set_bit-returns-clause-hit-goal {𝓁}
+set_bit-returns-clause-hit known =
+    ap (λ x. get_bit_spec x known.args.pos) (set_bit-returns-clause-exact known)
+    ∙ get_bit_set_same known.args.filter.old known.args.pos known.requires.0 known.requires.1
+
+pub set_bit-returns-clause-mono {𝓁} : set_bit-returns-clause-mono-goal {𝓁}
+set_bit-returns-clause-mono known p p_lt hit =
+    ap (λ x. get_bit_spec x p) (set_bit-returns-clause-exact known)
+    ∙ get_bit_set_mono known.args.filter.old known.args.pos p known.requires.0 known.requires.1 p_lt hit
+
+pub get_bit-returns {𝓁} : get_bit-returns-goal {𝓁}
+get_bit-returns known =
+    let f = known.args.filter.now in
+    let idx = known.idx.result in
+    let bit = known.bit.result in
+    let get_eq : known.element-filter.value ≡ get_or f idx 0 =
+      sym (get_or_of_get_elem? f idx known.element-filter.value 0 known.element-filter.is) in
+    let bit_lt : bit < 8 = omega only (known.bit.is, known.requires.1) in
+    let mask_eq : known.mask.result ≡ 2 ^ bit =
+      known.mask.is ∙ mask_eq_pow2 bit bit_lt in
+    let iff = test_bit_eq_and_nz (get_or f (known.args.pos / 8) 0) (known.args.pos % 8) (omega only known.requires.1) in
+    grind_qf (get_eq, known.idx.is, known.bit.is, mask_eq, iff.0, iff.1)
+
+pub bloom_init-init-preserved {𝓁} : bloom_init-init-preserved-goal {𝓁}
+bloom_init-init-preserved known =
+    let ih = known.init.invariant in
+    let i = known.init.i in
+    let i_suc : known.i.result ≡ suc i = omega only known.i.is in
+    let set_step : set (replicate i 0 ++ drop i known.args.filter.old) i 0
+                 ≡ replicate (suc i) 0 ++ drop (i + 1) known.args.filter.old =
+      let l_rep : length (replicate i 0) ≡ i = length-replicate i 0 in
+      let g_eq : get_elem? known.args.filter.old i ≡ Some known.element-filter.value =
+        sym (get_elem?_drop known.args.filter.old i 0 ∙ ap (get_elem? known.args.filter.old) (omega only))
+        ∙ sym (get_elem?_append_right (replicate i 0) (drop i known.args.filter.old) i (omega only l_rep) ∙ ap (get_elem? (drop i known.args.filter.old)) (omega only l_rep))
+        ∙ ap (λ xs. get_elem? xs i) (sym ih.2)
+        ∙ known.element-filter.is in
+      let d_orig : drop i known.args.filter.old ≡ known.element-filter.value ∷ drop (i + 1) known.args.filter.old =
+        drop_next known.args.filter.old i g_eq in
+      ap (λ d. set (replicate i 0 ++ d) i 0) d_orig
+      ∙ ap (λ k. set (replicate i 0 ++ (known.element-filter.value ∷ drop (i + 1) known.args.filter.old)) k 0) (sym l_rep)
+      ∙ set_append_mid (replicate i 0) known.element-filter.value (drop (i + 1) known.args.filter.old) 0
+      ∙ sym (append_assoc (replicate i 0) [ 0 ] (drop (i + 1) known.args.filter.old))
+      ∙ ap (λ r. r ++ drop (i + 1) known.args.filter.old) (sym (replicate_snoc i 0)) in
+    (omega only (known.init-test.is, known.i.is),
+      grind (ih.1, length-set),
+      ap (λ xs. set xs i 0) ih.2
+      ∙ set_step
+      ∙ ap₂ (λ a b. replicate a 0 ++ drop b known.args.filter.old) (sym i_suc) (sym known.i.is))
+
+pub bloom_init-returns {𝓁} : bloom_init-returns-goal {𝓁}
+bloom_init-returns known =
+    let ih = known.init.invariant in
+    let i_eq : known.init.i ≡ 32 = omega only (known.init-test.is, ih.0) in
+    known.end-filter ∙ ih.2 ∙ ap (λ n. replicate n 0 ++ drop n known.args.filter.old) i_eq
+    ∙ ap (λ d. replicate 32 0 ++ d) (drop_of_length-le known.args.filter.old {i = 32} (omega only known.requires))
+    ∙ append-nil (replicate 32 0)
+
+pub bloom_insert-returns-clause-exact {𝓁} : bloom_insert-returns-clause-exact-goal {𝓁}
+bloom_insert-returns-clause-exact known =
+    let h_eq : known.crc32c-h.result ≡ crc32c_bytes known.args.key.now = known.crc32c-h.ensures.value in
+    let p0_eq : known.p0.result ≡ hash_pos_0 known.args.key.now = known.p0.is ∙ ap (λ x. bit_and x 255) h_eq ∙ bit_and_255 (crc32c_bytes known.args.key.now) in
+    let p1_eq : known.p1.result ≡ hash_pos_1 known.args.key.now = known.p1.is ∙ ap (λ x. bit_and (x / 256) 255) h_eq ∙ bit_and_255 (crc32c_bytes known.args.key.now / 256) in
+    let p2_eq : known.p2.result ≡ hash_pos_2 known.args.key.now = known.p2.is ∙ ap₂ (λ a b. bit_and (a + b) 255) p0_eq p1_eq ∙ bit_and_255 (hash_pos_0 known.args.key.now + hash_pos_1 known.args.key.now) in
+    known.end-filter ∙ known.set_bit-3.ensures.exact
+    ∙ ap₂ set_bit_spec (known.set_bit-2.ensures.exact
+        ∙ ap₂ set_bit_spec (known.set_bit.ensures.exact ∙ ap (set_bit_spec known.args.filter.old) p0_eq) p1_eq) p2_eq
+
+pub bloom_insert-returns-clause-len_eq {𝓁} : bloom_insert-returns-clause-len_eq-goal {𝓁}
+bloom_insert-returns-clause-len_eq known =
+    ap length known.end-filter ∙ known.set_bit-3.ensures.len_eq
+
+pub bloom_insert-returns-clause-no_false_negatives {𝓁} : bloom_insert-returns-clause-no_false_negatives-goal {𝓁}
+bloom_insert-returns-clause-no_false_negatives known =
+    ap (λ x. bloom_may_contain_spec x known.args.key.now) (bloom_insert-returns-clause-exact known)
+    ∙ no_false_negatives known.args.filter.old known.args.key.now known.requires
+
+pub bloom_insert-returns-clause-preserves {𝓁} : bloom_insert-returns-clause-preserves-goal {𝓁}
+bloom_insert-returns-clause-preserves known other hit =
+    ap (λ x. bloom_may_contain_spec x other) (bloom_insert-returns-clause-exact known)
+    ∙ bloom_insert_preserves known.args.filter.old known.args.key.now other known.requires hit
+
+pub bloom_may_contain-returns {𝓁} : bloom_may_contain-returns-goal {𝓁}
+bloom_may_contain-returns known =
+    let h_eq : known.crc32c-h.result ≡ crc32c_bytes known.args.key.now = known.crc32c-h.ensures.value in
+    let p0_eq : known.p0.result ≡ hash_pos_0 known.args.key.now = known.p0.is ∙ ap (λ x. bit_and x 255) h_eq ∙ bit_and_255 (crc32c_bytes known.args.key.now) in
+    let p1_eq : known.p1.result ≡ hash_pos_1 known.args.key.now = known.p1.is ∙ ap (λ x. bit_and (x / 256) 255) h_eq ∙ bit_and_255 (crc32c_bytes known.args.key.now / 256) in
+    let p2_eq : known.p2.result ≡ hash_pos_2 known.args.key.now = known.p2.is ∙ ap₂ (λ a b. bit_and (a + b) 255) p0_eq p1_eq ∙ bit_and_255 (hash_pos_0 known.args.key.now + hash_pos_1 known.args.key.now) in
+    grind (p0_eq, p1_eq, p2_eq)
+
+pub bloom_union-or_loop-preserved {𝓁} : bloom_union-or_loop-preserved-goal {𝓁}
+bloom_union-or_loop-preserved known =
+    let ih = known.or_loop.invariant in
+    let i = known.or_loop.i in
+    let a = known.args.dst.old in
+    let b = known.args.other.now in
+    let l_u : length (bloom_union_spec (take i a) (take i b)) ≡ i =
+      length-bloom_union_spec (take i a) (take i b)
+        (omega only (length-take i a, length-take i b, ih.0, known.requires.0, known.requires.1))
+      ∙ omega only (length-take i a, ih.0, known.requires.0) in
+    let orig_a_at : get_elem? a i ≡ Some known.element-dst.value =
+      sym (get_elem?_drop a i 0 ∙ ap (get_elem? a) (omega only))
+      ∙ sym (get_elem?_append_right (bloom_union_spec (take i a) (take i b)) (drop i a) i (omega only l_u) ∙ ap (get_elem? (drop i a)) (omega only l_u))
+      ∙ ap (λ xs. get_elem? xs i) (sym ih.2)
+      ∙ known.element-dst.is in
+    let ta_step : take known.i.result a ≡ take i a ++ [ known.element-dst.value ] =
+      ap (λ m. take m a) known.i.is ∙ take_next a i orig_a_at in
+    let tb_step : take known.i.result b ≡ take i b ++ [ known.element-other.value ] =
+      ap (λ m. take m b) known.i.is ∙ take_next b i known.element-other.is in
+    let tk_len : length (take i a) ≡ length (take i b) =
+      omega only (length-take i a, length-take i b, ih.0, known.requires.0, known.requires.1) in
+    let u_step : bloom_union_spec (take known.i.result a) (take known.i.result b)
+               ≡ bloom_union_spec (take i a) (take i b) ++ [ bit_or known.element-dst.value known.element-other.value ] =
+      ap₂ bloom_union_spec ta_step tb_step
+      ∙ bloom_union_spec-append (take i a) (take i b) [ known.element-dst.value ] [ known.element-other.value ] tk_len in
+    let d_orig : drop i a ≡ known.element-dst.value ∷ drop (i + 1) a = drop_next a i orig_a_at in
+    let set_step : set (bloom_union_spec (take i a) (take i b) ++ drop i a) i (bit_or known.element-dst.value known.element-other.value)
+                 ≡ bloom_union_spec (take i a) (take i b) ++ [ bit_or known.element-dst.value known.element-other.value ] ++ drop (i + 1) a =
+      ap (λ d. set (bloom_union_spec (take i a) (take i b) ++ d) i (bit_or known.element-dst.value known.element-other.value)) d_orig
+      ∙ ap (λ k. set (bloom_union_spec (take i a) (take i b) ++ (known.element-dst.value ∷ drop (i + 1) a)) k (bit_or known.element-dst.value known.element-other.value)) (sym l_u)
+      ∙ set_append_mid (bloom_union_spec (take i a) (take i b)) known.element-dst.value (drop (i + 1) a) (bit_or known.element-dst.value known.element-other.value)
+      ∙ sym (append_assoc (bloom_union_spec (take i a) (take i b)) [ bit_or known.element-dst.value known.element-other.value ] (drop (i + 1) a)) in
+    (omega only (known.or_loop-test.is, known.i.is),
+      grind (ih.1, length-set),
+      ap (λ xs. set xs i (bit_or known.element-dst.value known.element-other.value)) ih.2
+      ∙ set_step
+      ∙ ap₂ (λ u d. u ++ d) (sym u_step) (ap (λ m. drop m a) (sym known.i.is)))
+
+pub bloom_union-returns-clause-exact {𝓁} : bloom_union-returns-clause-exact-goal {𝓁}
+bloom_union-returns-clause-exact known =
+    let ih = known.or_loop.invariant in
+    let i_eq : known.or_loop.i ≡ 32 = omega only (known.or_loop-test.is, ih.0) in
+    known.end-dst ∙ ih.2
+    ∙ ap (λ n. bloom_union_spec (take n known.args.dst.old) (take n known.args.other.now) ++ drop n known.args.dst.old) i_eq
+    ∙ ap₂ (λ ta tb. bloom_union_spec ta tb ++ drop 32 known.args.dst.old)
+        (take_of_length-le known.args.dst.old {i = 32} (omega only known.requires.0))
+        (take_of_length-le known.args.other.now {i = 32} (omega only known.requires.1))
+    ∙ ap (λ d. bloom_union_spec known.args.dst.old known.args.other.now ++ d)
+        (drop_of_length-le known.args.dst.old {i = 32} (omega only known.requires.0))
+    ∙ append-nil (bloom_union_spec known.args.dst.old known.args.other.now)
+
+pub bloom_union-returns-clause-len_eq {𝓁} : bloom_union-returns-clause-len_eq-goal {𝓁}
+bloom_union-returns-clause-len_eq known =
+    ap length (bloom_union-returns-clause-exact known)
+    ∙ length-bloom_union_spec known.args.dst.old known.args.other.now (known.requires.0 ∙ sym known.requires.1)
+    ∙ known.requires.0
+
+pub bloom_union-returns-clause-preserves_left {𝓁} : bloom_union-returns-clause-preserves_left-goal {𝓁}
+bloom_union-returns-clause-preserves_left known k hit =
+    ap (λ x. bloom_may_contain_spec x k) (bloom_union-returns-clause-exact known)
+    ∙ bloom_union_preserves_left known.args.dst.old known.args.other.now k known.requires.0 known.requires.1 hit
+
+pub bloom_union-returns-clause-preserves_right {𝓁} : bloom_union-returns-clause-preserves_right-goal {𝓁}
+bloom_union-returns-clause-preserves_right known k hit =
+    ap (λ x. bloom_may_contain_spec x k) (bloom_union-returns-clause-exact known)
+    ∙ bloom_union_preserves_right known.args.dst.old known.args.other.now k known.requires.0 known.requires.1 hit

@@ -1,0 +1,75 @@
+//! Verified group-commit WAL batcher with monotonic LSN assignment,
+//! atomic batch flush, and `committed_lsn < next_lsn` invariant.
+
+#![targets("x86_64-linux")]
+
+/// Group-commit WAL state.
+/// `next_lsn` starts at `1`; `committed_lsn` starts at `0`.
+#[derive(Drop)]
+pub struct GroupCommitState {
+    pub committed_lsn: u64,
+    pub next_lsn: u64,
+    pub pending: Vec<u64>,
+}
+
+/// Initializes an empty group-commit batcher (`committed_lsn = 0`, `next_lsn = 1`, `pending = []`).
+#[total]
+pub fn gc_init(s: &mut GroupCommitState)
+    ensures {
+        (s.new.committed_lsn ≡ 0)
+        × (s.new.next_lsn ≡ 1)
+        × (s.new.pending ≡ [])
+    }
+{
+    s.committed_lsn = 0;
+    s.next_lsn = 1;
+    s.pending.clear();
+}
+
+/// Assigns `next_lsn` to a new pending entry and increments `next_lsn`.
+/// Returns `None` if `next_lsn == u64::MAX`.
+#[total]
+pub fn gc_enqueue(s: &mut GroupCommitState) -> Option<u64>
+    requires { s.old.committed_lsn < s.old.next_lsn }
+    ensures lsn_inv { s.new.committed_lsn < s.new.next_lsn }
+    ensures mono { s.old.next_lsn ≤ s.new.next_lsn }
+    ensures committed_unchanged { s.new.committed_lsn ≡ s.old.committed_lsn }
+    ensures some_case {
+        (lsn : ℕ) → result ≡ Some lsn
+        → (lsn ≡ s.old.next_lsn)
+          × (s.new.next_lsn ≡ s.old.next_lsn + 1)
+          × (s.new.pending ≡ s.old.pending ++ [ lsn ])
+    }
+    ensures none_case {
+        result ≡ None
+        → (s.new.next_lsn ≡ s.old.next_lsn)
+          × (s.new.pending ≡ s.old.pending)
+    }
+{
+    if s.next_lsn == u64::MAX {
+        return None;
+    }
+    let lsn = s.next_lsn;
+    s.pending.push(lsn);
+    s.next_lsn += 1;
+    Some(lsn)
+}
+
+/// Flushes all pending entries atomically, advancing `committed_lsn` to `next_lsn - 1`
+/// when `pending` is non-empty. Returns the number of entries flushed.
+#[total]
+pub fn gc_flush(s: &mut GroupCommitState) -> u64
+    requires { s.old.committed_lsn < s.old.next_lsn }
+    ensures lsn_inv { s.new.committed_lsn < s.new.next_lsn }
+    ensures mono { s.old.committed_lsn ≤ s.new.committed_lsn }
+    ensures next_unchanged { s.new.next_lsn ≡ s.old.next_lsn }
+    ensures clears { s.new.pending ≡ [] }
+{
+    if s.pending.is_empty() {
+        return 0;
+    }
+    let count = s.pending.len() as u64;
+    s.pending.clear();
+    s.committed_lsn = s.next_lsn - 1;
+    count
+}

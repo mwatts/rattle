@@ -1,0 +1,23 @@
+-- Specifications for verified database checkpointing and WAL truncation safety.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, min, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub cp_advance_spec : ℕ → ℕ → ℕ → ℕ
+cp_advance_spec cp_lsn committed target =
+    let clamped = min target committed in
+    cond (ltb cp_lsn clamped) clamped cp_lsn
+
+abbrev pub truncate_wal_spec : ℕ → List ℕ → List ℕ
+truncate_wal_spec _ [] = []
+truncate_wal_spec cp_lsn (lsn ∷ rest) =
+    cond (ltb cp_lsn lsn)
+      (lsn ∷ truncate_wal_spec cp_lsn rest)
+      (truncate_wal_spec cp_lsn rest)
+
+abbrev pub contains_lsn : ℕ → List ℕ → Bool
+contains_lsn _ [] = false
+contains_lsn target (lsn ∷ rest) =
+    cond (eqb lsn target) true (contains_lsn target rest)

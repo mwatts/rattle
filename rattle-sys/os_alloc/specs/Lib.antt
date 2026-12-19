@@ -1,0 +1,34 @@
+-- Specifications for a verified bare-metal physical page-frame bitmap allocator.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, true
+from native.List use get_elem?, replicate, set
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub TOTAL_FRAMES : ℕ
+TOTAL_FRAMES = 64
+
+-- Every frame entry is either 0 (free) or 1 (used).
+abbrev pub ValidBitmap : List ℕ → Type 0
+ValidBitmap [] = Unit {0}
+ValidBitmap (b ∷ rest) = ((b ≡ 0) ⊎ (b ≡ 1)) × ValidBitmap rest
+
+abbrev pub free_count_spec : List ℕ → ℕ
+free_count_spec [] = 0
+free_count_spec (b ∷ rest) = cond (eqb b 0) (suc (free_count_spec rest)) (free_count_spec rest)
+
+abbrev pub used_count_spec : List ℕ → ℕ
+used_count_spec [] = 0
+used_count_spec (b ∷ rest) = cond (eqb b 1) (suc (used_count_spec rest)) (used_count_spec rest)
+
+abbrev pub mark_used_spec : List ℕ → ℕ → List ℕ
+mark_used_spec frames idx = set frames idx 1
+
+abbrev pub mark_free_spec : List ℕ → ℕ → List ℕ
+mark_free_spec frames idx = set frames idx 0
+
+abbrev pub alloc_frame_find : List ℕ → ℕ → Option ℕ
+alloc_frame_find [] _ = None
+alloc_frame_find (b ∷ rest) i = cond (eqb b 0) (Some i) (alloc_frame_find rest (suc i))

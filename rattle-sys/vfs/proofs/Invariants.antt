@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.rattle_vfs.crate.given use
+    vfs_lookup-given, vfs_unlink-given, vfs_write-given
+from Rattle.rattle_vfs.specs use VfsEntrySpec, lookup_spec, unlink_spec, write_spec
+from RattleGenerated.Prelude use Bool, drop, false, length, take, true, ◌++◌, ◌≡◌
+from std.List use List
+
+abbrev pub unlink_step : Bool → ℕ → List VfsEntrySpec → List VfsEntrySpec
+unlink_step true _ rest = rest
+unlink_step false name rest = unlink_spec name rest
+
+abbrev pub vfs_lookup {𝓁} : vfs_lookup-given {𝓁, _}
+vfs_lookup = record {
+  lk = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.fs.now)
+      × (lookup_spec (drop now.i now.args.fs.now) now.args.name
+         ≡ lookup_spec now.args.fs.now now.args.name);
+  lk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub vfs_write {𝓁} : vfs_write-given {𝓁, _}
+vfs_write = record {
+  wr = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.fs.old)
+      × (take now.i now.args.fs.old ++ write_spec now.args.name now.args.val (drop now.i now.args.fs.old)
+         ≡ write_spec now.args.name now.args.val now.args.fs.old);
+  wr-measure = λ now. now.n - now.i;
+}
+
+abbrev pub vfs_unlink {𝓁} : vfs_unlink-given {𝓁, _}
+vfs_unlink = record {
+  un = λ now.
+      (now.i ≤ now.n)
+      × (now.n ≡ length now.args.fs.old)
+      × (now.out ++ unlink_step now.removed now.args.name (drop now.i now.args.fs.old)
+         ≡ unlink_spec now.args.name now.args.fs.old);
+  un-measure = λ now. now.n - now.i;
+}

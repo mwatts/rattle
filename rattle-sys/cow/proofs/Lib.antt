@@ -1,0 +1,104 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.rattle_cow.crate.needs use
+    cow_get-lk-preserved-goal, cow_get-returns-goal, cow_get-returns-then-key-key-goal,
+    cow_set-cpy-preserved-goal, cow_set-returns-goal,
+    cow_snapshot-returns-goal, cow_snapshot-snap-preserved-goal
+from Rattle.rattle_cow.specs use EntrySpec, cow_get_spec, cow_set_spec
+from RattleGenerated.Prelude use Bool, Some, drop, eqb, false, length, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop_of_length-le, take-length
+from std.List use List, [], append-nil, append_assoc
+from std.Path use ap, refl, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Named CoW Snapshot Store Theorems
+
+pub get_after_set : (snap : List EntrySpec) (k v : ℕ)
+    → cow_get_spec (cow_set_spec snap k v) k ≡ Some v
+get_after_set [] k v = grind_qf
+get_after_set (e ∷ rest) k v =
+    let ih = get_after_set rest k v in
+    grind_qf ih
+
+pub get_other_preserved : (snap : List EntrySpec) (k v q : ℕ)
+    → k ≢ q
+    → cow_get_spec (cow_set_spec snap k v) q ≡ cow_get_spec snap q
+get_other_preserved [] k v q ne = grind_qf ne
+get_other_preserved (e ∷ rest) k v q ne =
+    let ih = get_other_preserved rest k v q ne in
+    grind_qf (ne, ih)
+
+pub snapshot_immutable : (snap : List EntrySpec) (k v : ℕ)
+    → (cow_get_spec (cow_set_spec snap k v) k ≡ Some v)
+      × ((q : ℕ) → k ≢ q → cow_get_spec (cow_set_spec snap k v) q ≡ cow_get_spec snap q)
+snapshot_immutable snap k v =
+    (get_after_set snap k v, λ q ne. get_other_preserved snap k v q ne)
+
+-- ---- Crate goal proofs
+
+pub cow_get-lk-preserved {𝓁} : cow_get-lk-preserved-goal {𝓁}
+cow_get-lk-preserved known =
+    let ih = known.lk.invariant in
+    let xs = known.args.snap.now in
+    let i = known.lk.i in
+    let d_step : drop i xs ≡ known.element-snap.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-snap.is in
+    (omega only (known.lk-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.if-key-key.is))
+
+pub cow_get-returns-then-key-key {𝓁} : cow_get-returns-then-key-key-goal {𝓁}
+cow_get-returns-then-key-key known =
+    let ih = known.lk.invariant in
+    let xs = known.args.snap.now in
+    let i = known.lk.i in
+    let d_step : drop i xs ≡ known.element-snap.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-snap.is in
+    sym (sym ih.2 ∙ ap (λ ys. cow_get_spec ys known.args.key) d_step ∙ grind_qf (known.fields_of-e.is, known.if-key-key.is))
+
+pub cow_get-returns {𝓁} : cow_get-returns-goal {𝓁}
+cow_get-returns known =
+    let ih = known.lk.invariant in
+    let xs = known.args.snap.now in
+    let i_eq : known.lk.i ≡ length xs = omega only (known.lk-test.is, ih.0, ih.1) in
+    let d_nil : drop known.lk.i xs ≡ [] = drop_of_length-le xs {i = known.lk.i} (omega only i_eq) in
+    sym (sym ih.2 ∙ ap (λ ys. cow_get_spec ys known.args.key) d_nil)
+
+pub cow_set-cpy-preserved {𝓁} : cow_set-cpy-preserved-goal {𝓁}
+cow_set-cpy-preserved known =
+    let ih = known.cpy.invariant in
+    let xs = known.args.snap.now in
+    let i = known.cpy.i in
+    let d_step : drop i xs ≡ known.element-snap.value ∷ drop (i + 1) xs =
+      drop_next xs i known.element-snap.is in
+    (omega only (known.cpy-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-e.is, known.after-if-not-replaced, append_assoc, append-nil))
+
+pub cow_set-returns {𝓁} : cow_set-returns-goal {𝓁}
+cow_set-returns known =
+    let ih = known.cpy.invariant in
+    let xs = known.args.snap.now in
+    let i_eq : known.cpy.i ≡ length xs = omega only (known.cpy-test.is, ih.0, ih.1) in
+    let d_nil : drop known.cpy.i xs ≡ [] = drop_of_length-le xs {i = known.cpy.i} (omega only i_eq) in
+    grind (ih.2, d_nil, known.if-not-replaced-2, append-nil)
+
+pub cow_snapshot-snap-preserved {𝓁} : cow_snapshot-snap-preserved-goal {𝓁}
+cow_snapshot-snap-preserved known =
+    let ih = known.snap.invariant in
+    let xs = known.args.snap.now in
+    let i = known.snap.i in
+    let tk_step : take known.i.result xs ≡ take i xs ++ [ known.element-snap.value ] =
+      ap (λ m. take m xs) known.i.is ∙ take_next xs i known.element-snap.is in
+    (omega only (known.snap-test.is, known.i.is), ih.1,
+      grind (known.push.ensures.value, ih.2, tk_step))
+
+pub cow_snapshot-returns {𝓁} : cow_snapshot-returns-goal {𝓁}
+cow_snapshot-returns known =
+    let ih = known.snap.invariant in
+    let xs = known.args.snap.now in
+    let i_eq : known.snap.i ≡ length xs = omega only (known.snap-test.is, ih.0, ih.1) in
+    ih.2 ∙ ap (λ m. take m xs) i_eq ∙ take-length xs

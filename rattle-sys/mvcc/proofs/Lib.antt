@@ -1,0 +1,200 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rattle_mvcc.crate.needs use
+    mvcc_gc-gc-preserved-goal, mvcc_gc-returns-goal,
+    mvcc_put-ins-preserved-goal, mvcc_put-returns-goal,
+    mvcc_read-rd-preserved-goal, mvcc_read-returns-goal,
+    mvcc_read-returns-then-ts-read_ts-goal
+from Rattle.rattle_mvcc.specs use
+    DescendingTs, gc_spec, insert_step_spec, insert_ver_spec, read_spec
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop_of_length-le, get_elem?
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Semantic MVCC theorems
+
+head_lt_insert : (ts val : ℕ) (prev : ℕ) (vs : List (ℕ × ℕ))
+    → ts < prev
+    → ((h : ℕ × ℕ) (rest : List (ℕ × ℕ)) → vs ≡ h ∷ rest → h.0 < prev)
+    → (h : ℕ × ℕ) (rest : List (ℕ × ℕ)) → insert_ver_spec ts val vs ≡ h ∷ rest → h.0 < prev
+head_lt_insert ts val prev [] ts_lt _ h _ eq =
+    grind_qf (ts_lt, eq)
+head_lt_insert ts val prev (entry ∷ es) ts_lt h_lt h _ eq =
+    let e_lt : entry.0 < prev = h_lt entry es refl in
+    grind_qf (ts_lt, e_lt, eq)
+
+pub insert_preserves_descending : (ts val : ℕ) (vs : List (ℕ × ℕ))
+    → DescendingTs vs
+    → DescendingTs (insert_ver_spec ts val vs)
+insert_preserves_descending ts val [] _ = tt
+insert_preserves_descending ts val (entry ∷ []) _ = grind_qf
+insert_preserves_descending ts val (a ∷ b ∷ rest) (b_lt_a, desc_br) =
+    let ih = insert_preserves_descending ts val (b ∷ rest) desc_br in
+    elim (ltb a.0 ts) as (λ flag.
+        ltb a.0 ts ≡ flag →
+        DescendingTs
+          (cond flag
+            ((ts, val) ∷ a ∷ b ∷ rest)
+            (cond (eqb a.0 ts)
+              ((ts, val) ∷ b ∷ rest)
+              (a ∷ insert_ver_spec ts val (b ∷ rest))))) [
+      | true ↦ λ h1. (grind_qf h1, (b_lt_a, desc_br))
+      | false ↦ λ h1.
+          elim (eqb a.0 ts) as (λ flag2.
+              eqb a.0 ts ≡ flag2 →
+              DescendingTs
+                (cond flag2
+                  ((ts, val) ∷ b ∷ rest)
+                  (a ∷ insert_ver_spec ts val (b ∷ rest)))) [
+            | true ↦ λ h2. (grind_qf (h2, b_lt_a), desc_br)
+            | false ↦ λ h2.
+                let ts_lt_a : ts < a.0 = grind_qf (h1, h2) in
+                elim (insert_ver_spec ts val (b ∷ rest)) as (λ res.
+                    insert_ver_spec ts val (b ∷ rest) ≡ res → DescendingTs res → DescendingTs (a ∷ res)) [
+                  | [] ↦ λ _ _. tt
+                  | h ∷ r ↦ λ heq hdesc.
+                      let h_lt_a : h.0 < a.0 =
+                        head_lt_insert ts val a.0 (b ∷ rest) ts_lt_a (λ x _ xeq. grind_qf (b_lt_a, xeq)) h r heq in
+                      (h_lt_a, hdesc)
+                ] refl ih
+          ] refl
+    ] refl
+
+head_lt_gc : (min_ts prev : ℕ) (vs : List (ℕ × ℕ))
+    → ((h : ℕ × ℕ) (rest : List (ℕ × ℕ)) → vs ≡ h ∷ rest → h.0 < prev)
+    → (h : ℕ × ℕ) (rest : List (ℕ × ℕ)) → gc_spec min_ts vs ≡ h ∷ rest → h.0 < prev
+head_lt_gc _ _ [] _ _ _ eq = absurd (grind only eq)
+head_lt_gc min_ts prev (entry ∷ es) h_lt h _ eq =
+    let e_lt : entry.0 < prev = h_lt entry es refl in
+    grind_qf (e_lt, eq)
+
+pub gc_preserves_descending : (min_ts : ℕ) (vs : List (ℕ × ℕ))
+    → DescendingTs vs
+    → DescendingTs (gc_spec min_ts vs)
+gc_preserves_descending _ [] _ = tt
+gc_preserves_descending _ (_ ∷ []) _ = grind_qf
+gc_preserves_descending min_ts (a ∷ b ∷ rest) (b_lt_a, desc_br) =
+    let ih = gc_preserves_descending min_ts (b ∷ rest) desc_br in
+    elim (ltb min_ts a.0) as (λ flag.
+        DescendingTs
+          (cond flag
+            (a ∷ gc_spec min_ts (b ∷ rest))
+            [ a ])) [
+      | false ↦ tt
+      | true ↦
+          elim (gc_spec min_ts (b ∷ rest)) as (λ res.
+              gc_spec min_ts (b ∷ rest) ≡ res → DescendingTs res → DescendingTs (a ∷ res)) [
+            | [] ↦ λ _ _. tt
+            | h ∷ r ↦ λ heq hdesc.
+                let h_lt_a : h.0 < a.0 =
+                  head_lt_gc min_ts a.0 (b ∷ rest) (λ x _ xeq. grind_qf (b_lt_a, xeq)) h r heq in
+                (h_lt_a, hdesc)
+          ] refl ih
+    ]
+
+desc_tail : (entry : ℕ × ℕ) (rest : List (ℕ × ℕ))
+    → DescendingTs (entry ∷ rest)
+    → DescendingTs rest
+desc_tail _ [] _ = tt
+desc_tail _ (_ ∷ _) (_, d) = d
+
+pub read_after_write_ts : (ts val : ℕ) (vs : List (ℕ × ℕ))
+    → DescendingTs vs
+    → read_spec (insert_ver_spec ts val vs) ts ≡ Some val
+read_after_write_ts ts val [] _ = grind_qf
+read_after_write_ts ts val (entry ∷ rest) desc =
+    let ih = read_after_write_ts ts val rest (desc_tail entry rest desc) in
+    grind_qf ih
+
+pub gc_preserves_visible : (min_ts read_ts : ℕ) (vs : List (ℕ × ℕ))
+    → min_ts ≤ read_ts
+    → read_spec (gc_spec min_ts vs) read_ts ≡ read_spec vs read_ts
+gc_preserves_visible _ _ [] _ = refl
+gc_preserves_visible min_ts read_ts (entry ∷ rest) min_le =
+    let ih = gc_preserves_visible min_ts read_ts rest min_le in
+    grind_qf (min_le, ih)
+
+-- ---- Crate goal proofs
+
+pub mvcc_put-ins-preserved {𝓁} : mvcc_put-ins-preserved-goal {𝓁}
+mvcc_put-ins-preserved known =
+    let ih = known.ins.invariant in
+    let vs = known.args.chain.old in
+    let i = known.ins.i in
+    let elem = known.element-value.value in
+    let d_step : drop i vs ≡ elem ∷ drop (i + 1) vs =
+      drop_next vs i (subst (λ xs. get_elem? xs i ≡ Some elem) known.deref-entry.ensures.value known.element-value.is) in
+    (omega only (known.ins-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, append_assoc, append-nil))
+
+pub mvcc_put-returns {𝓁} : mvcc_put-returns-goal {𝓁}
+mvcc_put-returns known =
+    let ih = known.ins.invariant in
+    let vs = known.args.chain.old in
+    let i_eq : known.ins.i ≡ length vs = omega only (known.ins-test.is, ih.0, ih.1) in
+    let d_nil : drop known.ins.i vs ≡ [] = drop_of_length-le vs {i = known.ins.i} (omega only i_eq) in
+    grind (known.end-chain, ih.2, d_nil, append-nil)
+
+pub mvcc_read-rd-preserved {𝓁} : mvcc_read-rd-preserved-goal {𝓁}
+mvcc_read-rd-preserved known =
+    let ih = known.rd.invariant in
+    let vs = known.args.chain.now in
+    let i = known.rd.i in
+    let elem = known.element-chain.value in
+    let d_step : drop i vs ≡ elem ∷ drop (i + 1) vs =
+      drop_next vs i known.element-chain.is in
+    (omega only (known.rd-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, known.fields_of-entry.is, known.if-ts-read_ts.is))
+
+pub mvcc_read-returns-then-ts-read_ts {𝓁} : mvcc_read-returns-then-ts-read_ts-goal {𝓁}
+mvcc_read-returns-then-ts-read_ts known =
+    let ih = known.rd.invariant in
+    let vs = known.args.chain.now in
+    let i = known.rd.i in
+    let elem = known.element-chain.value in
+    let d_step : drop i vs ≡ elem ∷ drop (i + 1) vs =
+      drop_next vs i known.element-chain.is in
+    sym (sym ih.2 ∙ ap (λ xs. read_spec xs known.args.read_ts) d_step ∙ grind_qf (known.fields_of-entry.is, known.if-ts-read_ts.is))
+
+pub mvcc_read-returns {𝓁} : mvcc_read-returns-goal {𝓁}
+mvcc_read-returns known =
+    let ih = known.rd.invariant in
+    let vs = known.args.chain.now in
+    let i_eq : known.rd.i ≡ length vs = omega only (known.rd-test.is, ih.0, ih.1) in
+    let d_nil : drop known.rd.i vs ≡ [] = drop_of_length-le vs {i = known.rd.i} (omega only i_eq) in
+    sym (sym (ih.2) ∙ ap (λ xs. read_spec xs known.args.read_ts) d_nil)
+
+pub mvcc_gc-gc-preserved {𝓁} : mvcc_gc-gc-preserved-goal {𝓁}
+mvcc_gc-gc-preserved known =
+    let ih = known.gc.invariant in
+    let vs = known.args.chain.old in
+    let i = known.gc.i in
+    let elem = known.element-value.value in
+    let d_step : drop i vs ≡ elem ∷ drop (i + 1) vs =
+      drop_next vs i (subst (λ xs. get_elem? xs i ≡ Some elem) known.deref-entry.ensures.value known.element-value.is) in
+    (omega only (known.gc-test.is, known.i.is), ih.1,
+      grind (ih.2, d_step, known.i.is, append_assoc, append-nil))
+
+pub mvcc_gc-returns {𝓁} : mvcc_gc-returns-goal {𝓁}
+mvcc_gc-returns known =
+    let ih = known.gc.invariant in
+    let vs = known.args.chain.old in
+    elim known.after-gc.branch [
+      | inl w ↦
+          let elem = w.element-value.value in
+          let d_step : drop known.gc.i vs ≡ elem ∷ drop (known.gc.i + 1) vs =
+            drop_next vs known.gc.i (subst (λ xs. get_elem? xs known.gc.i ≡ Some elem) w.deref-entry.ensures.value w.element-value.is) in
+          grind (known.end-chain, w.out-is, w.push.ensures.value, ih.2, d_step, append-nil, w.fields_of-entry.is, w.if-ts-min_active_ts.is)
+      | inr w ↦
+          let i_eq : known.gc.i ≡ length vs = omega only (w.gc-test.is, ih.0, ih.1) in
+          let d_nil : drop known.gc.i vs ≡ [] = drop_of_length-le vs {i = known.gc.i} (omega only i_eq) in
+          grind (known.end-chain, w.out-is, ih.2, d_nil, append-nil)
+    ]

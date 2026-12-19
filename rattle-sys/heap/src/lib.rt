@@ -1,0 +1,93 @@
+//! Verified fixed-block slab / free-list allocator (`SLAB_CAP = 16`).
+
+#![targets("x86_64-linux")]
+
+ghost {
+    from native.List use get_elem?, set
+};
+
+pub const SLAB_CAP: usize = 16;
+
+/// Slab allocator state holding a 16-slot allocation flag array and a LIFO free list.
+#[derive(Drop)]
+pub struct SlabState {
+    pub used: [u8; 16],
+    pub free_list: Vec<usize>,
+}
+
+/// Initializes all 16 slab slots as free (`0`) and populates `free_list` with `15..=0`.
+#[total]
+pub fn slab_init(s: &mut SlabState)
+    ensures { length s.new.used ≡ 16 }
+{
+    s.used = [0u8; 16];
+    s.free_list.clear();
+    let mut i: usize = SLAB_CAP;
+    'fill: while i > 0 {
+        i -= 1;
+        s.free_list.push(i);
+    }
+}
+
+/// Allocates a free slab slot from `free_list`, marking it used (`1`).
+/// Returns `None` if exhausted.
+#[total]
+pub fn slab_alloc(s: &mut SlabState) -> Option<usize>
+    ensures none_case { result ≡ None → s.new.used ≡ s.old.used }
+    ensures some_case {
+        (idx : ℕ) → result ≡ Some idx
+        → (idx < 16)
+          × (get_elem? s.old.used idx ≡ Some 0)
+          × (s.new.used ≡ set s.old.used idx 1)
+    }
+{
+    let Some(idx) = s.free_list.pop() else {
+        return None;
+    };
+    if idx >= SLAB_CAP {
+        return None;
+    }
+    if s.used[idx] != 0 {
+        return None;
+    }
+    s.used[idx] = 1;
+    Some(idx)
+}
+
+/// Frees allocated slab slot `idx`, returning `false` on out-of-bounds or double-free.
+#[total]
+pub fn slab_free(s: &mut SlabState, idx: usize) -> bool
+    ensures ok {
+        result ≡ true
+        → (idx < 16)
+          × (get_elem? s.old.used idx ≡ Some 1)
+          × (s.new.used ≡ set s.old.used idx 0)
+    }
+    ensures err { result ≡ false → s.new.used ≡ s.old.used }
+{
+    if idx >= SLAB_CAP {
+        return false;
+    }
+    if s.used[idx] != 1 {
+        return false;
+    }
+    s.used[idx] = 0;
+    s.free_list.push(idx);
+    true
+}
+
+/// Counts the number of currently allocated (`1`) slab slots.
+#[total]
+pub fn slab_used_count(s: &SlabState) -> usize
+    ensures { result ≤ 16 }
+{
+    let mut cnt: usize = 0;
+    let mut i: usize = 0;
+    'cnt: while i < SLAB_CAP {
+        if s.used[i] == 1 {
+            cnt += 1;
+        }
+        i += 1;
+    }
+    cnt
+}

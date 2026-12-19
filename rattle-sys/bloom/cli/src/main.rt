@@ -1,0 +1,104 @@
+//! CLI driver for the verified 256-bit Bloom filter (`rattle_bloom`).
+
+#![targets("x86_64-linux")]
+
+use rattle_bloom::{BLOOM_BYTES, bloom_init, bloom_insert, bloom_may_contain, bloom_union};
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+#[unconfined]
+fn read_filter(path: &str) -> io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut file = opts.open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[unconfined]
+fn write_filter(path: &str, buf: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    let mut file = opts.open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(buf)?;
+    file.set_len(buf.len() as u64)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = env::args();
+    let _prog = args.next_bytes();
+    let Some(cmd) = args.next_bytes() else {
+        eprintln!("usage: bloom_cli <init|insert|query|union> <path> ...");
+        return 2;
+    };
+    let Some(pb) = args.next_bytes() else { return 2; };
+    let Ok(path) = core::str::from_utf8(pb) else { return 2; };
+
+    if cmd == b"init" {
+        let mut buf = [0u8; 32];
+        bloom_init(&mut buf);
+        if write_filter(path, &buf).is_err() {
+            return 1;
+        }
+        println!("initialized");
+        return 0;
+    }
+
+    if cmd == b"insert" {
+        let Some(key) = args.next_bytes() else { return 2; };
+        let Ok(mut buf) = read_filter(path) else { return 1; };
+        let s = buf.as_mut_slice();
+        if s.len() != BLOOM_BYTES {
+            return 1;
+        }
+        bloom_insert(s, key);
+        if write_filter(path, buf.as_slice()).is_err() {
+            return 1;
+        }
+        println!("inserted");
+        return 0;
+    }
+
+    if cmd == b"query" {
+        let Some(key) = args.next_bytes() else { return 2; };
+        let Ok(buf) = read_filter(path) else { return 1; };
+        let s = buf.as_slice();
+        if s.len() != BLOOM_BYTES {
+            return 1;
+        }
+        if bloom_may_contain(s, key) {
+            println!("MAY_CONTAIN");
+        } else {
+            println!("DEFINITELY_ABSENT");
+        }
+        return 0;
+    }
+
+    if cmd == b"union" {
+        let Some(other_pb) = args.next_bytes() else { return 2; };
+        let Ok(other_path) = core::str::from_utf8(other_pb) else { return 2; };
+        let Ok(mut dst) = read_filter(path) else { return 1; };
+        let Ok(other) = read_filter(other_path) else { return 1; };
+        let ds = dst.as_mut_slice();
+        let os = other.as_slice();
+        if ds.len() != BLOOM_BYTES || os.len() != BLOOM_BYTES {
+            return 1;
+        }
+        bloom_union(ds, os);
+        if write_filter(path, dst.as_slice()).is_err() {
+            return 1;
+        }
+        println!("unioned");
+        return 0;
+    }
+
+    eprintln!("bloom_cli: unknown command");
+    2
+}

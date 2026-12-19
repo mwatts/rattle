@@ -1,0 +1,93 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.rattle_ipc.crate.needs use
+    ipc_recv-pop-preserved-goal,
+    ipc_recv-returns-clause-bounded-goal,
+    ipc_recv-returns-clause-some_case-goal
+from Rattle.rattle_ipc.specs use
+    IPC_CAP, IpcSpec, ipc_recv_spec, ipc_send_spec
+from RattleGenerated.Prelude use None, Some, drop, false, length, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop_of_length-le, get_elem?, length-append, length-drop
+from std.List use [], append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Named Capability-Checked IPC Safety Theorems
+
+pub capability_required_send : (sc rc : ℕ) (q : _) (sender_cap msg : ℕ)
+    → sender_cap ≢ sc
+    → ipc_send_spec ((sc, rc), q) sender_cap msg ≡ (((sc, rc), q), false)
+capability_required_send sc rc q sender_cap msg ne =
+    grind_qf ne
+
+pub capability_required_recv : (sc rc : ℕ) (q : _) (recv_cap : ℕ)
+    → recv_cap ≢ rc
+    → ipc_recv_spec ((sc, rc), q) recv_cap ≡ (((sc, rc), q), None)
+capability_required_recv sc rc [] recv_cap _ = refl
+capability_required_recv sc rc (msg ∷ rest) recv_cap ne =
+    grind_qf ne
+
+pub fifo_delivery_send : (sc rc : ℕ) (q : _) (msg : ℕ)
+    → 0 < sc
+    → length q < IPC_CAP
+    → ipc_send_spec ((sc, rc), q) sc msg ≡ (((sc, rc), q ++ [ msg ]), true)
+fifo_delivery_send sc rc q msg pos lt =
+    grind_qf (pos, lt)
+
+pub fifo_delivery_recv : (sc rc : ℕ) (msg : ℕ) (rest : _)
+    → 0 < rc
+    → ipc_recv_spec ((sc, rc), msg ∷ rest) rc ≡ (((sc, rc), rest), Some msg)
+fifo_delivery_recv sc rc msg rest pos =
+    grind_qf pos
+
+pub bounded_channel_send : (s : IpcSpec) (sender_cap msg : ℕ)
+    → length s.1 ≤ IPC_CAP
+    → length (ipc_send_spec s sender_cap msg).0.1 ≤ IPC_CAP
+bounded_channel_send ((sc, rc), q) sender_cap msg le =
+    grind_qf (le, length-append q [ msg ])
+
+pub bounded_channel_recv : (s : IpcSpec) (recv_cap : ℕ)
+    → length s.1 ≤ IPC_CAP
+    → length (ipc_recv_spec s recv_cap).0.1 ≤ IPC_CAP
+bounded_channel_recv ((sc, rc), []) _ _ = omega only
+bounded_channel_recv ((sc, rc), msg ∷ rest) recv_cap le =
+    grind_qf le
+
+-- ---- Crate goal proofs
+
+pub ipc_recv-pop-preserved {𝓁} : ipc_recv-pop-preserved-goal {𝓁}
+ipc_recv-pop-preserved known =
+    let ih = known.pop.invariant in
+    let xs = known.args.ch.old.queue in
+    let i = known.pop.i in
+    let elem = known.element-value-2.value in
+    let d_step : drop i xs ≡ elem ∷ drop (i + 1) xs =
+      drop_next xs i (subst (λ ys. get_elem? ys i ≡ Some elem) known.deref.ensures.value known.element-value-2.is) in
+    (omega only (ih.0, known.i.is), omega only (known.pop-test.is, known.i.is), ih.2,
+      grind (known.push.ensures.value, ih.3, d_step, known.i.is, append_assoc))
+
+pub ipc_recv-returns-clause-bounded {𝓁} : ipc_recv-returns-clause-bounded-goal {𝓁}
+ipc_recv-returns-clause-bounded known =
+    let ih = known.pop.invariant in
+    let xs = known.args.ch.old.queue in
+    let i_eq : known.pop.i ≡ length xs = omega only (known.pop-test.is, ih.1, ih.2) in
+    let d_nil : drop known.pop.i xs ≡ [] = drop_of_length-le xs {i = known.pop.i} (omega only i_eq) in
+    let eq_tail : known.args.ch.new.queue ≡ drop 1 xs =
+      grind (known.end-ch, ih.3, d_nil, append-nil) in
+    omega only (ap length eq_tail, length-drop 1 xs, known.requires)
+
+pub ipc_recv-returns-clause-some_case {𝓁} : ipc_recv-returns-clause-some_case-goal {𝓁}
+ipc_recv-returns-clause-some_case known _ eq =
+    let ih = known.pop.invariant in
+    let xs = known.args.ch.old.queue in
+    let i_eq : known.pop.i ≡ length xs = omega only (known.pop-test.is, ih.1, ih.2) in
+    let d_nil : drop known.pop.i xs ≡ [] = drop_of_length-le xs {i = known.pop.i} (omega only i_eq) in
+    let d0 : drop 0 xs ≡ known.element-value.value ∷ drop 1 xs =
+      drop_next xs 0 (subst (λ ys. get_elem? ys 0 ≡ Some known.element-value.value) known.deref-msg.ensures.value known.element-value.is) in
+    (omega only known.if-recv_cap-eq0,
+     grind known.if-recv_cap-eq0,
+     grind (known.end-ch, ih.3, d_nil, d0, eq, append-nil))

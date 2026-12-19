@@ -1,0 +1,87 @@
+//! Verified database checkpointing and WAL truncation safety.
+
+#![targets("x86_64-linux")]
+
+/// Checkpoint & WAL state.
+#[derive(Drop)]
+pub struct CheckpointState {
+    pub cp_lsn: u64,
+    pub committed_lsn: u64,
+    pub wal_lsns: Vec<u64>,
+}
+
+/// Initializes an empty checkpoint state (`cp_lsn = 0`, `committed_lsn = 0`, `wal_lsns = []`).
+#[total]
+pub fn cp_init(s: &mut CheckpointState)
+    ensures {
+        (s.new.cp_lsn ≡ 0)
+        × (s.new.committed_lsn ≡ 0)
+        × (s.new.wal_lsns ≡ [])
+    }
+{
+    s.cp_lsn = 0;
+    s.committed_lsn = 0;
+    s.wal_lsns.clear();
+}
+
+/// Appends a committed WAL record LSN, advancing `committed_lsn` monotonically.
+#[total]
+pub fn cp_append(s: &mut CheckpointState, lsn: u64)
+    requires { s.old.cp_lsn ≤ s.old.committed_lsn }
+    ensures { s.new.cp_lsn ≤ s.new.committed_lsn }
+    ensures { s.new.wal_lsns ≡ s.old.wal_lsns ++ [ lsn ] }
+{
+    s.wal_lsns.push(lsn);
+    if lsn > s.committed_lsn {
+        s.committed_lsn = lsn;
+    }
+}
+
+/// Advances `cp_lsn` monotonically up to `min(target, committed_lsn)`.
+#[total]
+pub fn cp_advance(s: &mut CheckpointState, target: u64) -> u64
+    requires { s.old.cp_lsn ≤ s.old.committed_lsn }
+    ensures mono { s.old.cp_lsn ≤ s.new.cp_lsn }
+    ensures le_committed { s.new.cp_lsn ≤ s.new.committed_lsn }
+    ensures committed_unchanged { s.new.committed_lsn ≡ s.old.committed_lsn }
+    ensures wal_unchanged { s.new.wal_lsns ≡ s.old.wal_lsns }
+    ensures ret_eq { result ≡ s.new.cp_lsn }
+    ensures exact {
+        s.new.cp_lsn ≡ specs.cp_advance_spec s.old.cp_lsn s.old.committed_lsn target
+    }
+{
+    let clamped = if target < s.committed_lsn {
+        target
+    } else {
+        s.committed_lsn
+    };
+    if clamped > s.cp_lsn {
+        s.cp_lsn = clamped;
+    }
+    s.cp_lsn
+}
+
+/// Truncates all WAL entries with `lsn <= cp_lsn`, retaining every entry with `lsn > cp_lsn`.
+/// Returns the number of truncated entries.
+#[total]
+pub fn cp_truncate_wal(s: &mut CheckpointState) -> usize
+    ensures exact { s.new.wal_lsns ≡ specs.truncate_wal_spec s.old.cp_lsn s.old.wal_lsns }
+    ensures cp_unchanged { s.new.cp_lsn ≡ s.old.cp_lsn }
+    ensures committed_unchanged { s.new.committed_lsn ≡ s.old.committed_lsn }
+{
+    let n = s.wal_lsns.len();
+    let mut kept: Vec<u64> = Vec::new();
+    let mut dropped: usize = 0;
+    let mut i: usize = 0;
+    'trunc: while i < n {
+        let lsn = s.wal_lsns[i];
+        if lsn > s.cp_lsn {
+            kept.push(lsn);
+        } else {
+            dropped += 1;
+        }
+        i += 1;
+    }
+    s.wal_lsns = kept;
+    dropped
+}

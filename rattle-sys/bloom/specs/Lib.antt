@@ -1,0 +1,48 @@
+-- Specifications for a verified 256-bit (32-byte) Bloom filter with k = 3 CRC32C-derived hashes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.rattle_sys.specs use crc32c_bytes
+from RattleGenerated.Prelude use Bool, None, Option, Some, bit_and, bit_or, cond, drop, eqb, false, length, ltb, take, true, ◌&&◌, ◌||◌
+from native.Bits use test_bit
+from native.List use get_elem?, get_or, replicate, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub BLOOM_BYTES : ℕ
+BLOOM_BYTES = 32
+
+abbrev pub BLOOM_BITS : ℕ
+BLOOM_BITS = 256
+
+abbrev pub hash_pos_0 : List ℕ → ℕ
+hash_pos_0 key = crc32c_bytes key % 256
+
+abbrev pub hash_pos_1 : List ℕ → ℕ
+hash_pos_1 key = (crc32c_bytes key / 256) % 256
+
+abbrev pub hash_pos_2 : List ℕ → ℕ
+hash_pos_2 key = (hash_pos_0 key + hash_pos_1 key) % 256
+
+abbrev pub get_bit_spec : List ℕ → ℕ → Bool
+get_bit_spec filter pos = test_bit (get_or filter (pos / 8) 0) (pos % 8)
+
+abbrev pub set_bit_spec : List ℕ → ℕ → List ℕ
+set_bit_spec filter pos =
+    let idx = pos / 8 in
+    let bit = pos % 8 in
+    set filter idx (bit_or (get_or filter idx 0) (2 ^ bit))
+
+abbrev pub bloom_insert_spec : List ℕ → List ℕ → List ℕ
+bloom_insert_spec filter key =
+    set_bit_spec (set_bit_spec (set_bit_spec filter (hash_pos_0 key)) (hash_pos_1 key)) (hash_pos_2 key)
+
+abbrev pub bloom_may_contain_spec : List ℕ → List ℕ → Bool
+bloom_may_contain_spec filter key =
+    get_bit_spec filter (hash_pos_0 key)
+    && get_bit_spec filter (hash_pos_1 key)
+    && get_bit_spec filter (hash_pos_2 key)
+
+abbrev pub bloom_union_spec : List ℕ → List ℕ → List ℕ
+bloom_union_spec [] _ = []
+bloom_union_spec (_ ∷ _) [] = []
+bloom_union_spec (a ∷ xs) (b ∷ ys) = bit_or a b ∷ bloom_union_spec xs ys

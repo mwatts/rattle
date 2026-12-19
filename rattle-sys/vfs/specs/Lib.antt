@@ -1,0 +1,30 @@
+-- Specifications for a verified in-memory virtual filesystem (inode & directory table).
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub VfsEntrySpec : Type 0
+VfsEntrySpec = ℕ × ℕ
+
+abbrev pub contains_name : ℕ → List VfsEntrySpec → Bool
+contains_name _ [] = false
+contains_name name (e ∷ rest) = cond (eqb e.0 name) true (contains_name name rest)
+
+abbrev pub NoDupNames : List VfsEntrySpec → Type 0
+NoDupNames [] = Unit {0}
+NoDupNames (e ∷ rest) = (contains_name e.0 rest ≡ false) × NoDupNames rest
+
+abbrev pub lookup_spec : List VfsEntrySpec → ℕ → Option ℕ
+lookup_spec [] _ = None
+lookup_spec (e ∷ rest) name = cond (eqb e.0 name) (Some e.1) (lookup_spec rest name)
+
+abbrev pub unlink_spec : ℕ → List VfsEntrySpec → List VfsEntrySpec
+unlink_spec _ [] = []
+unlink_spec name (e ∷ rest) = cond (eqb e.0 name) rest (e ∷ unlink_spec name rest)
+
+abbrev pub write_spec : ℕ → ℕ → List VfsEntrySpec → List VfsEntrySpec
+write_spec _ _ [] = []
+write_spec name val (e ∷ rest) =
+    cond (eqb e.0 name) ((name, val) ∷ rest) (e ∷ write_spec name val rest)

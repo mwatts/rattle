@@ -1,0 +1,42 @@
+-- Specifications for a verified shared/exclusive (reader-writer) lock manager.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, ltb, true, ◌&&◌, ◌≢◌
+from std.Path use ◌≡◌
+
+abbrev pub MAX_READERS : ℕ
+MAX_READERS = 2 ^ 64 - 1
+
+-- Lock state: (readers, writer_id). writer_id == 0 means no exclusive writer holds the lock.
+abbrev pub LockSpec : Type 0
+LockSpec = ℕ × ℕ
+
+abbrev pub MutualExclusion : LockSpec → Type 0
+MutualExclusion (readers, writer_id) = writer_id ≢ 0 → readers ≡ 0
+
+abbrev pub lock_init_spec : LockSpec
+lock_init_spec = (0, 0)
+
+abbrev pub lock_acquire_shared_spec : LockSpec → (LockSpec × Bool)
+lock_acquire_shared_spec (readers, writer_id) =
+    cond (eqb writer_id 0 && ltb readers MAX_READERS)
+      ((readers + 1, writer_id), true)
+      ((readers, writer_id), false)
+
+abbrev pub lock_acquire_exclusive_spec : LockSpec → ℕ → (LockSpec × Bool)
+lock_acquire_exclusive_spec (readers, writer_id) wid =
+    cond (ltb 0 wid && eqb writer_id 0 && eqb readers 0)
+      ((readers, wid), true)
+      ((readers, writer_id), false)
+
+abbrev pub lock_release_shared_spec : LockSpec → (LockSpec × Bool)
+lock_release_shared_spec (readers, writer_id) =
+    cond (ltb 0 readers)
+      ((readers - 1, writer_id), true)
+      ((readers, writer_id), false)
+
+abbrev pub lock_release_exclusive_spec : LockSpec → ℕ → (LockSpec × Bool)
+lock_release_exclusive_spec (readers, writer_id) wid =
+    cond (ltb 0 wid && eqb writer_id wid)
+      ((readers, 0), true)
+      ((readers, writer_id), false)

@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.btree_cli.crate.needs use
+    is_sorted_keys-chk-init-goal, is_sorted_keys-chk-preserved-goal,
+    is_sorted_keys-returns-goal, is_sorted_keys-returns-then-n-le1-goal
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.rattle_btree.specs use SortedKeys
+from RattleGenerated.Prelude use Some, length, take, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?, take-length
+from std.List use List, []
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+sorted_take_snoc : (xs : List ℕ) (m a b : ℕ)
+    → SortedKeys (take (suc m) xs)
+    → get_elem? xs m ≡ Some a
+    → a < b
+    → SortedKeys (take (suc m) xs ++ [ b ])
+sorted_take_snoc [] _ _ _ _ eq _ = absurd (grind only eq)
+sorted_take_snoc (x ∷ []) zero a b _ eq ab =
+    let xa : x ≡ a = grind only eq in
+    (omega only (xa, ab), tt)
+sorted_take_snoc (_ ∷ []) (suc _) _ _ _ eq _ = absurd (grind only eq)
+sorted_take_snoc (x ∷ _ ∷ _) zero a b _ eq ab =
+    let xa : x ≡ a = grind only eq in
+    (omega only (xa, ab), tt)
+sorted_take_snoc (x ∷ y ∷ ys) (suc m) a b (xy, rest) eq ab =
+    (xy, sorted_take_snoc (y ∷ ys) m a b rest eq ab)
+
+pub is_sorted_keys-returns-then-n-le1 {𝓁} : is_sorted_keys-returns-then-n-le1-goal {𝓁}
+is_sorted_keys-returns-then-n-le1 known _ =
+    let le1 : length known.args.keys.now ≤ 1 = omega only (known.len-n.ensures.value, known.if-n-le1.is) in
+    let go : (xs : List ℕ) → length xs ≤ 1 → SortedKeys xs =
+      λ xs. elim xs as (λ ys. length ys ≤ 1 → SortedKeys ys) [
+        | [] ↦ λ _. tt
+        | _ ∷ [] ↦ λ _. tt
+        | _ ∷ _ ∷ _ ↦ λ h. absurd (omega only h)
+      ] in
+    go known.args.keys.now le1
+
+pub is_sorted_keys-chk-init {𝓁} : is_sorted_keys-chk-init-goal {𝓁}
+is_sorted_keys-chk-init known =
+    let gt1 : 1 < length known.args.keys.now = omega only (known.len-n.ensures.value, known.if-n-le1.is) in
+    let s1 : SortedKeys (take 1 known.args.keys.now) =
+      let go : (xs : List ℕ) → SortedKeys (take 1 xs) =
+        λ xs. elim xs as (λ ys. SortedKeys (take 1 ys)) [
+          | [] ↦ tt
+          | _ ∷ _ ↦ tt
+        ] in
+      go known.args.keys.now in
+    (omega only (known.len-n.ensures.value, gt1), known.len-n.ensures.value, s1)
+
+pub is_sorted_keys-chk-preserved {𝓁} : is_sorted_keys-chk-preserved-goal {𝓁}
+is_sorted_keys-chk-preserved known =
+    let ih = known.chk.invariant in
+    let ks = known.args.keys.now in
+    let i = known.chk.i in
+    let a = known.element-keys.value in
+    let b = known.element-keys-2.value in
+    let lt : a < b = omega only known.if-keys-keys.is in
+    let next_eq : suc known.i.result ≡ suc i + 1 = omega only known.i.is in
+    let si_eq : suc i ≡ i + 1 = omega only in
+    let step : take (suc known.i.result) ks ≡ take (suc i) ks ++ [ b ] =
+      ap (λ n. take n ks) next_eq ∙ take_next ks (suc i) (ap (λ n. get_elem? ks n) si_eq ∙ known.element-keys-2.is) in
+    let tk_s : SortedKeys (take (suc i) ks ++ [ b ]) =
+      sorted_take_snoc ks i a b ih.2 known.element-keys.is lt in
+    (omega only (known.chk-test.is, known.i.is), ih.1, subst SortedKeys (sym step) tk_s)
+
+pub is_sorted_keys-returns {𝓁} : is_sorted_keys-returns-goal {𝓁}
+is_sorted_keys-returns known _ =
+    let ih = known.chk.invariant in
+    let end_eq : suc known.chk.i ≡ length known.args.keys.now = omega only (known.chk-test.is, ih.0, ih.1) in
+    subst SortedKeys (ap (λ n. take n known.args.keys.now) end_eq ∙ take-length known.args.keys.now) ih.2

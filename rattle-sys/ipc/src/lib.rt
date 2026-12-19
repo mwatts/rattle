@@ -1,0 +1,99 @@
+//! Verified capability-checked microkernel IPC channel (`IPC_CAP = 8`).
+//!
+//! A capability token value of `0` denotes an ungranted capability.
+
+#![targets("x86_64-linux")]
+
+pub const IPC_CAP: usize = 8;
+
+/// Capability-checked bounded FIFO IPC channel.
+#[derive(Drop)]
+pub struct IpcChannel {
+    pub send_cap: u64,
+    pub recv_cap: u64,
+    pub queue: Vec<u64>,
+}
+
+/// Initializes an empty IPC channel with no capabilities granted.
+#[total]
+pub fn ipc_init(ch: &mut IpcChannel)
+    ensures {
+        (ch.new.send_cap ≡ 0)
+        × (ch.new.recv_cap ≡ 0)
+        × (ch.new.queue ≡ [])
+    }
+{
+    ch.send_cap = 0;
+    ch.recv_cap = 0;
+    ch.queue.clear();
+}
+
+/// Grants authorized send and receive capability tokens (0 revokes that capability).
+#[total]
+pub fn ipc_grant_cap(ch: &mut IpcChannel, send_cap: u64, recv_cap: u64)
+    ensures {
+        (ch.new.send_cap ≡ send_cap)
+        × (ch.new.recv_cap ≡ recv_cap)
+        × (ch.new.queue ≡ ch.old.queue)
+    }
+{
+    ch.send_cap = send_cap;
+    ch.recv_cap = recv_cap;
+}
+
+/// Sends `msg` onto the FIFO channel if `sender_cap` is authorized and space remains.
+/// Unauthorized or full sends leave `ch` completely untouched.
+#[total]
+pub fn ipc_send(ch: &mut IpcChannel, sender_cap: u64, msg: u64) -> bool
+    requires { length ch.old.queue ≤ 8 }
+    ensures bounded { length ch.new.queue ≤ 8 }
+    ensures caps_unchanged {
+        (ch.new.send_cap ≡ ch.old.send_cap) × (ch.new.recv_cap ≡ ch.old.recv_cap)
+    }
+    ensures ok {
+        result ≡ true
+        → (0 < ch.old.send_cap)
+          × (sender_cap ≡ ch.old.send_cap)
+          × (length ch.old.queue < 8)
+          × (ch.new.queue ≡ ch.old.queue ++ [ msg ])
+    }
+    ensures err { result ≡ false → ch.new.queue ≡ ch.old.queue }
+{
+    if ch.send_cap == 0 || sender_cap != ch.send_cap || ch.queue.len() >= IPC_CAP {
+        return false;
+    }
+    ch.queue.push(msg);
+    true
+}
+
+/// Receives the oldest message from the FIFO channel if `recv_cap` is authorized and non-empty.
+/// Unauthorized or empty receives leave `ch` completely untouched.
+#[total]
+pub fn ipc_recv(ch: &mut IpcChannel, recv_cap: u64) -> Option<u64>
+    requires { length ch.old.queue ≤ 8 }
+    ensures bounded { length ch.new.queue ≤ 8 }
+    ensures caps_unchanged {
+        (ch.new.send_cap ≡ ch.old.send_cap) × (ch.new.recv_cap ≡ ch.old.recv_cap)
+    }
+    ensures none_case { result ≡ None → ch.new.queue ≡ ch.old.queue }
+    ensures some_case {
+        (msg : ℕ) → result ≡ Some msg
+        → (0 < ch.old.recv_cap)
+          × (recv_cap ≡ ch.old.recv_cap)
+          × (ch.old.queue ≡ msg ∷ ch.new.queue)
+    }
+{
+    if ch.recv_cap == 0 || recv_cap != ch.recv_cap || ch.queue.is_empty() {
+        return None;
+    }
+    let msg = ch.queue[0];
+    let n = ch.queue.len();
+    let mut next: Vec<u64> = Vec::new();
+    let mut i: usize = 1;
+    'pop: while i < n {
+        next.push(ch.queue[i]);
+        i += 1;
+    }
+    ch.queue = next;
+    Some(msg)
+}

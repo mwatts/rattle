@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattle_os_alloc.crate.given use
+    alloc_contiguous-given, alloc_frame-given, alloc_init-given, free_count-given
+from RattleGenerated.Prelude use length, take, ◌++◌, ◌≡◌
+from native.List use replicate
+
+abbrev pub alloc_init {𝓁} : alloc_init-given {𝓁, _}
+alloc_init = record {
+  init = λ now.
+      (now.i ≤ 64)
+      × (length now.frames.old ≡ 64)
+      × (take now.i now.frames.old ≡ replicate now.i 0);
+  init-measure = λ now. 64 - now.i;
+}
+
+abbrev pub alloc_frame {𝓁} : alloc_frame-given {𝓁, _}
+alloc_frame = record {
+  scan = λ now.
+      (now.i ≤ 64)
+      × (now.frames.old ≡ now.args.frames.old);
+  scan-measure = λ now. 64 - now.i;
+}
+
+abbrev pub alloc_contiguous {𝓁} : alloc_contiguous-given {𝓁, _}
+alloc_contiguous = record {
+  outer = λ now. (now.start ≤ now.limit + 1) × (length now.frames.old ≡ 64);
+  outer-measure = λ now. (now.limit + 1) - now.start;
+  check = λ now. (now.j ≤ now.args.count) × (length now.frames.old ≡ 64);
+  check-measure = λ now. now.args.count - now.j;
+  mark = λ now. (now.k ≤ now.args.count) × (length now.frames.old ≡ 64);
+  mark-measure = λ now. now.args.count - now.k;
+}
+
+abbrev pub free_count {𝓁} : free_count-given {𝓁, _}
+free_count = record {
+  cnt = λ now. (now.i ≤ 64) × (now.cnt ≤ now.i);
+  cnt-measure = λ now. 64 - now.i;
+}

@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattle_heap.specs use
+    SLAB_CAP, ValidSlab, free_count_spec, slab_mark_free, slab_mark_used, used_count_spec
+from RattleGenerated.Prelude use Some, length, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, set
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Path use ap, refl
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- Self-contained set/get_elem? helpers
+
+get_elem?_set_eq : (xs : List ℕ) (idx v : ℕ)
+    → idx < length xs
+    → get_elem? (set xs idx v) idx ≡ Some v
+get_elem?_set_eq [] _ _ h = absurd (omega only h)
+get_elem?_set_eq (_ ∷ _) zero _ _ = refl
+get_elem?_set_eq (_ ∷ xs) (suc idx) v h = get_elem?_set_eq xs idx v (omega only h)
+
+get_elem?_set_ne : (xs : List ℕ) (idx other v : ℕ)
+    → idx ≢ other
+    → get_elem? (set xs idx v) other ≡ get_elem? xs other
+get_elem?_set_ne [] _ _ _ _ = refl
+get_elem?_set_ne (_ ∷ _) zero zero _ ne = absurd (ne refl)
+get_elem?_set_ne (_ ∷ _) zero (suc _) _ _ = refl
+get_elem?_set_ne (_ ∷ _) (suc _) zero _ _ = refl
+get_elem?_set_ne (_ ∷ xs) (suc idx) (suc other) v ne =
+    get_elem?_set_ne xs idx other v (λ eq. ne (ap suc eq))
+
+-- ---- Named Slab Allocator Safety Theorems
+
+pub no_double_alloc : (used : List ℕ) (idx : ℕ)
+    → idx < length used
+    → get_elem? (slab_mark_used used idx) idx ≡ Some 1
+no_double_alloc used idx lt = get_elem?_set_eq used idx 1 lt
+
+pub no_double_alloc_other : (used : List ℕ) (idx other : ℕ)
+    → idx ≢ other
+    → get_elem? (slab_mark_used used idx) other ≡ get_elem? used other
+no_double_alloc_other used idx other ne = get_elem?_set_ne used idx other 1 ne
+
+pub free_restores_slot : (used : List ℕ) (idx : ℕ)
+    → idx < length used
+    → get_elem? (slab_mark_free used idx) idx ≡ Some 0
+free_restores_slot used idx lt = get_elem?_set_eq used idx 0 lt
+
+pub free_restores_other : (used : List ℕ) (idx other : ℕ)
+    → idx ≢ other
+    → get_elem? (slab_mark_free used idx) other ≡ get_elem? used other
+free_restores_other used idx other ne = get_elem?_set_ne used idx other 0 ne
+
+pub slab_conservation : (used : List ℕ)
+    → ValidSlab used
+    → used_count_spec used + free_count_spec used ≡ length used
+slab_conservation [] _ = refl
+slab_conservation (b ∷ rest) (vb, vr) =
+    let ih = slab_conservation rest vr in
+    elim vb [
+      | inl b0 ↦ grind_qf (b0, ih)
+      | inr b1 ↦ grind_qf (b1, ih)
+    ]
+
+pub valid_slot_bounds : (idx : ℕ) → idx < SLAB_CAP → idx < 16
+valid_slot_bounds _ lt = lt

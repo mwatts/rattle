@@ -1,0 +1,30 @@
+-- Specifications for a verified fixed-block slab / free-list allocator (SLAB_CAP = 16).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, cond, eqb, false, length, true
+from native.List use get_elem?, set
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub SLAB_CAP : ℕ
+SLAB_CAP = 16
+
+-- Every slab slot flag is either 0 (free) or 1 (allocated).
+abbrev pub ValidSlab : List ℕ → Type 0
+ValidSlab [] = Unit {0}
+ValidSlab (b ∷ rest) = ((b ≡ 0) ⊎ (b ≡ 1)) × ValidSlab rest
+
+abbrev pub used_count_spec : List ℕ → ℕ
+used_count_spec [] = 0
+used_count_spec (b ∷ rest) = cond (eqb b 1) (suc (used_count_spec rest)) (used_count_spec rest)
+
+abbrev pub free_count_spec : List ℕ → ℕ
+free_count_spec [] = 0
+free_count_spec (b ∷ rest) = cond (eqb b 0) (suc (free_count_spec rest)) (free_count_spec rest)
+
+abbrev pub slab_mark_used : List ℕ → ℕ → List ℕ
+slab_mark_used used idx = set used idx 1
+
+abbrev pub slab_mark_free : List ℕ → ℕ → List ℕ
+slab_mark_free used idx = set used idx 0

@@ -1,0 +1,194 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, has_some
+from Rattle.rattle_db.crate.needs use
+    db_put-ins-preserved-goal, db_put-returns-goal,
+    lookup_mem-lk-preserved-goal, lookup_mem-returns-goal,
+    lookup_mem-returns-then-keys-target-goal
+from Rattle.rattle_db.specs use
+    AllGt, RunSpec, SortedKeys, compact_pair_spec, db_flush_runs, db_get_spec,
+    lookup_latest, lookup_runs_spec, lookup_spec, merge_keys, merge_keys_fuel,
+    merge_vals, merge_vals_fuel, put_keys_spec, put_vals_spec
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop_of_length-le, get_elem?
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+-- ---- Self-contained LSM merge helpers (mirrors rattle_lsm.proofs)
+
+sorted_tail : (x : ℕ) (xs : List ℕ) → SortedKeys (x ∷ xs) → SortedKeys xs
+sorted_tail _ [] _ = tt
+sorted_tail _ (_ ∷ _) (_, rest) = rest
+
+all_gt_mono : (ws : List ℕ) (p q : ℕ) → p < q → AllGt q ws → AllGt p ws
+all_gt_mono [] _ _ _ _ = tt
+all_gt_mono (_ ∷ ws) p q pq (qw, rest) = (omega only (pq, qw), all_gt_mono ws p q pq rest)
+
+all_gt_of_sorted : (a : ℕ) (ys : List ℕ) → SortedKeys (a ∷ ys) → AllGt a ys
+all_gt_of_sorted _ [] _ = tt
+all_gt_of_sorted a (y ∷ ys) (lt, rest) =
+    (lt, all_gt_mono ys a y lt (all_gt_of_sorted y ys rest))
+
+lookup_none_of_all_gt : (ks vs : List ℕ) (target b : ℕ)
+    → target < b → AllGt b ks → lookup_spec ks vs target ≡ None
+lookup_none_of_all_gt [] _ _ _ _ _ = refl
+lookup_none_of_all_gt (_ ∷ _) [] _ _ _ _ = refl
+lookup_none_of_all_gt (k ∷ ks) (_ ∷ vs) target b tb (bk, rest) =
+    let ne : eqb k target ≡ false = grind_qf (tb, bk) in
+    grind_qf (ne, lookup_none_of_all_gt ks vs target b tb rest)
+
+merge_preserves_latest_fuel : (fuel : ℕ) (ok ov nk nv : List ℕ) (target : ℕ)
+    → SortedKeys ok → length ok ≡ length ov
+    → SortedKeys nk → length nk ≡ length nv
+    → length ok + length nk ≤ fuel
+    → lookup_spec (merge_keys_fuel fuel ok nk) (merge_vals_fuel fuel ok ov nk nv) target
+      ≡ lookup_latest ok ov nk nv target
+merge_preserves_latest_fuel zero [] [] [] [] _ _ _ _ _ _ = refl
+merge_preserves_latest_fuel zero (_ ∷ _) _ _ _ _ _ _ _ _ h = absurd (omega only h)
+merge_preserves_latest_fuel zero [] _ (_ ∷ _) _ _ _ _ _ _ h = absurd (omega only h)
+merge_preserves_latest_fuel zero [] (_ ∷ _) [] _ _ _ lo _ _ _ = absurd (omega only lo)
+merge_preserves_latest_fuel zero [] [] [] (_ ∷ _) _ _ _ _ ln _ = absurd (omega only ln)
+merge_preserves_latest_fuel (suc _) [] _ nk nv target _ _ _ _ _ =
+    elim (lookup_spec nk nv target) as (λ r. r ≡ elim r [ None ↦ None | Some v ↦ Some v ]) [ None ↦ refl | Some _ ↦ refl ]
+merge_preserves_latest_fuel (suc _) (_ ∷ _) [] _ _ _ _ lo _ _ _ = absurd (omega only lo)
+merge_preserves_latest_fuel (suc _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ _ _ _ = refl
+merge_preserves_latest_fuel (suc _) (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ _ _ _ ln _ = absurd (omega only ln)
+merge_preserves_latest_fuel (suc fuel) (o ∷ os) (ov ∷ ovs) (n ∷ ns) (nv ∷ nvs) target so lo sn ln h =
+    let c1 : (o < n) ⊎ ((n < o) ⊎ (o ≡ n)) = omega in
+    elim c1 [
+      | inl on ↦
+          let ih = merge_preserves_latest_fuel fuel os ovs (n ∷ ns) (nv ∷ nvs) target (sorted_tail o os so) (omega only lo) sn ln (omega only h) in
+          let ct : (o ≡ target) ⊎ (o ≢ target) = omega in
+          elim ct [
+            | inl ot ↦
+                let gn = all_gt_of_sorted n ns sn in
+                let none_ns : lookup_spec ns nvs target ≡ None =
+                  lookup_none_of_all_gt ns nvs target n (omega only (ot, on)) gn in
+                let ne_n : eqb n target ≡ false = grind_qf (ot, on) in
+                grind_qf (on, ot, ne_n, none_ns)
+            | inr ne ↦ grind_qf (on, ne, ih)
+          ]
+      | inr rest ↦ elim rest [
+          | inl n_lt_o ↦
+              let ih = merge_preserves_latest_fuel fuel (o ∷ os) (ov ∷ ovs) ns nvs target so lo (sorted_tail n ns sn) (omega only ln) (omega only h) in
+              grind_qf (n_lt_o, ih)
+          | inr eq ↦
+              let ih = merge_preserves_latest_fuel fuel os ovs ns nvs target (sorted_tail o os so) (omega only lo) (sorted_tail n ns sn) (omega only ln) (omega only h) in
+              grind_qf (eq, ih)
+        ]
+    ]
+
+-- ---- Key semantic DB theorems
+
+lookup_after_put : (k v : ℕ) (ks vs : List ℕ)
+    → length ks ≡ length vs
+    → lookup_spec (put_keys_spec k ks) (put_vals_spec k v ks vs) k ≡ Some v
+lookup_after_put k v [] _ _ = grind_qf
+lookup_after_put k v (_ ∷ _) [] len_eq = absurd (omega only len_eq)
+lookup_after_put k v (x ∷ xs) (y ∷ ys) len_eq =
+    let ih = lookup_after_put k v xs ys (omega only len_eq) in
+    grind_qf ih
+
+pub db_get_after_put : (k v : ℕ) (mk mv : List ℕ) (runs : List RunSpec)
+    → length mk ≡ length mv
+    → db_get_spec (put_keys_spec k mk) (put_vals_spec k v mk mv) runs k ≡ Some v
+db_get_after_put k v mk mv runs len_eq =
+    let lk = lookup_after_put k v mk mv len_eq in
+    ap (λ r. elim r [ Some x ↦ Some x | None ↦ lookup_runs_spec runs k ]) lk
+
+pub db_flush_preserves_reads : (mk mv : List ℕ) (runs : List RunSpec) (k : ℕ)
+    → db_get_spec [] [] (db_flush_runs mk mv runs) k
+      ≡ db_get_spec mk mv runs k
+db_flush_preserves_reads [] _ _ _ = refl
+db_flush_preserves_reads (_ ∷ _) _ _ _ = refl
+
+pub db_compact_preserves_reads : (ok ov nk nv : List ℕ) (rest : List RunSpec) (target : ℕ)
+    → SortedKeys ok
+    → SortedKeys nk
+    → length ok ≡ length ov
+    → length nk ≡ length nv
+    → lookup_runs_spec (compact_pair_spec (nk, nv) (ok, ov) ∷ rest) target
+      ≡ lookup_runs_spec ((nk, nv) ∷ (ok, ov) ∷ rest) target
+db_compact_preserves_reads ok ov nk nv rest target ok_s nk_s ok_l nk_l =
+    let m_eq : lookup_spec (merge_keys ok nk) (merge_vals ok ov nk nv) target
+             ≡ lookup_latest ok ov nk nv target =
+      merge_preserves_latest_fuel (length ok + length nk) ok ov nk nv target ok_s ok_l nk_s nk_l (omega only) in
+    let step : elim (lookup_latest ok ov nk nv target) [ Some v ↦ Some v | None ↦ lookup_runs_spec rest target ]
+             ≡ lookup_runs_spec ((nk, nv) ∷ (ok, ov) ∷ rest) target =
+      elim (lookup_spec nk nv target) as (λ r.
+          elim (elim r as (λ _. Option ℕ) [ Some v ↦ Some v | None ↦ lookup_spec ok ov target ]) [ Some v ↦ Some v | None ↦ lookup_runs_spec rest target ]
+          ≡ elim r [ Some v ↦ Some v | None ↦ elim (lookup_spec ok ov target) [ Some v ↦ Some v | None ↦ lookup_runs_spec rest target ] ]) [
+        | Some _ ↦ refl
+        | None ↦ refl
+      ] in
+    ap (λ r. elim r [ Some v ↦ Some v | None ↦ lookup_runs_spec rest target ]) m_eq ∙ step
+
+-- ---- Crate goal proofs
+
+pub db_put-ins-preserved {𝓁} : db_put-ins-preserved-goal {𝓁}
+db_put-ins-preserved known =
+    let ih = known.ins.invariant in
+    let ks = known.args.keys.old in
+    let vs = known.args.vals.old in
+    let i = known.ins.i in
+    let k_step : drop i ks ≡ known.element-value.value ∷ drop (i + 1) ks =
+      drop_next ks i (subst (λ xs. get_elem? xs i ≡ Some known.element-value.value) known.deref-k.ensures.value known.element-value.is) in
+    let v_step : drop i vs ≡ known.element-value-2.value ∷ drop (i + 1) vs =
+      drop_next vs i (subst (λ xs. get_elem? xs i ≡ Some known.element-value-2.value) known.deref-v.ensures.value known.element-value-2.is) in
+    (omega only (known.ins-test.is, known.i.is), ih.1,
+      grind (ih.2, k_step, known.i.is, append_assoc, append-nil),
+      grind (ih.3, k_step, v_step, known.i.is, append_assoc, append-nil))
+
+pub db_put-returns {𝓁} : db_put-returns-goal {𝓁}
+db_put-returns known =
+    let ih = known.ins.invariant in
+    let ks = known.args.keys.old in
+    let vs = known.args.vals.old in
+    let i_eq : known.ins.i ≡ length ks = omega only (known.ins-test.is, ih.0, ih.1) in
+    let kd_nil : drop known.ins.i ks ≡ [] = drop_of_length-le ks {i = known.ins.i} (omega only i_eq) in
+    let vd_nil : drop known.ins.i vs ≡ [] = drop_of_length-le vs {i = known.ins.i} (omega only (i_eq, known.requires)) in
+    (grind (known.end-keys, ih.2, kd_nil, append-nil),
+     grind (known.end-vals, ih.3, kd_nil, vd_nil, append-nil))
+
+pub lookup_mem-lk-preserved {𝓁} : lookup_mem-lk-preserved-goal {𝓁}
+lookup_mem-lk-preserved known =
+    let ih = known.lk.invariant in
+    let ks = known.args.keys.now in
+    let vs = known.args.vals.now in
+    let i = known.lk.i in
+    let k_step : drop i ks ≡ known.element-keys.value ∷ drop (i + 1) ks =
+      drop_next ks i known.element-keys.is in
+    let lt_v : i < length vs = omega only (known.lk-test.is, ih.1, known.requires) in
+    let opt_eq = has_some vs i lt_v in
+    let v_step = drop_next vs i opt_eq.1 in
+    (omega only (known.lk-test.is, known.i.is), ih.1,
+      grind (ih.2, k_step, v_step, known.i.is, known.if-keys-target.is))
+
+pub lookup_mem-returns-then-keys-target {𝓁} : lookup_mem-returns-then-keys-target-goal {𝓁}
+lookup_mem-returns-then-keys-target known =
+    let ih = known.lk.invariant in
+    let ks = known.args.keys.now in
+    let vs = known.args.vals.now in
+    let i = known.lk.i in
+    let k_step : drop i ks ≡ known.element-keys.value ∷ drop (i + 1) ks =
+      drop_next ks i known.element-keys.is in
+    let v_step : drop i vs ≡ known.element-vals.value ∷ drop (i + 1) vs =
+      drop_next vs i known.element-vals.is in
+    sym (sym ih.2
+         ∙ ap (λ x. lookup_spec x (drop i vs) known.args.target) k_step
+         ∙ ap (λ y. lookup_spec (known.element-keys.value ∷ drop (i + 1) ks) y known.args.target) v_step
+         ∙ grind_qf known.if-keys-target.is)
+
+pub lookup_mem-returns {𝓁} : lookup_mem-returns-goal {𝓁}
+lookup_mem-returns known =
+    let ih = known.lk.invariant in
+    let ks = known.args.keys.now in
+    let i_eq : known.lk.i ≡ length ks = omega only (known.lk-test.is, ih.0, ih.1) in
+    let kd_nil : drop known.lk.i ks ≡ [] = drop_of_length-le ks {i = known.lk.i} (omega only i_eq) in
+    sym (sym ih.2 ∙ ap (λ x. lookup_spec x (drop known.lk.i known.args.vals.now) known.args.target) kd_nil)

@@ -1,0 +1,211 @@
+//! Verified ordered B-Tree node operations: binary search, ordered insert,
+//! median split, and inclusive range scan.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use get_elem? };
+
+/// Result of splitting an ordered node at its median index `mid = len / 2`.
+#[derive(Drop)]
+pub struct SplitNode {
+    pub left_keys: Vec<u64>,
+    pub left_vals: Vec<u64>,
+    pub promoted_key: u64,
+    pub promoted_val: u64,
+    pub right_keys: Vec<u64>,
+    pub right_vals: Vec<u64>,
+}
+
+impl Model for SplitNode {
+    ghost Value = {
+        (List ℕ) × (List ℕ) × ℕ × ℕ × (List ℕ) × (List ℕ)
+    };
+    ghost SplitNode = {
+        λ left_keys left_vals promoted_key promoted_val right_keys right_vals.
+            (left_keys, left_vals, promoted_key, promoted_val, right_keys, right_vals)
+    };
+}
+
+/// Result of an inclusive range scan `[lo, hi]`.
+#[derive(Drop)]
+pub struct RangeResult {
+    pub keys: Vec<u64>,
+    pub vals: Vec<u64>,
+}
+
+impl Model for RangeResult {
+    ghost Value = { (List ℕ) × (List ℕ) };
+    ghost RangeResult = { λ keys vals. (keys, vals) };
+}
+
+/// Binary searches strictly sorted `keys` for `key`, returning its index if present.
+#[total]
+pub fn bsearch_key(keys: &[u64], key: u64) -> Option<usize>
+    requires { specs.SortedKeys keys.now }
+    ensures hit { (i : ℕ) → result ≡ Some i → get_elem? keys.now i ≡ Some key }
+    ensures miss { result ≡ None → (i : ℕ) → get_elem? keys.now i ≢ Some key }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = keys.len();
+    'search: while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let k = keys[mid];
+        if k == key {
+            return Some(mid);
+        } else if k < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// Finds the first index `i` where `keys[i] >= key` (or `keys.len()` if all keys are `< key`).
+#[total]
+pub fn lower_bound(keys: &[u64], key: u64) -> usize
+    requires { specs.SortedKeys keys.now }
+    ensures bound { result ≤ length keys.now }
+    ensures left_lt {
+        (i : ℕ) (k : ℕ) → i < result → get_elem? keys.now i ≡ Some k → k < key
+    }
+    ensures right_ge {
+        (i : ℕ) (k : ℕ) → result ≤ i → get_elem? keys.now i ≡ Some k → key ≤ k
+    }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = keys.len();
+    'lb: while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if keys[mid] < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Ordered insert into parallel strictly-sorted `(keys, vals)` vectors.
+/// If `key` is already present, updates its value in place and returns `false`.
+/// Otherwise inserts `(key, val)` in sorted position and returns `true`.
+#[total]
+pub fn node_insert(keys: &mut Vec<u64>, vals: &mut Vec<u64>, key: u64, val: u64) -> bool
+    requires { specs.SortedKeys keys.old × (length keys.old ≡ length vals.old) }
+    ensures sorted { specs.SortedKeys keys.new }
+    ensures same_len { length keys.new ≡ length vals.new }
+    ensures lookup_hit { specs.lookup_spec keys.new vals.new key ≡ Some val }
+    ensures lookup_other {
+        (k : ℕ) → k ≢ key → specs.lookup_spec keys.new vals.new k ≡ specs.lookup_spec keys.old vals.old k
+    }
+    ensures updated { result ≡ false → length keys.new ≡ length keys.old }
+    ensures inserted { result ≡ true → length keys.new ≡ suc (length keys.old) }
+{
+    let n = keys.len();
+    let pos = lower_bound(keys.as_slice(), key);
+    if pos < n && keys[pos] == key {
+        vals[pos] = val;
+        return false;
+    }
+    let mut new_keys: Vec<u64> = Vec::with_capacity(n + 1);
+    let mut new_vals: Vec<u64> = Vec::with_capacity(n + 1);
+    let mut i: usize = 0;
+    'prefix: while i < pos {
+        new_keys.push(keys[i]);
+        new_vals.push(vals[i]);
+        i += 1;
+    }
+    new_keys.push(key);
+    new_vals.push(val);
+    let mut j: usize = pos;
+    'suffix: while j < n {
+        new_keys.push(keys[j]);
+        new_vals.push(vals[j]);
+        j += 1;
+    }
+    *keys = new_keys;
+    *vals = new_vals;
+    true
+}
+
+/// Splits a strictly-sorted node with at least 3 entries at median index `mid = len / 2`.
+/// Returns `None` if `keys.len() < 3`.
+#[total]
+pub fn node_split(keys: &[u64], vals: &[u64]) -> Option<SplitNode>
+    requires { specs.SortedKeys keys.now × (length keys.now ≡ length vals.now) }
+    ensures small { result ≡ None → length keys.now < 3 }
+    ensures split {
+        (sr : _) → result ≡ Some sr
+        → specs.SortedKeys sr.0
+          × specs.SortedKeys sr.4
+          × (length sr.0 ≡ length sr.1)
+          × (length sr.4 ≡ length sr.5)
+          × (length sr.0 ≡ length keys.now / 2)
+          × (sr.0 ++ [ sr.2 ] ++ sr.4 ≡ keys.now)
+          × (sr.1 ++ [ sr.3 ] ++ sr.5 ≡ vals.now)
+          × ((k : ℕ) → specs.lookup_split sr.0 sr.1 sr.2 sr.3 sr.4 sr.5 k
+                       ≡ specs.lookup_spec keys.now vals.now k)
+    }
+{
+    let n = keys.len();
+    if n < 3 {
+        return None;
+    }
+    let mid = n / 2;
+    let mut left_keys: Vec<u64> = Vec::with_capacity(mid);
+    let mut left_vals: Vec<u64> = Vec::with_capacity(mid);
+    let mut i: usize = 0;
+    'left: while i < mid {
+        left_keys.push(keys[i]);
+        left_vals.push(vals[i]);
+        i += 1;
+    }
+    let promoted_key = keys[mid];
+    let promoted_val = vals[mid];
+    let mut right_keys: Vec<u64> = Vec::with_capacity(n - mid - 1);
+    let mut right_vals: Vec<u64> = Vec::with_capacity(n - mid - 1);
+    let mut j: usize = mid + 1;
+    'right: while j < n {
+        right_keys.push(keys[j]);
+        right_vals.push(vals[j]);
+        j += 1;
+    }
+    Some(SplitNode {
+        left_keys,
+        left_vals,
+        promoted_key,
+        promoted_val,
+        right_keys,
+        right_vals,
+    })
+}
+
+/// Returns all `(key, val)` entries with `lo <= key <= hi` in sorted key order.
+#[total]
+pub fn node_range_scan(keys: &[u64], vals: &[u64], lo: u64, hi: u64) -> RangeResult
+    requires { specs.SortedKeys keys.now × (length keys.now ≡ length vals.now) }
+    ensures keys_match { result.0 ≡ specs.range_spec_keys keys.now lo hi }
+    ensures vals_match { result.1 ≡ specs.range_spec_vals keys.now vals.now lo hi }
+    ensures same_len { length result.0 ≡ length result.1 }
+    ensures sorted { specs.SortedKeys result.0 }
+{
+    let n = keys.len();
+    let mut out_keys: Vec<u64> = Vec::new();
+    let mut out_vals: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    'scan: while i < n {
+        let k = keys[i];
+        if k >= lo && k <= hi {
+            out_keys.push(k);
+            out_vals.push(vals[i]);
+        }
+        i += 1;
+    }
+    RangeResult {
+        keys: out_keys,
+        vals: out_vals,
+    }
+}

@@ -1,0 +1,125 @@
+//! Interactive CLI driver for the verified bare-metal physical page-frame allocator.
+//!
+//! Protocol (whitespace-separated lines on stdin):
+//!   INIT
+//!   ALLOC
+//!   FREE <idx>
+//!   ALLOC_CONTIG <count>
+//!   COUNT
+//!   DUMP
+//!   QUIT
+
+#![targets("x86_64-linux")]
+
+use rattle_os_alloc::{alloc_contiguous, alloc_frame, alloc_init, free_count, free_frame};
+use std::io::stdin;
+
+#[total]
+fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return None;
+        };
+        acc = sum;
+    }
+    Some(acc)
+}
+
+#[total]
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+#[total]
+fn split_tokens(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &b in bytes {
+        if is_ws(b) {
+            if !cur.is_empty() {
+                out.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(b);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[unconfined]
+fn main() {
+    let mut frames = [0u8; 64];
+    alloc_init(&mut frames);
+
+    let mut inp = stdin();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        if inp.read_line(&mut line).is_err() || line.is_empty() {
+            break;
+        }
+        let toks = split_tokens(line.as_bytes());
+        if toks.is_empty() {
+            continue;
+        }
+        let cmd = toks[0].as_slice();
+        if cmd == b"QUIT" {
+            break;
+        } else if cmd == b"INIT" {
+            alloc_init(&mut frames);
+            println!("OK");
+        } else if cmd == b"ALLOC" {
+            match alloc_frame(&mut frames) {
+                Some(idx) => println!("FRAME {}", idx),
+                None => println!("FULL"),
+            }
+        } else if cmd == b"FREE" && toks.len() >= 2 {
+            if let Some(idx) = parse_u64(toks[1].as_slice()) {
+                if free_frame(&mut frames, idx as usize) {
+                    println!("OK");
+                } else {
+                    println!("ERR");
+                }
+            } else {
+                println!("ERR");
+            }
+        } else if cmd == b"ALLOC_CONTIG" && toks.len() >= 2 {
+            if let Some(cnt) = parse_u64(toks[1].as_slice()) {
+                match alloc_contiguous(&mut frames, cnt as usize) {
+                    Some(start) => println!("START {}", start),
+                    None => println!("FULL"),
+                }
+            } else {
+                println!("ERR");
+            }
+        } else if cmd == b"COUNT" {
+            println!("FREE {}", free_count(&frames));
+        } else if cmd == b"DUMP" {
+            print!("MAP ");
+            let mut i: usize = 0;
+            while i < 64 {
+                print!("{}", frames[i]);
+                i += 1;
+            }
+            println!();
+        } else {
+            println!("ERR");
+        }
+    }
+}

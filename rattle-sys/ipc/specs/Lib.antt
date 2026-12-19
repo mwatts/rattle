@@ -1,0 +1,29 @@
+-- Specifications for a verified capability-checked microkernel IPC channel.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub IPC_CAP : ℕ
+IPC_CAP = 8
+
+-- Channel state: ((send_cap, recv_cap), queue). A capability token of 0 means ungranted.
+abbrev pub IpcSpec : Type 0
+IpcSpec = (ℕ × ℕ) × List ℕ
+
+abbrev pub ipc_init_spec : IpcSpec
+ipc_init_spec = ((0, 0), [])
+
+abbrev pub ipc_send_spec : IpcSpec → ℕ → ℕ → (IpcSpec × Bool)
+ipc_send_spec ((sc, rc), q) sender_cap msg =
+    cond (ltb 0 sc && eqb sender_cap sc && ltb (length q) IPC_CAP)
+      (((sc, rc), q ++ [ msg ]), true)
+      (((sc, rc), q), false)
+
+abbrev pub ipc_recv_spec : IpcSpec → ℕ → (IpcSpec × Option ℕ)
+ipc_recv_spec ((sc, rc), []) _ = (((sc, rc), []), None)
+ipc_recv_spec ((sc, rc), msg ∷ rest) recv_cap =
+    cond (ltb 0 rc && eqb recv_cap rc)
+      (((sc, rc), rest), Some msg)
+      (((sc, rc), msg ∷ rest), None)
