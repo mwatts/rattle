@@ -4,8 +4,8 @@
 """rattle-macos: Native Apple Silicon (arm64) macOS CLI for self-hosted Rattle & AnTT.
 
 Subcommands:
-  rattle-macos build <main.rt> -o <out> [--profile core|bare|std] [--target arm64-macos|aarch64-linux|arm64-linux|x86_64-linux] [--stage0]
-  rattle-macos prove <main.rt> -o <out> [--proof Lib.antt=...] [--target arm64-macos|aarch64-linux|arm64-linux|x86_64-linux]
+  rattle-macos build <main.rt> -o <out> [-O3] [--profile core|bare|std] [--target arm64-macos|aarch64-linux|arm64-linux|x86_64-linux] [--stage0]
+  rattle-macos prove <main.rt> -o <out> [-O3] [--proof Lib.antt=...] [--target arm64-macos|aarch64-linux|arm64-linux|x86_64-linux]
   rattle-macos self-host [-j N]                 # Rebuild Stage 3 -> Stage 4 fixed-point native `build/rattle`
   rattle-macos check <file.antt|dir>            # Check proofs with native macOS AnTT (LC_UUID cache)
   rattle-macos verify <module.Theorem> <dir>    # Independently verify with Aeneas-verified `proved` kernel
@@ -72,6 +72,8 @@ def cmd_build(args: argparse.Namespace) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if args.stage0 or not RATTLE_BIN.exists() or src.suffix != ".rt":
+        if args.optimize:
+            sys.exit("-O3 requires build/rattle and a .rt input without --stage0.")
         if args.target != "arm64-macos":
             sys.exit("Stage 0 emits only arm64-macos. Linux targets require build/rattle and a .rt input without --stage0.")
         with tempfile.TemporaryDirectory(prefix="rattle-manifest-") as tmp:
@@ -142,6 +144,8 @@ def cmd_build(args: argparse.Namespace) -> None:
         "--threads",
         str(args.jobs),
     ]
+    if args.optimize:
+        cmd += ["-O3", "--whole-program", "--no-fallback"]
     if lib_crates:
         cmd += ["--library-crates", lib_crates]
     cmd += specs
@@ -159,6 +163,8 @@ def cmd_prove(args: argparse.Namespace) -> None:
         "-j",
         str(args.jobs),
     ]
+    if args.optimize:
+        cmd.append("-O3")
     if args.crate_name:
         cmd += ["--crate-name", args.crate_name]
     for p in args.proof:
@@ -230,6 +236,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             profile="std",
             target="arm64-macos",
             crate_name="hello",
+            optimize=False,
             jobs=8,
             stage0=False,
             work=None,
@@ -245,6 +252,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             profile="core",
             target="arm64-macos",
             crate_name="operations",
+            optimize=True,
             jobs=8,
             stage0=False,
             work=None,
@@ -261,6 +269,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
                 profile="core",
                 target=target,
                 crate_name="operations",
+                optimize=target == "aarch64-linux",
                 jobs=8,
                 stage0=False,
                 work=None,
@@ -282,6 +291,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
             proof=[f"Lib.antt={demo_pf}"],
             target="arm64-macos",
             crate_name="proved_demo",
+            optimize=True,
             jobs=8,
         ))
         subprocess.run(["codesign", "-v", "-v", str(proved_bin)], check=True)
@@ -307,7 +317,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(prog="rattle-macos")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    pb = sub.add_parser("build", help="Compile a Rattle program to a native arm64 Mach-O (or x86_64-linux ELF)")
+    pb = sub.add_parser("build", help="Compile a Rattle program for Apple Silicon or Linux")
+    pb.add_argument("-O3", dest="optimize", action="store_true", help="Require whole-program optimization")
     pb.add_argument("input", help="Path to main.rt or Stage 0 crates.manifest")
     pb.add_argument("-o", "--output", required=True, help="Output executable path")
     pb.add_argument("--profile", choices=["minimal", "core", "bare", "std"], default="std")
@@ -318,7 +329,8 @@ def main() -> None:
     pb.add_argument("--work", help="Persistent Stage 0 build directory")
     pb.set_defaults(func=cmd_build)
 
-    pp = sub.add_parser("prove", help="Formally prove a standalone Rattle program and emit a verified executable")
+    pp = sub.add_parser("prove", help="Check a standalone program's MIR and emit an executable")
+    pp.add_argument("-O3", dest="optimize", action="store_true", help="Require whole-program optimization")
     pp.add_argument("input", help="Path to standalone .rt program")
     pp.add_argument("-o", "--output", required=True, help="Output verified executable path")
     pp.add_argument("--proof", action="append", default=[], help="AnTT proof file (e.g. Lib.antt=/path/to/proofs.antt)")

@@ -7,6 +7,18 @@ Every ARM64 Mach-O binary emitted by `rattle` itself (`rattle build`, `rattle ve
 > [!NOTE]
 > This is an unofficial Apple Silicon macOS port of [`anthropics/rattle`](https://github.com/anthropics/rattle) under the [Apache License 2.0](../../../LICENSE). Upstream `--target x86_64-linux` ELF cross-compilation remains intact, and `--target aarch64-linux` builds static ARM64 Linux executables. Unlike the upstream x86-64 Linux backend, the ARM64 Mach-O backend itself is not formally verified against a formal ARM64/Darwin processor model — AnTT formal proofs verify programs at the MIR/contract level.
 
+## ARM64 optimization
+
+Pass `-O3` to `rattle-macos build` or `rattle-macos prove` for either ARM64
+target. This requests whole-program MIR optimization with fallback disabled.
+Both emitters use short calls when in range, promote private stack slots to
+registers and reuse floating-point results. Linux retains ARMv8.0 atomic loops.
+The proof boundary remains at MIR.
+
+Run the native regression tests from the repository root with
+`uv run --offline --no-python-downloads --no-project rattle/bootstrap/macos/check_native.py build/rattle`.
+For the offline source bootstrap, see the [integration guide](../../../docs/arm64-integration.md).
+
 ## Self-Hosted Fixed-Point Verification
 
 Each stage compiles the next compiler binary natively on Apple Silicon. Stage 1 (`bootstrap`, 76 crates) and Stage 2 (first full 210-crate `rattle`, built by Stage 1's AnTT-compiled code) naturally have distinct hashes; the self-hosting fixed point is reached when `rattle` compiles itself twice (**Stage 3 == Stage 4**) and produces bit-for-bit identical Mach-O binaries:

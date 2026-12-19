@@ -180,6 +180,16 @@ pub enum Target {
     X86_64Linux,
 }
 
+impl Target {
+    pub fn arm64_os(self) -> Option<arm64_macos::Arm64Os> {
+        match self {
+            Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
+            Target::Arm64Linux => Some(arm64_macos::Arm64Os::Linux),
+            Target::X86_64Linux => None,
+        }
+    }
+}
+
 /// How much to optimize. Each names a preset of the backend's `Config`.
 #[derive(Clone, Copy)]
 pub enum Level {

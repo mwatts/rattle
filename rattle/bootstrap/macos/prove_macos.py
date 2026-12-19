@@ -123,6 +123,7 @@ def prove_standalone(
     threads: int,
     target: str,
     proof_files: list[str] | None = None,
+    optimize: bool = False,
 ) -> None:
     hashes_file, checked_dir, libs = ensure_checked_logic(rattle, logic_cache, threads)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +173,7 @@ def prove_standalone(
     cmd_verdict = [
         str(rattle),
         "verdict",
+        *(["-O3", "--whole-program", "--no-fallback"] if optimize else []),
         "--crate-name",
         crate_name,
         "--target",
@@ -198,6 +200,7 @@ def main() -> None:
     ap.add_argument("--logic-cache", type=Path, default=REPO_DIR / "build" / "logic-cache")
     ap.add_argument("--work", type=Path, default=REPO_DIR / "build" / "verify" / "proofs")
     ap.add_argument("--crate-name", default=None)
+    ap.add_argument("-O3", dest="optimize", action="store_true", help="Require whole-program optimization")
     ap.add_argument("--target", default="arm64-macos", choices=["arm64-macos", "aarch64-linux", "arm64-linux", "x86_64-linux"])
     ap.add_argument("-j", "--threads", type=int, default=8)
     ap.add_argument("--proof", action="append", default=[], help="AnTT proof file (path or relname=path)")
@@ -216,6 +219,7 @@ def main() -> None:
         args.threads,
         args.target,
         proof_files=args.proof,
+        optimize=args.optimize,
     )
 
 
