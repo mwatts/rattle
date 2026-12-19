@@ -547,6 +547,17 @@ def exec (i : Instr) (s : State) : State :=
     let imm := UInt64.ofNat imm12.toNat <<< (if sh == 1#1 then 12 else 0)
     let res := s.getRegSP rn - imm
     { (s.setRegSP rd res) with pc := s.pc + 4 }
+  | .subsImm rd rn imm12 sh =>
+    let a := s.getRegSP rn
+    let b := UInt64.ofNat imm12.toNat <<< (if sh == 1#1 then 12 else 0)
+    let res := a - b
+    let n := (res >>> 63) == 1
+    let z := res == 0
+    let c := a >= b
+    let aNeg := (a >>> 63) == 1
+    let bNeg := (b >>> 63) == 1
+    let v := (aNeg != bNeg) && (n != aNeg)
+    { (s.setReg rd res) with flagN := n, flagZ := z, flagC := c, flagV := v, pc := s.pc + 4 }
   | .addReg rd rn rm =>
     let res := s.getReg rn + s.getReg rm
     { (s.setReg rd res) with pc := s.pc + 4 }
@@ -562,6 +573,16 @@ def exec (i : Instr) (s : State) : State :=
     { (s.setReg rd (s.getReg rn ||| s.getReg rm)) with pc := s.pc + 4 }
   | .eorReg rd rn rm =>
     { (s.setReg rd (s.getReg rn ^^^ s.getReg rm)) with pc := s.pc + 4 }
+  | .lslReg rd rn rm =>
+    let sh := s.getReg rm &&& 63
+    { (s.setReg rd (s.getReg rn <<< sh)) with pc := s.pc + 4 }
+  | .lsrReg rd rn rm =>
+    let sh := s.getReg rm &&& 63
+    { (s.setReg rd (s.getReg rn >>> sh)) with pc := s.pc + 4 }
+  | .udiv rd rn rm =>
+    let d := s.getReg rm
+    let res := if d == 0 then 0 else s.getReg rn / d
+    { (s.setReg rd res) with pc := s.pc + 4 }
   | .cmpReg rn rm =>
     let a := s.getReg rn
     let b := s.getReg rm
@@ -585,6 +606,9 @@ def exec (i : Instr) (s : State) : State :=
   | .b imm26 =>
     let off := UInt64.ofBitVec ((imm26 ++ 0#2).signExtend 64)
     { s with pc := s.pc + off }
+  | .bl imm26 =>
+    let off := UInt64.ofBitVec ((imm26 ++ 0#2).signExtend 64)
+    { (s.setReg X30 (s.pc + 4)) with pc := s.pc + off }
   | .bCond cond imm19 =>
     if evalCond cond s then
       let off := UInt64.ofBitVec ((imm19 ++ 0#2).signExtend 64)

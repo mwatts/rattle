@@ -48,17 +48,22 @@ inductive Instr where
   | movk (rd : Reg) (imm16 : BitVec 16) (hw : BitVec 2)
   | addImm (rd rn : Reg) (imm12 : BitVec 12) (sh : BitVec 1)
   | subImm (rd rn : Reg) (imm12 : BitVec 12) (sh : BitVec 1)
+  | subsImm (rd rn : Reg) (imm12 : BitVec 12) (sh : BitVec 1)
   | addReg (rd rn rm : Reg)
   | subReg (rd rn rm : Reg)
   | mul (rd rn rm : Reg)
   | andReg (rd rn rm : Reg)
   | orrReg (rd rn rm : Reg)
   | eorReg (rd rn rm : Reg)
+  | lslReg (rd rn rm : Reg)
+  | lsrReg (rd rn rm : Reg)
+  | udiv (rd rn rm : Reg)
   | cmpReg (rn rm : Reg)
   | ldr64 (rt rn : Reg) (imm12 : BitVec 12)
   | str64 (rt rn : Reg) (imm12 : BitVec 12)
   | str32 (rt rn : Reg) (imm12 : BitVec 12)
   | b (imm26 : BitVec 26)
+  | bl (imm26 : BitVec 26)
   | bCond (cond : Cond) (imm19 : BitVec 19)
   | svc (imm16 : BitVec 16)
   | hvc (imm16 : BitVec 16)
@@ -71,17 +76,22 @@ def encodeBV : Instr → BitVec 32
   | .movk rd imm16 hw => 0x1e5#9 ++ hw ++ imm16 ++ rd
   | .addImm rd rn imm12 sh => 0x122#9 ++ sh ++ imm12 ++ rn ++ rd
   | .subImm rd rn imm12 sh => 0x1a2#9 ++ sh ++ imm12 ++ rn ++ rd
+  | .subsImm rd rn imm12 sh => 0x1e2#9 ++ sh ++ imm12 ++ rn ++ rd
   | .addReg rd rn rm => 0x458#11 ++ rm ++ 0#6 ++ rn ++ rd
   | .subReg rd rn rm => 0x658#11 ++ rm ++ 0#6 ++ rn ++ rd
   | .mul rd rn rm => 0x4d8#11 ++ rm ++ 0x1f#6 ++ rn ++ rd
   | .andReg rd rn rm => 0x450#11 ++ rm ++ 0#6 ++ rn ++ rd
   | .orrReg rd rn rm => 0x550#11 ++ rm ++ 0#6 ++ rn ++ rd
   | .eorReg rd rn rm => 0x650#11 ++ rm ++ 0#6 ++ rn ++ rd
+  | .lslReg rd rn rm => 0x4d6#11 ++ rm ++ 0x08#6 ++ rn ++ rd
+  | .lsrReg rd rn rm => 0x4d6#11 ++ rm ++ 0x09#6 ++ rn ++ rd
+  | .udiv rd rn rm => 0x4d6#11 ++ rm ++ 0x02#6 ++ rn ++ rd
   | .cmpReg rn rm => 0x758#11 ++ rm ++ 0#6 ++ rn ++ 0x1f#5
   | .ldr64 rt rn imm12 => 0x3e5#10 ++ imm12 ++ rn ++ rt
   | .str64 rt rn imm12 => 0x3e4#10 ++ imm12 ++ rn ++ rt
   | .str32 rt rn imm12 => 0x2e4#10 ++ imm12 ++ rn ++ rt
   | .b imm26 => 0x05#6 ++ imm26
+  | .bl imm26 => 0x25#6 ++ imm26
   | .bCond cond imm19 => 0x54#8 ++ imm19 ++ 0#1 ++ cond
   | .svc imm16 => 0x6a0#11 ++ imm16 ++ 0x01#5
   | .hvc imm16 => 0x6a0#11 ++ imm16 ++ 0x02#5
@@ -104,6 +114,8 @@ def decodeBV (w : BitVec 32) : Option Instr :=
   let rm := w.extractLsb' 16 5
   if op6 = 0x05#6 then
     some (.b (w.extractLsb' 0 26))
+  else if op6 = 0x25#6 then
+    some (.bl (w.extractLsb' 0 26))
   else if op8 = 0x54#8 ∧ w.extractLsb' 4 1 = 0#1 then
     some (.bCond (w.extractLsb' 0 4) (w.extractLsb' 5 19))
   else if op9 = 0x1a5#9 then
@@ -114,6 +126,8 @@ def decodeBV (w : BitVec 32) : Option Instr :=
     some (.addImm rd rn (w.extractLsb' 10 12) (w.extractLsb' 22 1))
   else if op9 = 0x1a2#9 then
     some (.subImm rd rn (w.extractLsb' 10 12) (w.extractLsb' 22 1))
+  else if op9 = 0x1e2#9 then
+    some (.subsImm rd rn (w.extractLsb' 10 12) (w.extractLsb' 22 1))
   else if op10 = 0x3e5#10 then
     some (.ldr64 rd rn (w.extractLsb' 10 12))
   else if op10 = 0x3e4#10 then
@@ -132,6 +146,12 @@ def decodeBV (w : BitVec 32) : Option Instr :=
     some (.orrReg rd rn rm)
   else if op11 = 0x650#11 ∧ mid6 = 0#6 then
     some (.eorReg rd rn rm)
+  else if op11 = 0x4d6#11 ∧ mid6 = 0x08#6 then
+    some (.lslReg rd rn rm)
+  else if op11 = 0x4d6#11 ∧ mid6 = 0x09#6 then
+    some (.lsrReg rd rn rm)
+  else if op11 = 0x4d6#11 ∧ mid6 = 0x02#6 then
+    some (.udiv rd rn rm)
   else if op11 = 0x758#11 ∧ mid6 = 0#6 ∧ rd = 0x1f#5 then
     some (.cmpReg rn rm)
   else if op11 = 0x6a0#11 ∧ rd = 0x01#5 then
