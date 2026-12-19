@@ -1,0 +1,239 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bit-exact 32-bit AArch64 (A64) instruction encoding.
+
+use crate::inst::{AluOp, BranchCond, Inst, ShiftKind, Width};
+use crate::reg::{Reg, Vreg};
+
+#[inline]
+fn sf(width: Width) -> u32 {
+    match width {
+        Width::W32 => 0,
+        Width::W64 => 1,
+    }
+}
+
+#[inline]
+fn r(reg: Reg) -> u32 {
+    (reg.n as u32) & 0x1f
+}
+
+#[inline]
+fn v(reg: Vreg) -> u32 {
+    (reg.n as u32) & 0x1f
+}
+
+#[inline]
+fn shift_bits(kind: ShiftKind) -> u32 {
+    match kind {
+        ShiftKind::Lsl => 0,
+        ShiftKind::Lsr => 1,
+        ShiftKind::Asr => 2,
+    }
+}
+
+#[inline]
+pub fn cond_bits(cond: BranchCond) -> u32 {
+    match cond {
+        BranchCond::Eq => 0x0,
+        BranchCond::Ne => 0x1,
+        BranchCond::Cs => 0x2,
+        BranchCond::Cc => 0x3,
+        BranchCond::Mi => 0x4,
+        BranchCond::Pl => 0x5,
+        BranchCond::Vs => 0x6,
+        BranchCond::Vc => 0x7,
+        BranchCond::Hi => 0x8,
+        BranchCond::Ls => 0x9,
+        BranchCond::Ge => 0xa,
+        BranchCond::Lt => 0xb,
+        BranchCond::Gt => 0xc,
+        BranchCond::Le => 0xd,
+        BranchCond::Al => 0xe,
+    }
+}
+
+/// Encodes a single A64 instruction into its 32-bit little-endian instruction word.
+pub fn encode_word(inst: Inst) -> u32 {
+    match inst {
+        Inst::AddSubImm { width, sub, set_flags, rd, rn, imm12, shift12 } => {
+            (sf(width) << 31)
+                | ((sub as u32) << 30)
+                | ((set_flags as u32) << 29)
+                | (0b100010 << 23)
+                | ((shift12 as u32) << 22)
+                | (((imm12 as u32) & 0xfff) << 10)
+                | (r(rn) << 5)
+                | r(rd)
+        }
+        Inst::AluReg { width, op, rd, rn, rm, shift, amount } => {
+            let (base, is_addsub) = match op {
+                AluOp::Add => (0b00_01011 << 24, true),
+                AluOp::Adds => (0b01_01011 << 24, true),
+                AluOp::Sub => (0b10_01011 << 24, true),
+                AluOp::Subs => (0b11_01011 << 24, true),
+                AluOp::And => (0b00_01010 << 24, false),
+                AluOp::Orr => (0b01_01010 << 24, false),
+                AluOp::Eor => (0b10_01010 << 24, false),
+                AluOp::Ands => (0b11_01010 << 24, false),
+            };
+            let _ = is_addsub;
+            (sf(width) << 31)
+                | base
+                | (shift_bits(shift) << 22)
+                | (r(rm) << 16)
+                | (((amount as u32) & 0x3f) << 10)
+                | (r(rn) << 5)
+                | r(rd)
+        }
+        Inst::MovWide { width, kind, rd, imm16, hw } => {
+            // kind: 0 = MOVN (opc=00), 2 = MOVZ (opc=10), 3 = MOVK (opc=11)
+            (sf(width) << 31)
+                | (((kind as u32) & 0x3) << 29)
+                | (0b100101 << 23)
+                | (((hw as u32) & 0x3) << 21)
+                | ((imm16 as u32) << 5)
+                | r(rd)
+        }
+        Inst::Madd { width, rd, rn, rm, ra } => {
+            (sf(width) << 31)
+                | (0b00_11011_000 << 21)
+                | (r(rm) << 16)
+                | (r(ra) << 10)
+                | (r(rn) << 5)
+                | r(rd)
+        }
+        Inst::Div { width, signed, rd, rn, rm } => {
+            (sf(width) << 31)
+                | (0b00_11010110 << 21)
+                | (r(rm) << 16)
+                | (0b00001 << 11)
+                | ((signed as u32) << 10)
+                | (r(rn) << 5)
+                | r(rd)
+        }
+        Inst::ShiftVar { width, kind, rd, rn, rm } => {
+            let op2 = match kind {
+                ShiftKind::Lsl => 0b001000,
+                ShiftKind::Lsr => 0b001001,
+                ShiftKind::Asr => 0b001010,
+            };
+            (sf(width) << 31)
+                | (0b00_11010110 << 21)
+                | (r(rm) << 16)
+                | (op2 << 10)
+                | (r(rn) << 5)
+                | r(rd)
+        }
+        Inst::Csel { width, rd, rn, rm, cond } => {
+            (sf(width) << 31)
+                | (0b00_11010100 << 21)
+                | (r(rm) << 16)
+                | (cond_bits(cond) << 12)
+                | (r(rn) << 5)
+                | r(rd)
+        }
+        Inst::MemImm { size_log2, load, rt, rn, imm12 } => {
+            (((size_log2 as u32) & 0x3) << 30)
+                | (0b111_0_01_0 << 23)
+                | ((load as u32) << 22)
+                | (((imm12 as u32) & 0xfff) << 10)
+                | (r(rn) << 5)
+                | r(rt)
+        }
+        Inst::Pair64 { load, mode, rt, rt2, rn, imm7 } => {
+            // mode: 0 = post-index (01), 1 = signed offset (10), 2 = pre-index (11)
+            let mode_bits = match mode {
+                0 => 0b01,
+                1 => 0b10,
+                _ => 0b11,
+            };
+            (0b10_101_0_0 << 25)
+                | (mode_bits << 23)
+                | ((load as u32) << 22)
+                | (((imm7 as u32) & 0x7f) << 15)
+                | (r(rt2) << 10)
+                | (r(rn) << 5)
+                | r(rt)
+        }
+        Inst::Branch { link, imm26 } => {
+            ((link as u32) << 31) | (0b00101 << 26) | ((imm26 as u32) & 0x03ff_ffff)
+        }
+        Inst::BranchCond { cond, imm19 } => {
+            (0b01010100 << 24) | (((imm19 as u32) & 0x7ffff) << 5) | cond_bits(cond)
+        }
+        Inst::CompareBranch { width, non_zero, rt, imm19 } => {
+            (sf(width) << 31)
+                | (0b011010 << 25)
+                | ((non_zero as u32) << 24)
+                | (((imm19 as u32) & 0x7ffff) << 5)
+                | r(rt)
+        }
+        Inst::BranchReg { op, rn } => {
+            // op: 0 = BR, 1 = BLR, 2 = RET
+            (0b1101011_00 << 23) | (((op as u32) & 0x3) << 21) | (0b11111_000000 << 10) | (r(rn) << 5)
+        }
+        Inst::Adr { page, rd, imm21 } => {
+            let u = imm21 as u32;
+            let immlo = u & 0x3;
+            let immhi = (u >> 2) & 0x7ffff;
+            ((page as u32) << 31) | (immlo << 29) | (0b10000 << 24) | (immhi << 5) | r(rd)
+        }
+        Inst::Svc { imm16 } => 0xd400_0001 | ((imm16 as u32) << 5),
+        Inst::Brk { imm16 } => 0xd420_0000 | ((imm16 as u32) << 5),
+        Inst::Nop => 0xd503_201f,
+        Inst::Yield => 0xd503_203f,
+        Inst::DmbIsh => 0xd503_3bbf,
+        Inst::AtomicOrder { size_log2, load, rt, rn } => {
+            // LDAR: size 001000 1 1 0 11111 1 11111 Rn Rt
+            // STLR: size 001000 1 0 0 11111 1 11111 Rn Rt
+            (((size_log2 as u32) & 0x3) << 30)
+                | (0b001000_1 << 23)
+                | ((load as u32) << 22)
+                | (0b0_11111_1_11111 << 10)
+                | (r(rn) << 5)
+                | r(rt)
+        }
+        Inst::Ldaxr { size_log2, rt, rn } => {
+            (((size_log2 as u32) & 0x3) << 30)
+                | (0b001000_0_1_0_11111_1_11111 << 10)
+                | (r(rn) << 5)
+                | r(rt)
+        }
+        Inst::Stlxr { size_log2, rs, rt, rn } => {
+            (((size_log2 as u32) & 0x3) << 30)
+                | (0b001000_0_0_0 << 21)
+                | (r(rs) << 16)
+                | (0b1_11111 << 10)
+                | (r(rn) << 5)
+                | r(rt)
+        }
+        Inst::FloatBin { double, op, rd, rn, rm } => {
+            let ftype: u32 = if double { 0b01 } else { 0b00 };
+            let opcode: u32 = match op {
+                0 => 0b0000, // FMUL
+                1 => 0b0001, // FDIV
+                2 => 0b0010, // FADD
+                _ => 0b0011, // FSUB
+            };
+            (0b000_11110 << 24)
+                | (ftype << 22)
+                | (1 << 21)
+                | (v(rm) << 16)
+                | (opcode << 12)
+                | (0b10 << 10)
+                | (v(rn) << 5)
+                | v(rd)
+        }
+    }
+}
+
+/// Appends the 4 little-endian bytes of `inst` to `out`.
+pub fn emit(out: &mut Vec<u8>, inst: Inst) {
+    let word = encode_word(inst);
+    out.push((word & 0xff) as u8);
+    out.push(((word >> 8) & 0xff) as u8);
+    out.push(((word >> 16) & 0xff) as u8);
+    out.push(((word >> 24) & 0xff) as u8);
+}

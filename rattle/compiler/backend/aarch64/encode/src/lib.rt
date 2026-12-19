@@ -1,0 +1,14 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 (A64) fixed-width 32-bit instruction representation and encoder.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod encode;
+pub mod inst;
+pub mod reg;
+
+pub use encode::{emit, encode_word};
+pub use inst::{AluOp, BranchCond, Inst, ShiftKind, Width};
+pub use reg::{FP, LR, Reg, SP, Vreg, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28, XZR};

@@ -1,0 +1,50 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 general-purpose and SIMD/FP register identifiers (5-bit encodings).
+
+/// A 64-bit general-purpose register (`X0`..`X30`), `SP`, or `XZR` (both encoded as 31).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reg {
+    pub n: u8,
+}
+
+/// A 128-bit SIMD / scalar floating-point register (`V0`..`V31`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Vreg {
+    pub n: u8,
+}
+
+pub const X0: Reg = Reg { n: 0 };
+pub const X1: Reg = Reg { n: 1 };
+pub const X2: Reg = Reg { n: 2 };
+pub const X3: Reg = Reg { n: 3 };
+pub const X4: Reg = Reg { n: 4 };
+pub const X5: Reg = Reg { n: 5 };
+pub const X6: Reg = Reg { n: 6 };
+pub const X7: Reg = Reg { n: 7 };
+pub const X8: Reg = Reg { n: 8 };
+pub const X9: Reg = Reg { n: 9 };
+pub const X10: Reg = Reg { n: 10 };
+pub const X11: Reg = Reg { n: 11 };
+pub const X12: Reg = Reg { n: 12 };
+pub const X13: Reg = Reg { n: 13 };
+pub const X14: Reg = Reg { n: 14 };
+pub const X15: Reg = Reg { n: 15 };
+pub const X16: Reg = Reg { n: 16 };
+pub const X17: Reg = Reg { n: 17 };
+pub const X18: Reg = Reg { n: 18 };
+pub const X19: Reg = Reg { n: 19 };
+pub const X20: Reg = Reg { n: 20 };
+pub const X21: Reg = Reg { n: 21 };
+pub const X22: Reg = Reg { n: 22 };
+pub const X23: Reg = Reg { n: 23 };
+pub const X24: Reg = Reg { n: 24 };
+pub const X25: Reg = Reg { n: 25 };
+pub const X26: Reg = Reg { n: 26 };
+pub const X27: Reg = Reg { n: 27 };
+pub const X28: Reg = Reg { n: 28 };
+pub const FP: Reg = Reg { n: 29 };
+pub const LR: Reg = Reg { n: 30 };
+pub const SP: Reg = Reg { n: 31 };
+pub const XZR: Reg = Reg { n: 31 };

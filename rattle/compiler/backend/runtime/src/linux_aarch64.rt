@@ -1,0 +1,41 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linux's system calls on AArch64 (`asm-generic/unistd.h`).
+//!
+//! Arguments go in `x0`..`x5`, the syscall number in `x8`, and the result returns in `x0`.
+//! `svc #0` invokes the kernel.
+
+pub const SYS_EXIT: u16 = 93;
+
+pub const SYS_EXIT_GROUP: u16 = 94;
+
+pub const SYS_FUTEX: u16 = 98;
+
+pub const SYS_CLOCK_GETTIME: u16 = 113;
+
+pub const SYS_SCHED_YIELD: u16 = 124;
+
+pub const SYS_RT_SIGACTION: u16 = 134;
+
+pub const SYS_RT_SIGPROCMASK: u16 = 135;
+
+pub const SYS_GETRLIMIT: u16 = 163;
+
+pub const SYS_SYSINFO: u16 = 179;
+
+pub const SYS_MUNMAP: u16 = 215;
+
+pub const SYS_MREMAP: u16 = 216;
+
+pub const SYS_CLONE: u16 = 220;
+
+pub const SYS_MMAP: u16 = 222;
+
+pub const SYS_MADVISE: u16 = 233;
+
+pub const SYS_PRLIMIT64: u16 = 261;
+
+pub const SYS_PWRITEV2: u16 = 287;
+
+pub const SIGNAL_SET_BYTES: i32 = 8;

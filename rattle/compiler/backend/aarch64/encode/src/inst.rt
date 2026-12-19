@@ -1,0 +1,140 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Baseline AArch64 (A64) instruction set for Rattle code generation and Linux runtime.
+
+use crate::reg::{Reg, Vreg};
+
+/// Operand width: 32-bit (`W`) or 64-bit (`X`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Width {
+    W32,
+    W64,
+}
+
+/// Shift kind for shifted-register ALU instructions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShiftKind {
+    Lsl,
+    Lsr,
+    Asr,
+}
+
+/// Logical / arithmetic register operations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AluOp {
+    Add,
+    Adds,
+    Sub,
+    Subs,
+    And,
+    Ands,
+    Orr,
+    Eor,
+}
+
+/// Standard A64 condition codes (4-bit encoding).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BranchCond {
+    Eq,
+    Ne,
+    Cs,
+    Cc,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+    Al,
+}
+
+/// A baseline A64 instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Inst {
+    /// `ADD`/`ADDS`/`SUB`/`SUBS` immediate (12-bit unsigned immediate, optional LSL #12).
+    AddSubImm {
+        width: Width,
+        sub: bool,
+        set_flags: bool,
+        rd: Reg,
+        rn: Reg,
+        imm12: u16,
+        shift12: bool,
+    },
+    /// `ADD`/`ADDS`/`SUB`/`SUBS`/`AND`/`ANDS`/`ORR`/`EOR` shifted register.
+    AluReg {
+        width: Width,
+        op: AluOp,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        shift: ShiftKind,
+        amount: u8,
+    },
+    /// `MOVZ` / `MOVN` / `MOVK` (`hw` in 0..=3 selects 16-bit lane).
+    MovWide {
+        width: Width,
+        kind: u8,
+        rd: Reg,
+        imm16: u16,
+        hw: u8,
+    },
+    /// `MADD` (`MUL` when `ra == XZR`).
+    Madd { width: Width, rd: Reg, rn: Reg, rm: Reg, ra: Reg },
+    /// `UDIV` / `SDIV`.
+    Div { width: Width, signed: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// `LSLV` / `LSRV` / `ASRV`.
+    ShiftVar { width: Width, kind: ShiftKind, rd: Reg, rn: Reg, rm: Reg },
+    /// `CSEL Rd, Rn, Rm, cond`.
+    Csel { width: Width, rd: Reg, rn: Reg, rm: Reg, cond: BranchCond },
+    /// `LDR`/`STR` unsigned scaled offset (`imm12` is scaled by access size: 1/2/4/8 bytes).
+    MemImm {
+        size_log2: u8,
+        load: bool,
+        rt: Reg,
+        rn: Reg,
+        imm12: u16,
+    },
+    /// `LDP`/`STP` 64-bit signed offset (`imm7` is scaled by 8 bytes; `mode`: 0=post, 1=signed-off, 2=pre).
+    Pair64 {
+        load: bool,
+        mode: u8,
+        rt: Reg,
+        rt2: Reg,
+        rn: Reg,
+        imm7: i8,
+    },
+    /// `B` / `BL` PC-relative 26-bit signed word offset.
+    Branch { link: bool, imm26: i32 },
+    /// `B.cond` PC-relative 19-bit signed word offset.
+    BranchCond { cond: BranchCond, imm19: i32 },
+    /// `CBZ` / `CBNZ` PC-relative 19-bit signed word offset.
+    CompareBranch { width: Width, non_zero: bool, rt: Reg, imm19: i32 },
+    /// `BR` / `BLR` / `RET`.
+    BranchReg { op: u8, rn: Reg },
+    /// `ADRP` (page=true) / `ADR` (page=false) PC-relative 21-bit signed offset.
+    Adr { page: bool, rd: Reg, imm21: i32 },
+    /// `SVC #imm16` (Linux syscall uses `imm16 = 0`).
+    Svc { imm16: u16 },
+    /// `BRK #imm16`.
+    Brk { imm16: u16 },
+    /// `NOP`.
+    Nop,
+    /// `YIELD`.
+    Yield,
+    /// `DMB ISH` (inner shareable full memory barrier).
+    DmbIsh,
+    /// `LDAR` / `STLR` (load-acquire / store-release, `size_log2` in 0..=3).
+    AtomicOrder { size_log2: u8, load: bool, rt: Reg, rn: Reg },
+    /// `LDAXR` (load-acquire exclusive).
+    Ldaxr { size_log2: u8, rt: Reg, rn: Reg },
+    /// `STLXR` (store-release exclusive, status in `rs`).
+    Stlxr { size_log2: u8, rs: Reg, rt: Reg, rn: Reg },
+    /// Scalar IEEE-754 `FADD`/`FSUB`/`FMUL`/`FDIV` (`op`: 0=mul, 1=div, 2=add, 3=sub).
+    FloatBin { double: bool, op: u8, rd: Vreg, rn: Vreg, rm: Vreg },
+}
