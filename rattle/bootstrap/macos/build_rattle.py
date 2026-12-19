@@ -381,6 +381,11 @@ def main() -> None:
     p_stage.add_argument("--dylib", type=Path, default=None)
     p_stage.add_argument("--skip-existing", action="store_true")
 
+    p_linux = sub.add_parser("linux-host", help="Build a standalone ARM64 Linux compiler without AnTT")
+    p_linux.add_argument("compiler", type=Path)
+    p_linux.add_argument("stage_dir", type=Path)
+    p_linux.add_argument("-j", "--jobs", type=int, default=8)
+
     p_self = sub.add_parser("self-host", help="Run Stage 2 -> Stage 3 -> Stage 4 fixed-point self-hosting")
     p_self.add_argument("stage1_bootstrap", type=Path)
     p_self.add_argument("-j", "--jobs", type=int, default=8)
@@ -406,6 +411,23 @@ def main() -> None:
             dylib_source=args.dylib.resolve() if args.dylib else None,
             skip_existing=args.skip_existing,
         )
+    elif args.cmd == "linux-host":
+        stage = args.stage_dir.resolve()
+        stage.mkdir(parents=True, exist_ok=True)
+        main = "compiler/cli/rattle"
+        inputs = []
+        for crate in gs.all_crates(main):
+            root = Path(main) / "src/linux.rt" if crate == main else gs.crate_root(crate).relative_to(RATTLE_DIR)
+            deps = [crate_name(d) for d in gs.deps_of(crate)]
+            inputs.append(crate_name(crate) + "=" + ",".join([str(root), *deps]))
+        (stage / "compiler.args").write_text("\n".join(inputs) + "\n", encoding="utf-8")
+        binary = stage / "rattle"
+        subprocess.run([
+            str(args.compiler.resolve()), "build", "--unproved", "--target", "aarch64-linux",
+            "--threads", str(args.jobs), "--library-crates", LIBRARY_CRATES,
+            "--crate-name", "rattle", "--output", str(binary), *inputs,
+        ], cwd=RATTLE_DIR, check=True)
+        binary.chmod(0o755)
     elif args.cmd == "self-host":
         stage1 = args.stage1_bootstrap.resolve()
         s2_dir = REPO_DIR / "build" / "stage2"
