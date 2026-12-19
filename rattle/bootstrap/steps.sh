@@ -12,7 +12,7 @@ export RUSTFLAGS RUSTC_WRAPPER=$PWD/bootstrap/for-musl.sh
 unset CARGO_ENCODED_RUSTFLAGS
 # These would choose another antt, or other limits than the compiler's.
 unset ANTT TIME MAX_TYPE_DEPTH SEARCH_DEPTH MAX_MACRO_DEPTH
-musl=x86_64-unknown-linux-musl
+musl=${RATTLE_MUSL_TARGET:-$(uname -m)-unknown-linux-musl}
 workspace=build/cargo/image
 image=build/cargo/$musl/release/image
 

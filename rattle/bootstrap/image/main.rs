@@ -6,6 +6,7 @@
 #![no_main]
 
 mod allocator;
+#[cfg(target_arch = "x86_64")]
 mod memory;
 
 #[path = "antt.shims"]

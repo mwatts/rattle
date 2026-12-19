@@ -18,7 +18,7 @@ scratch=$work/fetch/Cargo.toml
 
 # antt's folder chooses the toolchain, and has the lock file.
 cd ../antt
-musl=x86_64-unknown-linux-musl
+musl=${RATTLE_MUSL_TARGET:-$(uname -m)-unknown-linux-musl}
 toolchain=$(rustc --print sysroot)
 
 fail() {

@@ -6,6 +6,7 @@
 #[path = "../allocator.rs"]
 mod allocator;
 
+#[cfg(target_arch = "x86_64")]
 #[path = "../memory.rs"]
 mod memory;
 
