@@ -39,6 +39,7 @@ dir=rattle/bootstrap/macos
 uv run --no-project "$dir/build_rattle.py" linux-host build/rattle build/linux-arm64
 git ls-files LICENSE rattle/library rattle/compiler rattle/third_party rattle/tests/programs/hello \
   "$dir/build_linux.sh" "$dir/check_linux_host.sh" "$dir/tests/linux_arm64_suite" \
+  "$dir/check_branches.sh" "$dir/tests/branches" \
   >build/linux-arm64/files
 COPYFILE_DISABLE=1 tar -czf build/rattle-linux-arm64.tar.gz -T build/linux-arm64/files \
   build/linux-arm64/rattle build/linux-arm64/compiler.args rattle/build/compiler
@@ -68,6 +69,32 @@ checks. Use a writable, executable temporary directory.
 cd rattle
 bootstrap/macos/check_linux_host.sh ../build/linux-arm64/rattle ../build/linux-arm64/compiler.args
 ```
+
+## Check the ARM64 branch encodings
+
+The [AnTT proofs](../rattle/bootstrap/macos/src/Proofs.antt) show that the
+model encodes the correct opcode and displacement for both direct branches
+(`B`) and calls (`BL`). They cover all signed 26-bit word offsets, including
+−33,554,432 and +33,554,431. Recheck them from the repository root on the Mac.
+
+```sh
+export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+dir=rattle/bootstrap/macos
+for lemma in branch_forward branch_backward; do
+  uv run --no-project python "$dir/rattle-macos" verify "RattleMacOS.Proofs.$lemma" "$dir/src"
+done
+```
+
+The production encoder is separate Rattle code. Run its exhaustive test
+from the repository root using the command for the current host.
+
+```sh
+(cd rattle && bootstrap/macos/check_branches.sh ../build/rattle)              # Mac
+(cd rattle && bootstrap/macos/check_branches.sh ../build/linux-arm64/rattle)  # Linux
+```
+
+These checks leave branch placement, out-of-range handling and execution
+semantics outside the proof.
 
 ## Sources on 2026-12-19
 
