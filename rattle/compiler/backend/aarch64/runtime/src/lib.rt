@@ -1,0 +1,13 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 Linux runtime routines (`_start`, `report`, page mapping, futex, yield, exit).
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod routines;
+
+pub use routines::{
+    emit_exit_group, emit_futex_wait, emit_futex_wake, emit_map_pages, emit_remap_pages,
+    emit_report, emit_sched_yield, emit_start, emit_unmap_pages,
+};

@@ -1,0 +1,180 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Low-level AArch64 Linux runtime helpers emitted via `aarch64_assembler`.
+//!
+//! All routines follow AAPCS64 (`x0`..`x5` arguments, `x0` return, 16-byte aligned `sp`,
+//! no red zone) and `asm-generic/unistd.h` syscall numbers.
+
+use aarch64_assembler::{Assembler, Label};
+use aarch64_encode::{
+    AluOp, Inst, ShiftKind, Width, FP, LR, SP, X0, X1, X2, X3, X4, X5, XZR,
+};
+
+const SYS_WRITEV: u16 = 66;
+const SYS_EXIT_GROUP: u16 = 94;
+const SYS_FUTEX: u16 = 98;
+const SYS_SCHED_YIELD: u16 = 124;
+const SYS_MUNMAP: u16 = 215;
+const SYS_MREMAP: u16 = 216;
+const SYS_MMAP: u16 = 222;
+const SYS_PWRITEV2: u16 = 287;
+
+const STANDARD_ERROR: u64 = 2;
+const PROT_READ_WRITE: u64 = 3;
+const MAP_PRIVATE_ANON: u64 = 0x22;
+const FUTEX_WAIT_PRIVATE: u64 = 128;
+const FUTEX_WAKE_PRIVATE: u64 = 129;
+
+fn mov_reg(asm: &mut Assembler, dst: aarch64_encode::Reg, src: aarch64_encode::Reg) {
+    asm.emit(Inst::AluReg {
+        width: Width::W64,
+        op: AluOp::Add,
+        rd: dst,
+        rn: src,
+        rm: XZR,
+        shift: ShiftKind::Lsl,
+        amount: 0,
+    });
+}
+
+fn ret(asm: &mut Assembler) {
+    asm.emit(Inst::BranchReg { op: 2, rn: LR });
+}
+
+/// Emits `_start`: calls `main` (which returns exit status in `x0`), then invokes `exit_group(x0)`.
+pub fn emit_start(asm: &mut Assembler, main_label: Label) {
+    // Clear frame pointer to mark the bottom of the call stack per AAPCS64.
+    mov_reg(asm, FP, XZR);
+    asm.branch(true, main_label);
+    asm.syscall(SYS_EXIT_GROUP);
+    asm.emit(Inst::Brk { imm16: 1 });
+}
+
+/// Emits `fn(status: i32) -> !` calling `exit_group(x0)`.
+pub fn emit_exit_group(asm: &mut Assembler) {
+    asm.syscall(SYS_EXIT_GROUP);
+    asm.emit(Inst::Brk { imm16: 1 });
+}
+
+/// Emits `fn(text: *const u8, size: u64) -> i64` sending a panic/report message to stderr
+/// via `pwritev2(2, &iov, 1, -1, 0, 0)`, matching `runtime/src/report.rt`.
+pub fn emit_report(asm: &mut Assembler) {
+    // Allocate 16 bytes on SP for `struct iovec { iov_base: x0, iov_len: x1 }`.
+    asm.emit(Inst::Pair64 {
+        load: false,
+        mode: 2, // pre-index: [sp, #-16]!
+        rt: X0,
+        rt2: X1,
+        rn: SP,
+        imm7: -2,
+    });
+    asm.emit_imm64(X0, STANDARD_ERROR);
+    // x1 = sp (cannot use ADD shifted-reg with SP; use ADD immediate #0).
+    asm.emit(Inst::AddSubImm {
+        width: Width::W64,
+        sub: false,
+        set_flags: false,
+        rd: X1,
+        rn: SP,
+        imm12: 0,
+        shift12: false,
+    });
+    asm.emit_imm64(X2, 1);
+    // x3 = -1 (AT_CURSOR): MOVN X3, #0
+    asm.emit(Inst::MovWide {
+        width: Width::W64,
+        kind: 0, // MOVN
+        rd: X3,
+        imm16: 0,
+        hw: 0,
+    });
+    asm.emit_imm64(X4, 0);
+    asm.emit_imm64(X5, 0);
+    asm.syscall(SYS_PWRITEV2);
+    // Fall back to `writev(2, &iov, 1)` if the environment returns `-ENOSYS` (-38),
+    // e.g. older QEMU user-mode emulators. `x1` (&iov) and `x2` (1) are preserved by Linux.
+    let done = asm.label();
+    asm.emit(Inst::AddSubImm {
+        width: Width::W64,
+        sub: false,
+        set_flags: true,
+        rd: XZR,
+        rn: X0,
+        imm12: 38, // x0 + 38 == 0 iff x0 == -ENOSYS
+        shift12: false,
+    });
+    asm.branch_cond(aarch64_encode::BranchCond::Ne, done.label());
+    asm.emit_imm64(X0, STANDARD_ERROR);
+    asm.syscall(SYS_WRITEV);
+    asm.bind(done);
+    // Reclaim 16-byte iovec frame.
+    asm.emit(Inst::AddSubImm {
+        width: Width::W64,
+        sub: false,
+        set_flags: false,
+        rd: SP,
+        rn: SP,
+        imm12: 16,
+        shift12: false,
+    });
+    ret(asm);
+}
+
+/// Emits `fn(len: u64) -> *mut u8` calling anonymous private RW `mmap(0, len, 3, 0x22, -1, 0)`.
+pub fn emit_map_pages(asm: &mut Assembler) {
+    mov_reg(asm, X1, X0); // len
+    asm.emit_imm64(X0, 0); // addr = NULL
+    asm.emit_imm64(X2, PROT_READ_WRITE);
+    asm.emit_imm64(X3, MAP_PRIVATE_ANON);
+    asm.emit(Inst::MovWide {
+        width: Width::W64,
+        kind: 0, // MOVN -> -1
+        rd: X4,
+        imm16: 0,
+        hw: 0,
+    });
+    asm.emit_imm64(X5, 0);
+    asm.syscall(SYS_MMAP);
+    ret(asm);
+}
+
+/// Emits `fn(addr: *mut u8, len: u64) -> i64` calling `munmap(x0, x1)`.
+pub fn emit_unmap_pages(asm: &mut Assembler) {
+    asm.syscall(SYS_MUNMAP);
+    ret(asm);
+}
+
+/// Emits `fn(addr: *mut u8, old_len: u64, new_len: u64, flags: u64) -> *mut u8` calling `mremap`.
+pub fn emit_remap_pages(asm: &mut Assembler) {
+    asm.syscall(SYS_MREMAP);
+    ret(asm);
+}
+
+/// Emits `fn(addr: *const u32, expected: u32) -> i64` calling `futex(addr, FUTEX_WAIT_PRIVATE, expected, 0, 0, 0)`.
+pub fn emit_futex_wait(asm: &mut Assembler) {
+    mov_reg(asm, X2, X1); // expected
+    asm.emit_imm64(X1, FUTEX_WAIT_PRIVATE);
+    asm.emit_imm64(X3, 0);
+    asm.emit_imm64(X4, 0);
+    asm.emit_imm64(X5, 0);
+    asm.syscall(SYS_FUTEX);
+    ret(asm);
+}
+
+/// Emits `fn(addr: *const u32, count: u32) -> i64` calling `futex(addr, FUTEX_WAKE_PRIVATE, count, 0, 0, 0)`.
+pub fn emit_futex_wake(asm: &mut Assembler) {
+    mov_reg(asm, X2, X1); // count
+    asm.emit_imm64(X1, FUTEX_WAKE_PRIVATE);
+    asm.emit_imm64(X3, 0);
+    asm.emit_imm64(X4, 0);
+    asm.emit_imm64(X5, 0);
+    asm.syscall(SYS_FUTEX);
+    ret(asm);
+}
+
+/// Emits `fn() -> i64` calling `sched_yield()`.
+pub fn emit_sched_yield(asm: &mut Assembler) {
+    asm.syscall(SYS_SCHED_YIELD);
+    ret(asm);
+}
