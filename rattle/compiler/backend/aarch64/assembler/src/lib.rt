@@ -1,0 +1,10 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns AArch64 (A64) instructions and labels into machine code bytes.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod assembler;
+
+pub use assembler::{Assembler, FixupError, FixupKind, Label, Unbound};

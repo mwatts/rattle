@@ -1,0 +1,263 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 (A64) single-pass assembler with forward/backward label patching.
+
+use aarch64_encode::{
+    BranchCond, Inst, Reg, Width, X0, X8, XZR, emit, encode_word,
+};
+
+/// A target location in the code stream. May be referenced before it is bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Label {
+    index: usize,
+}
+
+/// Linear token granting the right to bind a [`Label`] once.
+pub struct Unbound {
+    label: Label,
+}
+
+impl Unbound {
+    #[inline]
+    pub fn label(&self) -> Label {
+        self.label
+    }
+}
+
+/// Kind of PC-relative A64 instruction fixup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FixupKind {
+    /// `B` / `BL`: signed 26-bit instruction-word offset (±128 MiB).
+    Branch26 { link: bool },
+    /// `B.cond`: signed 19-bit instruction-word offset (±1 MiB).
+    BranchCond19 { cond: BranchCond },
+    /// `CBZ` / `CBNZ`: signed 19-bit instruction-word offset (±1 MiB).
+    CompareBranch19 { width: Width, non_zero: bool, rt: Reg },
+    /// `ADR`: signed 21-bit byte offset (±1 MiB).
+    Adr21 { rd: Reg },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fixup {
+    offset: usize,
+    label: Label,
+    kind: FixupKind,
+}
+
+/// Failure during label resolution or range checking.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FixupError {
+    UnboundLabel(usize),
+    OutOfRange { offset: usize, delta_bytes: i64 },
+}
+
+/// Accumulates A64 instructions, raw data, and label fixups.
+pub struct Assembler {
+    bytes: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<Fixup>,
+}
+
+impl Assembler {
+    pub fn new() -> Assembler {
+        Assembler {
+            bytes: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    /// Current byte offset in the output stream.
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Allocates a fresh unbound label.
+    pub fn label(&mut self) -> Unbound {
+        let index = self.labels.len();
+        self.labels.push(None);
+        Unbound { label: Label { index } }
+    }
+
+    /// Binds `unbound` to the current byte position.
+    pub fn bind(&mut self, unbound: Unbound) {
+        self.labels[unbound.label.index] = Some(self.bytes.len());
+    }
+
+    /// Emits a single 32-bit A64 instruction.
+    #[inline]
+    pub fn emit(&mut self, inst: Inst) {
+        emit(&mut self.bytes, inst);
+    }
+
+    /// Appends raw bytes (e.g. read-only constants or strings) and pads to 4-byte alignment if requested.
+    pub fn emit_bytes(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+    }
+
+    /// Pads with zero bytes until `position()` is a multiple of `align` (must be power of two).
+    pub fn align(&mut self, align: usize) {
+        while (self.bytes.len() & (align - 1)) != 0 {
+            self.bytes.push(0);
+        }
+    }
+
+    /// Loads an arbitrary 64-bit immediate into `rd` using `MOVZ` followed by `MOVK` for non-zero lanes.
+    pub fn emit_imm64(&mut self, rd: Reg, value: u64) {
+        let low = (value & 0xffff) as u16;
+        self.emit(Inst::MovWide {
+            width: Width::W64,
+            kind: 2, // MOVZ
+            rd,
+            imm16: low,
+            hw: 0,
+        });
+        let mut hw: u8 = 1;
+        while hw < 4 {
+            let chunk = ((value >> ((hw as u32) * 16)) & 0xffff) as u16;
+            if chunk != 0 {
+                self.emit(Inst::MovWide {
+                    width: Width::W64,
+                    kind: 3, // MOVK
+                    rd,
+                    imm16: chunk,
+                    hw,
+                });
+            }
+            hw += 1;
+        }
+    }
+
+    /// Emits a `B` (`link = false`) or `BL` (`link = true`) to `target`.
+    pub fn branch(&mut self, link: bool, target: Label) {
+        let offset = self.bytes.len();
+        self.fixups.push(Fixup {
+            offset,
+            label: target,
+            kind: FixupKind::Branch26 { link },
+        });
+        self.emit(Inst::Branch { link, imm26: 0 });
+    }
+
+    /// Emits a conditional branch `B.<cond>` to `target`.
+    pub fn branch_cond(&mut self, cond: BranchCond, target: Label) {
+        let offset = self.bytes.len();
+        self.fixups.push(Fixup {
+            offset,
+            label: target,
+            kind: FixupKind::BranchCond19 { cond },
+        });
+        self.emit(Inst::BranchCond { cond, imm19: 0 });
+    }
+
+    /// Emits `CBZ` (`non_zero = false`) or `CBNZ` (`non_zero = true`) to `target`.
+    pub fn compare_branch(&mut self, width: Width, non_zero: bool, rt: Reg, target: Label) {
+        let offset = self.bytes.len();
+        self.fixups.push(Fixup {
+            offset,
+            label: target,
+            kind: FixupKind::CompareBranch19 { width, non_zero, rt },
+        });
+        self.emit(Inst::CompareBranch { width, non_zero, rt, imm19: 0 });
+    }
+
+    /// Emits `ADR rd, target` to load a PC-relative label address into `rd`.
+    pub fn adr(&mut self, rd: Reg, target: Label) {
+        let offset = self.bytes.len();
+        self.fixups.push(Fixup {
+            offset,
+            label: target,
+            kind: FixupKind::Adr21 { rd },
+        });
+        self.emit(Inst::Adr { page: false, rd, imm21: 0 });
+    }
+
+    /// Invokes a Linux AArch64 system call (`x8 = number`, `svc #0`).
+    pub fn syscall(&mut self, number: u16) {
+        self.emit(Inst::MovWide {
+            width: Width::W64,
+            kind: 2, // MOVZ
+            rd: X8,
+            imm16: number,
+            hw: 0,
+        });
+        self.emit(Inst::Svc { imm16: 0 });
+    }
+
+    /// Branches to `target` if the Linux syscall result in `x0` is negative.
+    pub fn jump_if_failed(&mut self, target: Label) {
+        self.emit(Inst::AddSubImm {
+            width: Width::W64,
+            sub: true,
+            set_flags: true,
+            rd: XZR,
+            rn: X0,
+            imm12: 0,
+            shift12: false,
+        });
+        self.branch_cond(BranchCond::Lt, target);
+    }
+
+    /// Patches all label fixups and returns the finalized machine code bytes.
+    pub fn finish(mut self) -> Result<Vec<u8>, FixupError> {
+        let mut i = 0;
+        while i < self.fixups.len() {
+            let fix = self.fixups[i];
+            let target_pos = match self.labels[fix.label.index] {
+                Some(pos) => pos,
+                None => return Err(FixupError::UnboundLabel(fix.label.index)),
+            };
+            let delta = (target_pos as i64) - (fix.offset as i64);
+            let inst = match fix.kind {
+                FixupKind::Branch26 { link } => {
+                    let words = delta >> 2;
+                    if (delta & 3) != 0 || words < -(1 << 25) || words >= (1 << 25) {
+                        return Err(FixupError::OutOfRange {
+                            offset: fix.offset,
+                            delta_bytes: delta,
+                        });
+                    }
+                    Inst::Branch { link, imm26: words as i32 }
+                }
+                FixupKind::BranchCond19 { cond } => {
+                    let words = delta >> 2;
+                    if (delta & 3) != 0 || words < -(1 << 18) || words >= (1 << 18) {
+                        return Err(FixupError::OutOfRange {
+                            offset: fix.offset,
+                            delta_bytes: delta,
+                        });
+                    }
+                    Inst::BranchCond { cond, imm19: words as i32 }
+                }
+                FixupKind::CompareBranch19 { width, non_zero, rt } => {
+                    let words = delta >> 2;
+                    if (delta & 3) != 0 || words < -(1 << 18) || words >= (1 << 18) {
+                        return Err(FixupError::OutOfRange {
+                            offset: fix.offset,
+                            delta_bytes: delta,
+                        });
+                    }
+                    Inst::CompareBranch { width, non_zero, rt, imm19: words as i32 }
+                }
+                FixupKind::Adr21 { rd } => {
+                    if delta < -(1 << 20) || delta >= (1 << 20) {
+                        return Err(FixupError::OutOfRange {
+                            offset: fix.offset,
+                            delta_bytes: delta,
+                        });
+                    }
+                    Inst::Adr { page: false, rd, imm21: delta as i32 }
+                }
+            };
+            let word = encode_word(inst);
+            self.bytes[fix.offset] = (word & 0xff) as u8;
+            self.bytes[fix.offset + 1] = ((word >> 8) & 0xff) as u8;
+            self.bytes[fix.offset + 2] = ((word >> 16) & 0xff) as u8;
+            self.bytes[fix.offset + 3] = ((word >> 24) & 0xff) as u8;
+            i += 1;
+        }
+        Ok(self.bytes)
+    }
+}
