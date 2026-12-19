@@ -3,6 +3,7 @@
 
 import Arm64.Demo
 import Arm64.BareMetal
+import Arm64.MachO
 
 open Arm64
 open Arm64.Demo
@@ -22,6 +23,7 @@ def parseExpr : List Expr → List String → Option Expr
 
 private inductive RunMode where
   | emitElf
+  | emitMachO
   | runModel
   | batchFuzz (dir : System.FilePath)
   | bareMetal
@@ -47,6 +49,9 @@ private def parseCli : List String → Option CliArgs
   | "--bare-metal" :: rest => do
     let parsed ← parseCli rest
     some { parsed with mode := .bareMetal }
+  | "--macho" :: rest => do
+    let parsed ← parseCli rest
+    some { parsed with mode := .emitMachO }
   | tok :: rest => do
     let parsed ← parseCli rest
     some { parsed with tokens := tok :: parsed.tokens }
@@ -66,7 +71,7 @@ private def splitTokens (toks : List String) : List String :=
 
 def main (args : List String) : IO UInt32 := do
   let some cli := parseCli args
-    | IO.eprintln "usage: arm64-compile [--output <file>] [--run-model | --batch-fuzz <dir> | --bare-metal] EXPRESSION..."
+    | IO.eprintln "usage: arm64-compile [--output <file>] [--macho | --run-model | --batch-fuzz <dir> | --bare-metal] EXPRESSION..."
       return 1
   match cli.mode with
   | .bareMetal =>
@@ -111,6 +116,22 @@ def main (args : List String) : IO UInt32 := do
       return 1
     let (ev, mx0, mex, mhalt) := evalViaModel e
     IO.println s!"eval={ev} model_x0={mx0} model_exit={mex} halted={mhalt}"
+    return 0
+  | .emitMachO =>
+    let toks := splitTokens cli.tokens
+    let some e := parseExpr [] toks
+      | IO.eprintln "usage: arm64-compile --macho [--output <file.o>] EXPRESSION...\n\
+          EXPRESSION is in postfix, e.g.: 1 2 add 7 mul\n\
+          Supported operators: add, sub, mul, neg"
+        return 1
+    let bytes := Arm64.MachO.machoObject e
+    match cli.output with
+    | some path =>
+      IO.FS.writeBinFile path bytes
+    | none =>
+      let out ← IO.getStdout
+      out.write bytes
+      out.flush
     return 0
   | .emitElf =>
     let toks := splitTokens cli.tokens

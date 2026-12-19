@@ -1,0 +1,8 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+#[unconfined]
+fn main() -> u8 {
+    let _ = std::os::linux::write(1, b"Hello from Rattle on Apple Silicon!\n");
+    0
+}

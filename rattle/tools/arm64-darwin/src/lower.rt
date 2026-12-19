@@ -1,0 +1,936 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lowers Rattle `.rtb` MIR (`mir_library::Bodies`) to ARM64 Darwin Mach-O `MH_OBJECT`.
+
+use base::ItemId;
+use crate::encode::{Assembler, Cond, Label, Reg};
+use crate::macho::{self, Reloc, RelocKind, Symbol};
+use mir::{
+    BinaryOp, Body, Constant, Declaration, Function, FunctionRef, IntTy, Operand, Rvalue,
+    Statement, Term, Ty,
+};
+use mir_library::{Bodies, Declared, Defined};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Drop)]
+struct CstringChunk {
+    id: ItemId,
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum PendingSym {
+    Write,
+    Exit,
+    Cstring(usize),
+}
+
+#[derive(Clone, Copy)]
+struct PendingReloc {
+    offset: usize,
+    sym: PendingSym,
+    kind: RelocKind,
+}
+
+#[derive(Drop)]
+struct FuncMeta {
+    id: ItemId,
+    sym_name: String,
+    offset: usize,
+    is_main: bool,
+}
+
+/// Built-in demo emitting `_main` that prints a greeting via `_write` relocation and exits `0`.
+pub fn compile_demo_hello() -> Result<Vec<u8>, String> {
+    let msg = b"Hello from Rattle on Apple Silicon!\n";
+    let mut cstring = Vec::with_capacity(msg.len() + 1);
+    cstring.extend_from_slice(msg);
+    cstring.push(0); // NUL terminator required by S_CSTRING_LITERALS
+
+    let mut asm = Assembler::new();
+    let mut relocs = Vec::new();
+
+    // Standard Darwin AAPCS64 prologue preserving x29/x30 and 16-byte SP alignment.
+    asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+    asm.mov_reg(Reg::X29, Reg::SP)?;
+
+    // _write(1, L_.str.0, msg.len())
+    asm.movz(Reg::X0, 1, 0)?;
+    let adrp_off = asm.adrp_reloc(Reg::X1);
+    let add_off = asm.add_pageoff12_reloc(Reg::X1, Reg::X1);
+    asm.mov_imm64(Reg::X2, msg.len() as u64)?;
+    let bl_off = asm.bl_reloc();
+
+    // Return 0
+    asm.movz(Reg::X0, 0, 0)?;
+    asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+    asm.ret(Reg::X30);
+
+    let text = asm.finish()?;
+    let cstring_base = text.len() as u64;
+
+    // Symbol table:
+    //   0: _main (defined in __TEXT,__text)
+    //   1: _write (undefined external)
+    //   2: L_.str.0 (local in __TEXT,__cstring)
+    let symbols = vec![
+        Symbol::ext_text("_main".to_string(), 0),
+        Symbol::ext_undef("_write".to_string()),
+        Symbol::local_cstring("L_.str.0".to_string(), cstring_base),
+    ];
+
+    relocs.push(Reloc {
+        offset: adrp_off as u32,
+        sym_index: 2,
+        kind: RelocKind::Page21,
+    });
+    relocs.push(Reloc {
+        offset: add_off as u32,
+        sym_index: 2,
+        kind: RelocKind::PageOff12,
+    });
+    relocs.push(Reloc {
+        offset: bl_off as u32,
+        sym_index: 1,
+        kind: RelocKind::Branch26,
+    });
+
+    Ok(macho::build_object(&text, &cstring, &relocs, &symbols))
+}
+
+/// Lowers a loaded `.rtb` [`Bodies`] bundle into an ARM64 Darwin Mach-O `MH_OBJECT`.
+pub fn compile_to_macho(bodies: &Bodies) -> Result<Vec<u8>, String> {
+    let (cstring_chunks, cstring_bytes) = collect_cstrings(bodies.declarations())?;
+    let mut cstring_index: HashMap<ItemId, usize> = HashMap::new();
+    for (idx, chunk) in cstring_chunks.iter().enumerate() {
+        cstring_index.insert(chunk.id, idx);
+    }
+
+    let mut by_id: HashMap<ItemId, &Defined> = HashMap::new();
+    for def in bodies.functions() {
+        by_id.insert(def.id, def);
+    }
+
+    let main_def = find_main(bodies.functions())?;
+    let reachable_ids = collect_reachable_functions(main_def.id, &by_id)?;
+
+    let mut asm = Assembler::new();
+    let mut fn_labels: HashMap<ItemId, Label> = HashMap::new();
+    for id in &reachable_ids {
+        fn_labels.insert(*id, asm.create_label());
+    }
+
+    let mut pending_relocs: Vec<PendingReloc> = Vec::new();
+    let mut func_metas: Vec<FuncMeta> = Vec::new();
+    let mut helper_idx = 0usize;
+
+    for id in &reachable_ids {
+        let Some(def) = by_id.get(id) else {
+            return Err(format!(
+                "missing definition for reachable function 0x{:016x}",
+                id.to_bits()
+            ));
+        };
+        let Some(label) = fn_labels.get(id).copied() else {
+            return Err("internal error: missing function label".to_string());
+        };
+        let is_main = *id == main_def.id;
+        let offset = asm.pos();
+        let sym_name = if is_main {
+            "_main".to_string()
+        } else {
+            let name = sanitize_symbol(def.name.as_str(), helper_idx);
+            helper_idx += 1;
+            name
+        };
+        func_metas.push(FuncMeta {
+            id: *id,
+            sym_name,
+            offset,
+            is_main,
+        });
+        lower_function(
+            def,
+            label,
+            is_main,
+            &cstring_index,
+            &fn_labels,
+            &mut pending_relocs,
+            &mut asm,
+        )?;
+    }
+
+    let text = asm.finish()?;
+    let cstring_base = text.len() as u64;
+
+    // Build symbol table: defined functions first, then referenced externs & cstrings.
+    let mut symbols: Vec<Symbol> = Vec::new();
+    for meta in &func_metas {
+        symbols.push(Symbol::ext_text(meta.sym_name.clone(), meta.offset as u64));
+    }
+
+    let mut write_sym: Option<u32> = None;
+    let mut exit_sym: Option<u32> = None;
+    let mut cstring_syms: HashMap<usize, u32> = HashMap::new();
+    let mut relocs: Vec<Reloc> = Vec::with_capacity(pending_relocs.len());
+
+    for pr in &pending_relocs {
+        let sym_index = match pr.sym {
+            PendingSym::Write => {
+                if let Some(idx) = write_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_write".to_string()));
+                    write_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Exit => {
+                if let Some(idx) = exit_sym {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    symbols.push(Symbol::ext_undef("_exit".to_string()));
+                    exit_sym = Some(idx);
+                    idx
+                }
+            }
+            PendingSym::Cstring(chunk_idx) => {
+                if let Some(idx) = cstring_syms.get(&chunk_idx).copied() {
+                    idx
+                } else {
+                    let idx = symbols.len() as u32;
+                    let chunk = &cstring_chunks[chunk_idx];
+                    let addr = cstring_base + (chunk.offset as u64);
+                    symbols.push(Symbol::local_cstring(format!("L_.str.{chunk_idx}"), addr));
+                    cstring_syms.insert(chunk_idx, idx);
+                    idx
+                }
+            }
+        };
+        relocs.push(Reloc {
+            offset: pr.offset as u32,
+            sym_index,
+            kind: pr.kind,
+        });
+    }
+
+    Ok(macho::build_object(&text, &cstring_bytes, &relocs, &symbols))
+}
+
+fn sanitize_symbol(name: &str, fallback_idx: usize) -> String {
+    let mut out = String::from("_rattle_");
+    let mut pushed = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            pushed = true;
+        } else {
+            out.push('_');
+        }
+    }
+    if !pushed {
+        return format!("_rattle_fn_{fallback_idx}");
+    }
+    out
+}
+
+fn collect_cstrings(declarations: &[Declared]) -> Result<(Vec<CstringChunk>, Vec<u8>), String> {
+    let mut chunks = Vec::new();
+    let mut raw = Vec::new();
+    for decl in declarations {
+        let Declaration::Static(st) = decl.declaration.get() else {
+            continue;
+        };
+        let terms: Vec<Term<'_>> = st.terms.clone().collect();
+        let Ty::Term(term_idx) = st.ty else {
+            continue;
+        };
+        let Some(Term::FixedArray(Ty::Int(IntTy::U8), expected_len)) = terms.get(term_idx as usize)
+        else {
+            continue;
+        };
+        let bytes = extract_byte_array(&st.initial, *expected_len)?;
+        let offset = raw.len();
+        raw.extend_from_slice(&bytes);
+        // Ensure NUL termination for Mach-O S_CSTRING_LITERALS.
+        raw.push(0);
+        chunks.push(CstringChunk {
+            id: st.id,
+            offset,
+            bytes,
+        });
+    }
+    Ok((chunks, raw))
+}
+
+fn extract_byte_array(constant: &Constant<'_>, expected_len: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    match constant {
+        Constant::Aggregate(_, _, fields) => {
+            if let Some(raw_bytes) = fields.as_bytes() {
+                bytes.extend_from_slice(raw_bytes);
+            } else {
+                for item in fields.clone() {
+                    match item {
+                        Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                            bytes.push(bits as u8);
+                        }
+                        _ => {
+                            return Err(
+                                "unsupported non-u8 element inside static byte-array literal"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Constant::Repeat(_, count, element) => match element.get() {
+            Constant::Scalar(Ty::Int(IntTy::U8), bits) => {
+                let mut n = 0;
+                while n < *count {
+                    bytes.push(bits as u8);
+                    n += 1;
+                }
+            }
+            _ => {
+                return Err(
+                    "unsupported non-u8 repeat element in static byte-array literal".to_string(),
+                );
+            }
+        },
+        _ => {
+            return Err("unsupported static initializer for `[u8; N]` literal".to_string());
+        }
+    }
+
+    if bytes.len() as u64 != expected_len {
+        return Err(format!(
+            "static byte-array length mismatch: expected {expected_len}, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn find_main(functions: &[Defined]) -> Result<&Defined, String> {
+    let mut found: Option<&Defined> = None;
+    for def in functions {
+        let name = def.name.as_str();
+        let is_top_main = if name == "main" {
+            true
+        } else if let Some(prefix) = name.strip_suffix("::main") {
+            !prefix.contains("::")
+        } else {
+            false
+        };
+        if is_top_main {
+            if found.is_some() {
+                return Err(format!(
+                    "multiple top-level `main` functions found (including `{name}`)"
+                ));
+            }
+            found = Some(def);
+        }
+    }
+    found.ok_or_else(|| "no `main` function found in `.rtb`".to_string())
+}
+
+fn collect_reachable_functions(
+    main_id: ItemId,
+    by_id: &HashMap<ItemId, &Defined>,
+) -> Result<Vec<ItemId>, String> {
+    let enter_main_id = ItemId::root("std").child("rt").child("enter_main");
+    let leave_main_id = ItemId::root("std").child("rt").child("leave_main");
+    let write_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("write");
+    let exit_group_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("exit_group");
+
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![main_id];
+
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(def) = by_id.get(&id) else {
+            return Err(format!(
+                "unsupported external call target 0x{:016x}",
+                id.to_bits()
+            ));
+        };
+        let Some(source) = &def.source else {
+            return Err(format!(
+                "function `{}` has no MIR body in `.rtb`",
+                def.name.as_str()
+            ));
+        };
+        order.push(id);
+
+        let f = source.function.get();
+        let mut called = Vec::new();
+        scan_body_calls(f.body.clone(), &mut called);
+        for callee in called {
+            if callee == enter_main_id
+                || callee == leave_main_id
+                || callee == write_id
+                || callee == exit_group_id
+            {
+                continue;
+            }
+            if !seen.contains(&callee) {
+                stack.push(callee);
+            }
+        }
+    }
+
+    Ok(order)
+}
+
+fn scan_body_calls(body: Body<'_>, out: &mut Vec<ItemId>) {
+    for stmt in body {
+        match stmt {
+            Statement::Call(_, FunctionRef::Function(id, _), _) => {
+                out.push(id);
+            }
+            Statement::Block(inner)
+            | Statement::Loop(inner)
+            | Statement::WithStorage(_, _, inner)
+            | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_body_calls(inner, out);
+            }
+            Statement::Cond(_, then_b, else_b) => {
+                scan_body_calls(then_b, out);
+                scan_body_calls(else_b, out);
+            }
+            Statement::Switch(_, arms, default_b) => {
+                for arm in arms {
+                    scan_body_calls(arm.body, out);
+                }
+                scan_body_calls(default_b, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lower_function(
+    def: &Defined,
+    label: Label,
+    is_main: bool,
+    cstring_index: &HashMap<ItemId, usize>,
+    fn_labels: &HashMap<ItemId, Label>,
+    pending_relocs: &mut Vec<PendingReloc>,
+    asm: &mut Assembler,
+) -> Result<(), String> {
+    let Some(source) = &def.source else {
+        return Err(format!(
+            "function `{}` has no MIR body",
+            def.name.as_str()
+        ));
+    };
+    let f = source.function.get();
+    let param_count = f.parameters.len();
+    if param_count > 8 {
+        return Err(format!(
+            "function `{}` takes {param_count} parameters (max 8 supported)",
+            def.name.as_str()
+        ));
+    }
+    let total_locals = param_count + f.variables.len();
+    let frame_size = macho::align_up(total_locals * 16, 16) as u32;
+
+    asm.define_label(label)?;
+    asm.stp_pre(Reg::X29, Reg::X30, Reg::SP, -16)?;
+    asm.mov_reg(Reg::X29, Reg::SP)?;
+    emit_adjust_sp(asm, frame_size, false)?;
+
+    let mut p = 0;
+    while p < param_count {
+        let reg = Reg::gpr(p as u32)?;
+        emit_store_slot_word(asm, reg, p as u32, 0)?;
+        p += 1;
+    }
+
+    let terms: Vec<Term<'_>> = f.generics.terms.clone().collect();
+    let mut exit_targets: Vec<Label> = Vec::new();
+    lower_body(
+        f.body.clone(),
+        &f,
+        &terms,
+        frame_size,
+        is_main,
+        cstring_index,
+        fn_labels,
+        &mut exit_targets,
+        pending_relocs,
+        asm,
+    )
+}
+
+fn lower_body<'a>(
+    body: Body<'a>,
+    func: &Function<'a>,
+    terms: &[Term<'a>],
+    frame_size: u32,
+    is_main: bool,
+    cstring_index: &HashMap<ItemId, usize>,
+    fn_labels: &HashMap<ItemId, Label>,
+    exit_targets: &mut Vec<Label>,
+    pending_relocs: &mut Vec<PendingReloc>,
+    asm: &mut Assembler,
+) -> Result<(), String> {
+    let enter_main_id = ItemId::root("std").child("rt").child("enter_main");
+    let leave_main_id = ItemId::root("std").child("rt").child("leave_main");
+    let write_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("write");
+    let exit_group_id = ItemId::root("std")
+        .child("os")
+        .child("linux")
+        .child("exit_group");
+
+    for stmt in body {
+        match stmt {
+            Statement::Block(inner) => {
+                let end_label = asm.create_label();
+                exit_targets.push(end_label);
+                lower_body(
+                    inner,
+                    func,
+                    terms,
+                    frame_size,
+                    is_main,
+                    cstring_index,
+                    fn_labels,
+                    exit_targets,
+                    pending_relocs,
+                    asm,
+                )?;
+                exit_targets.pop();
+                asm.define_label(end_label)?;
+            }
+            Statement::Loop(inner) => {
+                let start_label = asm.create_label();
+                asm.define_label(start_label)?;
+                exit_targets.push(start_label);
+                lower_body(
+                    inner,
+                    func,
+                    terms,
+                    frame_size,
+                    is_main,
+                    cstring_index,
+                    fn_labels,
+                    exit_targets,
+                    pending_relocs,
+                    asm,
+                )?;
+                exit_targets.pop();
+                asm.b(start_label);
+            }
+            Statement::Exit(depth) => {
+                let idx_from_top = depth as usize;
+                if idx_from_top >= exit_targets.len() {
+                    return Err(format!("invalid `exit {depth}` depth"));
+                }
+                let target = exit_targets[exit_targets.len() - 1 - idx_from_top];
+                asm.b(target);
+            }
+            Statement::Cond(cond_op, then_body, else_body) => {
+                emit_load_operand(asm, cond_op, Reg::X9)?;
+                asm.cmp_imm(Reg::X9, 0, false)?;
+                let else_label = asm.create_label();
+                asm.b_cond(Cond::EQ, else_label);
+                lower_body(
+                    then_body,
+                    func,
+                    terms,
+                    frame_size,
+                    is_main,
+                    cstring_index,
+                    fn_labels,
+                    exit_targets,
+                    pending_relocs,
+                    asm,
+                )?;
+                if !else_body.is_empty() {
+                    let end_label = asm.create_label();
+                    asm.b(end_label);
+                    asm.define_label(else_label)?;
+                    lower_body(
+                        else_body,
+                        func,
+                        terms,
+                        frame_size,
+                        is_main,
+                        cstring_index,
+                        fn_labels,
+                        exit_targets,
+                        pending_relocs,
+                        asm,
+                    )?;
+                    asm.define_label(end_label)?;
+                } else {
+                    asm.define_label(else_label)?;
+                }
+            }
+            Statement::Assign(local, rvalue) => {
+                lower_assign(local, &rvalue, terms, cstring_index, pending_relocs, asm)?;
+            }
+            Statement::Call(local, func_ref, args) => {
+                let FunctionRef::Function(callee, _) = func_ref else {
+                    return Err("unsupported indirect or method call".to_string());
+                };
+                let arg_list: Vec<Operand> = args.collect();
+                if callee == enter_main_id {
+                    asm.movz(Reg::X9, 0, 0)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0)?;
+                } else if callee == leave_main_id {
+                    if arg_list.len() != 1 {
+                        return Err("expected 1 argument to `std::rt::leave_main`".to_string());
+                    }
+                    emit_load_operand(asm, arg_list[0], Reg::X9)?;
+                    emit_store_slot_word(asm, Reg::X9, local, 0)?;
+                } else if callee == write_id {
+                    if arg_list.len() != 2 {
+                        return Err("expected 2 arguments to `std::os::linux::write`".to_string());
+                    }
+                    emit_load_operand(asm, arg_list[0], Reg::X0)?;
+                    let Operand::Copy(slice_local) = arg_list[1] else {
+                        return Err("`write` slice must be a local fat pointer".to_string());
+                    };
+                    emit_load_slot_word(asm, Reg::X1, slice_local, 0)?;
+                    emit_load_slot_word(asm, Reg::X2, slice_local, 8)?;
+                    let bl_off = asm.bl_reloc();
+                    pending_relocs.push(PendingReloc {
+                        offset: bl_off,
+                        sym: PendingSym::Write,
+                        kind: RelocKind::Branch26,
+                    });
+                    emit_store_slot_word(asm, Reg::X0, local, 0)?;
+                } else if callee == exit_group_id {
+                    if arg_list.len() != 1 {
+                        return Err(
+                            "expected 1 argument to `std::os::linux::exit_group`".to_string()
+                        );
+                    }
+                    emit_load_operand(asm, arg_list[0], Reg::X0)?;
+                    asm.movz(Reg::X9, 0xff, 0)?;
+                    asm.and_reg(Reg::X0, Reg::X0, Reg::X9);
+                    let bl_off = asm.bl_reloc();
+                    pending_relocs.push(PendingReloc {
+                        offset: bl_off,
+                        sym: PendingSym::Exit,
+                        kind: RelocKind::Branch26,
+                    });
+                } else if let Some(target_label) = fn_labels.get(&callee).copied() {
+                    if arg_list.len() > 8 {
+                        return Err(format!(
+                            "call to 0x{:016x} has {} arguments (max 8 supported)",
+                            callee.to_bits(),
+                            arg_list.len()
+                        ));
+                    }
+                    let mut i = 0;
+                    while i < arg_list.len() {
+                        let arg_reg = Reg::gpr(i as u32)?;
+                        emit_load_operand(asm, arg_list[i], arg_reg)?;
+                        i += 1;
+                    }
+                    asm.bl(target_label);
+                    emit_store_slot_word(asm, Reg::X0, local, 0)?;
+                } else {
+                    return Err(format!(
+                        "unsupported call target `0x{:016x}`",
+                        callee.to_bits()
+                    ));
+                }
+            }
+            Statement::Return(op) => {
+                emit_load_operand(asm, op, Reg::X0)?;
+                if is_main {
+                    asm.movz(Reg::X9, 0xff, 0)?;
+                    asm.and_reg(Reg::X0, Reg::X0, Reg::X9);
+                }
+                emit_adjust_sp(asm, frame_size, true)?;
+                asm.ldp_post(Reg::X29, Reg::X30, Reg::SP, 16)?;
+                asm.ret(Reg::X30);
+            }
+            Statement::Unreachable | Statement::Abort(_) => {
+                asm.movz(Reg::X0, 1, 0)?;
+                let bl_off = asm.bl_reloc();
+                pending_relocs.push(PendingReloc {
+                    offset: bl_off,
+                    sym: PendingSym::Exit,
+                    kind: RelocKind::Branch26,
+                });
+            }
+            other => {
+                return Err(format!("unsupported MIR statement `{other:?}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_assign<'a>(
+    local: u32,
+    rvalue: &Rvalue<'a>,
+    terms: &[Term<'a>],
+    cstring_index: &HashMap<ItemId, usize>,
+    pending_relocs: &mut Vec<PendingReloc>,
+    asm: &mut Assembler,
+) -> Result<(), String> {
+    match rvalue {
+        Rvalue::Operand(op) => {
+            emit_load_operand(asm, *op, Reg::X9)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::StaticPointer(id) => {
+            let Some(idx) = cstring_index.get(id).copied() else {
+                return Err(format!(
+                    "missing `__TEXT,__cstring` entry for static 0x{:016x}",
+                    id.to_bits()
+                ));
+            };
+            let adrp_off = asm.adrp_reloc(Reg::X9);
+            let add_off = asm.add_pageoff12_reloc(Reg::X9, Reg::X9);
+            pending_relocs.push(PendingReloc {
+                offset: adrp_off,
+                sym: PendingSym::Cstring(idx),
+                kind: RelocKind::Page21,
+            });
+            pending_relocs.push(PendingReloc {
+                offset: add_off,
+                sym: PendingSym::Cstring(idx),
+                kind: RelocKind::PageOff12,
+            });
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::AddressOf(place) => {
+            if place.projections.len() != 0 {
+                return Err("unsupported non-empty projections in `AddressOf`".to_string());
+            }
+            emit_load_operand(asm, place.pointer, Reg::X9)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::ConstValue(term_idx) => {
+            let Some(Term::Const(n)) = terms.get(*term_idx as usize) else {
+                return Err(format!("unsupported non-constant term {term_idx}"));
+            };
+            asm.mov_imm64(Reg::X9, *n)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::Construct(_, _, fields) => {
+            let parts: Vec<Operand> = fields.clone().collect();
+            if parts.len() != 2 {
+                return Err(format!(
+                    "unsupported `Construct` with {} fields (expected 2)",
+                    parts.len()
+                ));
+            }
+            emit_load_operand(asm, parts[0], Reg::X9)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)?;
+            emit_load_operand(asm, parts[1], Reg::X10)?;
+            emit_store_slot_word(asm, Reg::X10, local, 8)
+        }
+        Rvalue::Cast(_, to_ty, op)
+        | Rvalue::TruncatingCast(_, to_ty, op)
+        | Rvalue::BitCast(_, to_ty, op) => {
+            emit_load_operand(asm, *op, Reg::X9)?;
+            emit_mask_ty(asm, Reg::X9, *to_ty)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        Rvalue::Binary(op, ty, lhs, rhs) => {
+            emit_load_operand(asm, *lhs, Reg::X9)?;
+            emit_load_operand(asm, *rhs, Reg::X10)?;
+            lower_binary(*op, *ty, asm)?;
+            emit_store_slot_word(asm, Reg::X9, local, 0)
+        }
+        _ => Err(format!("unsupported MIR rvalue `{rvalue:?}`")),
+    }
+}
+
+fn lower_binary(op: BinaryOp, ty: Ty, asm: &mut Assembler) -> Result<(), String> {
+    let signed = is_signed_ty(ty);
+    match op {
+        BinaryOp::Add(_) => asm.add_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Sub(_) => asm.sub_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Mul(_) => asm.mul(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Div(_) => {
+            if signed {
+                asm.sdiv(Reg::X9, Reg::X9, Reg::X10);
+            } else {
+                asm.udiv(Reg::X9, Reg::X9, Reg::X10);
+            }
+        }
+        BinaryOp::Rem(_) => {
+            if signed {
+                asm.sdiv(Reg::X11, Reg::X9, Reg::X10);
+            } else {
+                asm.udiv(Reg::X11, Reg::X9, Reg::X10);
+            }
+            asm.mul(Reg::X11, Reg::X11, Reg::X10);
+            asm.sub_reg(Reg::X9, Reg::X9, Reg::X11);
+        }
+        BinaryOp::BitAnd => asm.and_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::BitOr => asm.orr_reg(Reg::X9, Reg::X9, Reg::X10)?,
+        BinaryOp::BitXor => asm.eor_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Shl(_) => asm.lsl_reg(Reg::X9, Reg::X9, Reg::X10),
+        BinaryOp::Shr(_) => {
+            if signed {
+                asm.asr_reg(Reg::X9, Reg::X9, Reg::X10);
+            } else {
+                asm.lsr_reg(Reg::X9, Reg::X9, Reg::X10);
+            }
+        }
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let cond = match op {
+                BinaryOp::Eq => Cond::EQ,
+                BinaryOp::Ne => Cond::NE,
+                BinaryOp::Lt => {
+                    if signed {
+                        Cond::LT
+                    } else {
+                        Cond::CC
+                    }
+                }
+                BinaryOp::Le => {
+                    if signed {
+                        Cond::LE
+                    } else {
+                        Cond::LS
+                    }
+                }
+                BinaryOp::Gt => {
+                    if signed {
+                        Cond::GT
+                    } else {
+                        Cond::HI
+                    }
+                }
+                BinaryOp::Ge => {
+                    if signed {
+                        Cond::GE
+                    } else {
+                        Cond::CS
+                    }
+                }
+                _ => return Err("unreachable comparison".to_string()),
+            };
+            asm.cmp_reg(Reg::X9, Reg::X10);
+            let true_lbl = asm.create_label();
+            let done_lbl = asm.create_label();
+            asm.b_cond(cond, true_lbl);
+            asm.movz(Reg::X9, 0, 0)?;
+            asm.b(done_lbl);
+            asm.define_label(true_lbl)?;
+            asm.movz(Reg::X9, 1, 0)?;
+            asm.define_label(done_lbl)?;
+        }
+        _ => return Err(format!("unsupported binary operator `{op:?}`")),
+    }
+    Ok(())
+}
+
+fn is_signed_ty(ty: Ty) -> bool {
+    match ty {
+        Ty::Isize => true,
+        Ty::Int(int_ty) => int_ty.is_signed(),
+        _ => false,
+    }
+}
+
+fn emit_mask_ty(asm: &mut Assembler, reg: Reg, ty: Ty) -> Result<(), String> {
+    match ty {
+        Ty::Bool => {
+            asm.movz(Reg::X10, 1, 0)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        Ty::Int(IntTy::U8) => {
+            asm.movz(Reg::X10, 0xff, 0)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        Ty::Int(IntTy::U16) => {
+            asm.movz(Reg::X10, 0xffff, 0)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        Ty::Int(IntTy::U32) => {
+            asm.mov_imm64(Reg::X10, 0xffff_ffff)?;
+            asm.and_reg(reg, reg, Reg::X10);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn emit_load_operand(asm: &mut Assembler, op: Operand, dst: Reg) -> Result<(), String> {
+    match op {
+        Operand::Copy(local) => emit_load_slot_word(asm, dst, local, 0),
+        Operand::Constant(Ty::Unit, _) => asm.movz(dst, 0, 0),
+        Operand::Constant(_, bits) => asm.mov_imm64(dst, bits),
+        Operand::WideConstant(_, bits) => asm.mov_imm64(dst, bits as u64),
+    }
+}
+
+fn emit_load_slot_word(
+    asm: &mut Assembler,
+    dst: Reg,
+    local: u32,
+    word_byte_off: u32,
+) -> Result<(), String> {
+    let off = local * 16 + word_byte_off;
+    if off <= 32760 {
+        return asm.ldr64(dst, Reg::SP, off);
+    }
+    asm.mov_imm64(Reg::X11, off as u64)?;
+    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.ldr64(dst, Reg::X11, 0)
+}
+
+fn emit_store_slot_word(
+    asm: &mut Assembler,
+    src: Reg,
+    local: u32,
+    word_byte_off: u32,
+) -> Result<(), String> {
+    let off = local * 16 + word_byte_off;
+    if off <= 32760 {
+        return asm.str64(src, Reg::SP, off);
+    }
+    asm.mov_imm64(Reg::X11, off as u64)?;
+    asm.add_reg(Reg::X11, Reg::SP, Reg::X11);
+    asm.str64(src, Reg::X11, 0)
+}
+
+fn emit_adjust_sp(asm: &mut Assembler, frame_size: u32, add: bool) -> Result<(), String> {
+    if frame_size == 0 {
+        return Ok(());
+    }
+    if frame_size <= 0xfff {
+        return if add {
+            asm.add_imm(Reg::SP, Reg::SP, frame_size as u16, false)
+        } else {
+            asm.sub_imm(Reg::SP, Reg::SP, frame_size as u16, false)
+        };
+    }
+    asm.mov_imm64(Reg::X11, frame_size as u64)?;
+    if add {
+        asm.add_reg(Reg::SP, Reg::SP, Reg::X11);
+    } else {
+        asm.sub_reg(Reg::SP, Reg::SP, Reg::X11);
+    }
+    Ok(())
+}
