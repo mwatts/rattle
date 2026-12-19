@@ -1,5 +1,8 @@
 # Rattle
 
+See the [ARM64 integration guide](docs/arm64-integration.md) for the fork sources,
+offline build, proof limits and branch update workflow.
+
 Research preview. Not maintained and not accepting contributions.
 
 > [!WARNING]
@@ -15,11 +18,13 @@ Research preview. Not maintained and not accepting contributions.
 > **ARM64 Linux Port (`aarch64-linux` / `arm64-linux`)**: Adds a zero-dependency, static-PIE ELF64 backend for ARM64 Linux (`--target aarch64-linux`, alias `arm64-linux`) targeting Raspberry Pi (Zero 2 W through Pi 5 via ARMv8.0-A LL/SC atomics), ARM64 cloud servers, and Android `arm64-v8a`. Emits strict W^X 64 KiB-aligned static-PIE executables with direct `svc #0` Linux syscalls (zero external linker, zero libc, zero `PT_INTERP`), supporting both `build` and `AnTT` formal verification (`verdict`) while preserving `--target arm64-macos` and `--target x86_64-linux`.
 >
 > ```bash
-> # Cross-compile a static-PIE ARM64 Linux binary from Apple Silicon:
-> ./rattle/bootstrap/macos/rattle-macos build rattle/tests/programs/hello/src/main.rt -o /tmp/hello_arm64 --target aarch64-linux
+> dir=rattle/bootstrap/macos
+> uv run --offline --no-python-downloads --no-project python "$dir/rattle-macos" build \
+>   rattle/tests/programs/hello/src/main.rt -o build/hello_arm64 --target aarch64-linux
 >
-> # Formally prove & compile via AnTT to a static-PIE ARM64 Linux binary:
-> ./rattle/bootstrap/macos/rattle-macos prove rattle/bootstrap/macos/tests/proved_demo/proved_demo.rt -o /tmp/proved_arm64 --target aarch64-linux
+> uv run --offline --no-python-downloads --no-project python "$dir/rattle-macos" prove \
+>   "$dir/tests/proved_demo/proved_demo.rt" -o build/proved_arm64 --target aarch64-linux \
+>   --proof "Lib.antt=$dir/tests/proved_demo/proofs.antt"
 > ```
 >
 > See [**`docs/aarch64-linux-report.md`**](docs/aarch64-linux-report.md) for architecture, verified Linux `aarch64` ABI mappings, `FROM scratch` Docker / `cortex-a53` QEMU gate results, and Phase 2 roadmap.
