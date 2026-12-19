@@ -37,7 +37,7 @@ crates needed for a native rebuild. Keep the source and binary versions together
 export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
 dir=rattle/bootstrap/macos
 uv run --no-project "$dir/build_rattle.py" linux-host build/rattle build/linux-arm64
-git ls-files LICENSE rattle/library rattle/compiler rattle/tests/programs/hello \
+git ls-files LICENSE rattle/library rattle/compiler rattle/third_party rattle/tests/programs/hello \
   "$dir/build_linux.sh" "$dir/check_linux_host.sh" "$dir/tests/linux_arm64_suite" \
   >build/linux-arm64/files
 COPYFILE_DISABLE=1 tar -czf build/rattle-linux-arm64.tar.gz -T build/linux-arm64/files \
