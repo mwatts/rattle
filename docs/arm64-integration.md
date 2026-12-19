@@ -6,6 +6,26 @@ and foreign calls on that target remain open. AnTT can check contracts on MIR.
 The ARM emitter has no general proof connecting that MIR to the executable.
 Treat the fork as research software and build only trusted inputs.
 
+## Use the Mac compiler
+
+With `build/rattle` and `build/libantt_facade.dylib` together, run these commands
+from the repository root. The wrapper selects the standard library. Replace
+the example with your own source and set `--crate-name` to your crate name.
+
+```sh
+export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+driver=rattle/bootstrap/macos/rattle-macos
+src=rattle/tests/programs/hello/src/main.rt
+uv run --no-project python "$driver" build -O3 "$src" --crate-name hello --target arm64-macos -o build/hello_macos
+uv run --no-project python "$driver" build -O3 "$src" --crate-name hello --target aarch64-linux -o build/hello_arm64
+uv run --no-project python "$driver" build "$src" --crate-name hello --target x86_64-linux -o build/hello_x64
+build/hello_macos
+```
+
+`build` skips proofs. For a checked program use the [proof example](../README.md).
+On ARM64, `-O3` requests whole-program optimization with fallback disabled.
+The Linux files are standalone executables. Run them on the matching Linux CPU.
+
 ## Sources on 2026-12-19
 
 Each branch below is mirrored under `harvest/<remote>/<branch>` on
@@ -18,7 +38,7 @@ links identify the sources of this integration even after later updates.
 | upstream | `main` | [anthropics/rattle@3237c1496](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56) | Anthropic baseline shared with main |
 | xymoxy | `main` | [xymoxy/rattle@ea1cca48a](https://github.com/xymoxy/rattle/commit/ea1cca48a1ebdc0ed6ac0215a9ecf30d0963d28d) | Merged v0.1.2-arm64-macos, including the Linux epoll fix |
 | danieljohnmorris | `feat/aarch64-linux` | [danieljohnmorris/rattle@9f9e43286](https://github.com/danieljohnmorris/rattle/commit/9f9e432865b5833c71a3f261ba5eaa0e577f78b2) | Linux runtime and ELF already in xymoxy. Quickstart cherry-picked with -x |
-| bthnmrgz | `codex/apple-silicon-optimizer` | [bthnmrgz/rattle@374758af9](https://github.com/bthnmrgz/rattle/commit/374758af9557b45569e586f6632a273606cc1b30) | Held for a separate port. Optimizer conflicts with five Linux-aware code generation and CLI files |
+| bthnmrgz | `codex/apple-silicon-optimizer` | [bthnmrgz/rattle@374758af9](https://github.com/bthnmrgz/rattle/commit/374758af9557b45569e586f6632a273606cc1b30) | Adapted in `0d7c63e9a` for both ARM64 targets and merged via `port/arm64-optimizer` |
 | eugenebokhan | `apple-arm64` | [eugenebokhan/rattle@f31613bc9](https://github.com/eugenebokhan/rattle/commit/f31613bc97da319115e5c2a44c1343aa1563f954) | Separate Apple bootstrap and processor proofs for review |
 | wcygan | `main` | [wcygan/rattle@93b6c3f91](https://github.com/wcygan/rattle/commit/93b6c3f91bb4eee42e5e31dea1a271535629d7c2) | Darwin object generation, AArch64 model and systems experiments |
 | takano32 | `aarch64` | [takano32/rattle@7db1eafac](https://github.com/takano32/rattle/commit/7db1eafacc73d00d2311fb658bbb3a0b391946c6) | Alternative ARM Linux runtime and bootstrap work |
@@ -65,21 +85,50 @@ cached Cargo dependencies, Apple command line tools and Python 3.10+ already
 available to uv. The fork pins a nightly. The example selects an installed
 stable 1.99.1 explicitly to avoid a rustup download. Use a fresh ignored
 build directory after changing compiler sources, since Stage 0 reuses
-intermediate files by name.
+intermediate files by name. The tested bootstrap uses the pre-optimizer
+revision for Stage 1. Its AnTT sources match this integration. The remaining
+stages compile the consolidated source.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.99.1 CARGO_NET_OFFLINE=true
 export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
 dir=rattle/bootstrap/macos
-cargo build --frozen --release --manifest-path antt/Cargo.toml -p antt -p antt-core
+cargo build --frozen --release --config profile.release.lto=false --config profile.release.codegen-units=16 --manifest-path antt/Cargo.toml -p antt -p antt-core
+git worktree add --detach build/seed 668050c4a
+(
+  set -e
+  cd build/seed
+  ln -s "$PWD/../../antt/target" antt/target
+  uv run --no-project "$dir/generate_mounts.py"
+  uv run --no-project "$dir/generate_sources.py"
+  uv run --no-project "$dir/build_rattle.py" write-manifest compiler/cli/bootstrap build/stage1/bootstrap.crates
+  uv run --no-project "$dir/compile.py" -j 8 --work build/stage1/bootstrap.work build/stage1/bootstrap.crates build/stage1/bootstrap
+)
 uv run --no-project "$dir/generate_mounts.py"
 uv run --no-project "$dir/generate_sources.py"
-uv run --no-project "$dir/build_rattle.py" write-manifest compiler/cli/bootstrap build/stage1/bootstrap.crates
-uv run --no-project "$dir/compile.py" -j 8 --work build/stage1/bootstrap.work build/stage1/bootstrap.crates build/stage1/bootstrap
-uv run --no-project "$dir/build_rattle.py" self-host build/stage1/bootstrap -j 8
+uv run --no-project "$dir/build_rattle.py" self-host build/seed/build/stage1/bootstrap -j 8
 uv run --no-project python "$dir/rattle-macos" self-test
+uv run --no-project "$dir/check_native.py" build/rattle
 ```
 
 Check for identical Stage 3 and Stage 4 binaries, a signed native executable,
 the expected Mac program outputs, both Linux ELF machine IDs and the proof
 checks. A Linux header check alone does not exercise a Linux runtime.
+
+To exercise ARM Linux in a locally cached ARM64 Alpine image, test the
+threading, atomics, file, epoll and loopback socket paths with and without
+optimization. Docker keeps external networking off and cannot pull an image.
+
+```sh
+export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+dir=rattle/bootstrap/macos
+for opt in '' '-O3'; do
+  uv run --no-project python "$dir/rattle-macos" build $opt \
+    "$dir/tests/linux_arm64_suite/src/main.rt" --crate-name linux_arm64_suite \
+    --target aarch64-linux -o build/linux_suite
+  chmod +x build/linux_suite
+  docker run --rm --pull=never --network=none --read-only --tmpfs /tmp \
+    --cap-drop=ALL --platform linux/arm64 --env RATTLE_ARM64_TEST=verified_ok \
+    -v "$PWD/build/linux_suite:/demo:ro" alpine:3.20 timeout 90 /demo alpha beta42
+done
+```

@@ -21,6 +21,10 @@ For the offline source bootstrap, see the [integration guide](../../../docs/arm6
 
 ## Self-Hosted Fixed-Point Verification
 
+The table below records xymoxy's original releases. The integrated optimizer
+changes the compiler bytes. For this branch, compare the two locally rebuilt
+stages and use the [offline integration instructions](../../../docs/arm64-integration.md).
+
 Each stage compiles the next compiler binary natively on Apple Silicon. Stage 1 (`bootstrap`, 76 crates) and Stage 2 (first full 210-crate `rattle`, built by Stage 1's AnTT-compiled code) naturally have distinct hashes; the self-hosting fixed point is reached when `rattle` compiles itself twice (**Stage 3 == Stage 4**) and produces bit-for-bit identical Mach-O binaries:
 
 | Stage | Builder → Output | Size | SHA-256 | Notes |
