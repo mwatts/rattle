@@ -1,0 +1,94 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Minimal 64-bit baseline MIR representation for AArch64 lowering.
+//!
+//! Every local lives in an 8-byte stack slot relative to `FP` (`x29`), mirroring
+//! Rattle's baseline strategy of keeping locals in memory for simple, predictable lowering.
+
+/// Index of a 64-bit local variable (parameters are `Local(0)..Local(param_count - 1)`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Local(pub usize);
+
+/// Value operand: either a 64-bit constant or a read from a local slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Operand {
+    Const(u64),
+    Copy(Local),
+}
+
+/// 64-bit binary arithmetic / bitwise operations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    SDiv,
+    And,
+    Or,
+    Xor,
+    Shl,
+    LShr,
+    AShr,
+}
+
+/// 64-bit comparison predicates (yields 0 or 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    SLt,
+    SLe,
+    SGt,
+    SGe,
+    ULt,
+    UGe,
+}
+
+/// Straight-line statement inside a basic block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stmt {
+    Assign { dst: Local, src: Operand },
+    Binary { dst: Local, op: BinOp, lhs: Operand, rhs: Operand },
+    Compare { dst: Local, op: CmpOp, lhs: Operand, rhs: Operand },
+    /// Direct call to `callee` (index in `Program::functions`) with up to 6 arguments (`x0`..`x5`).
+    Call { dst: Local, callee: usize, args: [Option<Operand>; 6] },
+    /// Load 64-bit word from `[addr]`.
+    Load64 { dst: Local, addr: Operand },
+    /// Store 64-bit word `val` to `[addr]`.
+    Store64 { addr: Operand, val: Operand },
+}
+
+/// Basic block terminator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Term {
+    /// Unconditional jump to block index.
+    Goto(usize),
+    /// Branch to `if_nonzero` when `cond != 0`, else `if_zero`.
+    Branch { cond: Operand, if_nonzero: usize, if_zero: usize },
+    /// Return `value` in `x0`.
+    Return(Operand),
+}
+
+/// A basic block of statements ending in a terminator.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub term: Term,
+}
+
+/// A compiled function (parameters occupy locals `0..param_count`, up to 6 args in `x0`..`x5`).
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub param_count: usize,
+    pub local_count: usize,
+    pub blocks: Vec<Block>,
+}
+
+/// A whole program consisting of functions and the index of `main`.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub functions: Vec<Function>,
+    pub main: usize,
+}

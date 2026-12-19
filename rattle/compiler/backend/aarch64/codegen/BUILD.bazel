@@ -1,0 +1,18 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "aarch64_codegen",
+    proves_on_build = False,
+    const_eval = True,
+    logic = "//compiler:front_logic",
+    deps = [
+        "//compiler/backend/aarch64/assembler:aarch64_assembler",
+        "//compiler/backend/aarch64/elf:aarch64_elf",
+        "//compiler/backend/aarch64/encode:aarch64_encode",
+        "//compiler/backend/aarch64/runtime:aarch64_runtime",
+        "//library/std",
+    ],
+)

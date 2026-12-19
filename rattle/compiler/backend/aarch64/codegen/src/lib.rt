@@ -1,0 +1,12 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Baseline single-pass MIR-to-AArch64 code generator and static PIE program compiler.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod ir;
+pub mod lower;
+
+pub use ir::{BinOp, Block, CmpOp, Function, Local, Operand, Program, Stmt, Term};
+pub use lower::{CodegenError, compile_program_pie};

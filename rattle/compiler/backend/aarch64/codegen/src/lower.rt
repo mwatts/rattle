@@ -1,0 +1,332 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-pass AArch64 baseline lowering from [`Program`] to a static PIE ELF64 image.
+
+use crate::ir::{BinOp, CmpOp, Function, Local, Operand, Program, Stmt, Term};
+use aarch64_assembler::{Assembler, FixupError, Label};
+use aarch64_elf::build_pie;
+use aarch64_encode::{
+    AluOp, BranchCond, Inst, Reg, ShiftKind, Width, FP, LR, SP, X0, X1, X2, X3, X4, X5, X9, X10,
+    X11, XZR,
+};
+use aarch64_runtime::emit_start;
+
+const ARG_REGS: [Reg; 6] = [X0, X1, X2, X3, X4, X5];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodegenError {
+    InvalidMain,
+    TooManyParams,
+    InvalidLocal,
+    InvalidBlock,
+    InvalidCallee,
+    FrameTooLarge,
+    Fixup(FixupError),
+}
+
+/// Byte offset from `SP` (above the saved `[FP, LR]` pair at `[SP, #0..#16]`) for local `idx`.
+fn slot_word_index(local: Local, local_count: usize) -> Result<u16, CodegenError> {
+    if local.0 >= local_count {
+        return Err(CodegenError::InvalidLocal);
+    }
+    let word_idx = 2 + local.0; // skip saved FP (word 0) and LR (word 1)
+    if word_idx > 4095 {
+        return Err(CodegenError::FrameTooLarge);
+    }
+    Ok(word_idx as u16)
+}
+
+fn load_local(asm: &mut Assembler, dst: Reg, local: Local, local_count: usize) -> Result<(), CodegenError> {
+    let idx = slot_word_index(local, local_count)?;
+    asm.emit(Inst::MemImm {
+        size_log2: 3, // 8-byte LDR
+        load: true,
+        rt: dst,
+        rn: SP,
+        imm12: idx,
+    });
+    Ok(())
+}
+
+fn store_local(asm: &mut Assembler, src: Reg, local: Local, local_count: usize) -> Result<(), CodegenError> {
+    let idx = slot_word_index(local, local_count)?;
+    asm.emit(Inst::MemImm {
+        size_log2: 3, // 8-byte STR
+        load: false,
+        rt: src,
+        rn: SP,
+        imm12: idx,
+    });
+    Ok(())
+}
+
+fn load_operand(asm: &mut Assembler, dst: Reg, op: Operand, local_count: usize) -> Result<(), CodegenError> {
+    match op {
+        Operand::Const(v) => {
+            asm.emit_imm64(dst, v);
+            Ok(())
+        }
+        Operand::Copy(local) => load_local(asm, dst, local, local_count),
+    }
+}
+
+fn emit_sub_sp(asm: &mut Assembler, bytes: u16) {
+    if bytes > 0 {
+        asm.emit(Inst::AddSubImm {
+            width: Width::W64,
+            sub: true,
+            set_flags: false,
+            rd: SP,
+            rn: SP,
+            imm12: bytes,
+            shift12: false,
+        });
+    }
+}
+
+fn emit_add_sp(asm: &mut Assembler, bytes: u16) {
+    if bytes > 0 {
+        asm.emit(Inst::AddSubImm {
+            width: Width::W64,
+            sub: false,
+            set_flags: false,
+            rd: SP,
+            rn: SP,
+            imm12: bytes,
+            shift12: false,
+        });
+    }
+}
+
+fn emit_function(
+    asm: &mut Assembler,
+    func: &Function,
+    fn_labels: &[Label],
+) -> Result<(), CodegenError> {
+    if func.param_count > 6 || func.param_count > func.local_count {
+        return Err(CodegenError::TooManyParams);
+    }
+    // Frame layout: [SP, #0..#16] = saved (FP, LR), [SP, #16..] = locals (8 bytes each), 16-byte aligned.
+    let raw_bytes = 16 + func.local_count * 8;
+    let frame_bytes = (raw_bytes + 15) & !15;
+    if frame_bytes > 4080 {
+        return Err(CodegenError::FrameTooLarge);
+    }
+    let frame_u16 = frame_bytes as u16;
+
+    // Prologue
+    emit_sub_sp(asm, frame_u16);
+    asm.emit(Inst::Pair64 {
+        load: false,
+        mode: 1, // signed offset [SP, #0]
+        rt: FP,
+        rt2: LR,
+        rn: SP,
+        imm7: 0,
+    });
+    // FP = SP
+    asm.emit(Inst::AddSubImm {
+        width: Width::W64,
+        sub: false,
+        set_flags: false,
+        rd: FP,
+        rn: SP,
+        imm12: 0,
+        shift12: false,
+    });
+
+    // Spill incoming AAPCS64 arguments x0..x5 into locals 0..param_count
+    let mut p = 0;
+    while p < func.param_count {
+        store_local(asm, ARG_REGS[p], Local(p), func.local_count)?;
+        p += 1;
+    }
+
+    // Allocate labels for all basic blocks
+    let mut block_unbounds = Vec::with_capacity(func.blocks.len());
+    let mut block_labels = Vec::with_capacity(func.blocks.len());
+    let mut b = 0;
+    while b < func.blocks.len() {
+        let u = asm.label();
+        block_labels.push(u.label());
+        block_unbounds.push(Some(u));
+        b += 1;
+    }
+
+    let mut bi = 0;
+    while bi < func.blocks.len() {
+        if let Some(u) = block_unbounds[bi].take() {
+            asm.bind(u);
+        }
+        let block = &func.blocks[bi];
+        let mut si = 0;
+        while si < block.stmts.len() {
+            match block.stmts[si] {
+                Stmt::Assign { dst, src } => {
+                    load_operand(asm, X9, src, func.local_count)?;
+                    store_local(asm, X9, dst, func.local_count)?;
+                }
+                Stmt::Binary { dst, op, lhs, rhs } => {
+                    load_operand(asm, X9, lhs, func.local_count)?;
+                    load_operand(asm, X10, rhs, func.local_count)?;
+                    let inst = match op {
+                        BinOp::Add => Inst::AluReg { width: Width::W64, op: AluOp::Add, rd: X9, rn: X9, rm: X10, shift: ShiftKind::Lsl, amount: 0 },
+                        BinOp::Sub => Inst::AluReg { width: Width::W64, op: AluOp::Sub, rd: X9, rn: X9, rm: X10, shift: ShiftKind::Lsl, amount: 0 },
+                        BinOp::And => Inst::AluReg { width: Width::W64, op: AluOp::And, rd: X9, rn: X9, rm: X10, shift: ShiftKind::Lsl, amount: 0 },
+                        BinOp::Or => Inst::AluReg { width: Width::W64, op: AluOp::Orr, rd: X9, rn: X9, rm: X10, shift: ShiftKind::Lsl, amount: 0 },
+                        BinOp::Xor => Inst::AluReg { width: Width::W64, op: AluOp::Eor, rd: X9, rn: X9, rm: X10, shift: ShiftKind::Lsl, amount: 0 },
+                        BinOp::Mul => Inst::Madd { width: Width::W64, rd: X9, rn: X9, rm: X10, ra: XZR },
+                        BinOp::UDiv => Inst::Div { width: Width::W64, signed: false, rd: X9, rn: X9, rm: X10 },
+                        BinOp::SDiv => Inst::Div { width: Width::W64, signed: true, rd: X9, rn: X9, rm: X10 },
+                        BinOp::Shl => Inst::ShiftVar { width: Width::W64, kind: ShiftKind::Lsl, rd: X9, rn: X9, rm: X10 },
+                        BinOp::LShr => Inst::ShiftVar { width: Width::W64, kind: ShiftKind::Lsr, rd: X9, rn: X9, rm: X10 },
+                        BinOp::AShr => Inst::ShiftVar { width: Width::W64, kind: ShiftKind::Asr, rd: X9, rn: X9, rm: X10 },
+                    };
+                    asm.emit(inst);
+                    store_local(asm, X9, dst, func.local_count)?;
+                }
+                Stmt::Compare { dst, op, lhs, rhs } => {
+                    load_operand(asm, X9, lhs, func.local_count)?;
+                    load_operand(asm, X10, rhs, func.local_count)?;
+                    // CMP X9, X10 (SUBS XZR, X9, X10)
+                    asm.emit(Inst::AluReg {
+                        width: Width::W64,
+                        op: AluOp::Subs,
+                        rd: XZR,
+                        rn: X9,
+                        rm: X10,
+                        shift: ShiftKind::Lsl,
+                        amount: 0,
+                    });
+                    asm.emit_imm64(X11, 1);
+                    let cond = match op {
+                        CmpOp::Eq => BranchCond::Eq,
+                        CmpOp::Ne => BranchCond::Ne,
+                        CmpOp::SLt => BranchCond::Lt,
+                        CmpOp::SLe => BranchCond::Le,
+                        CmpOp::SGt => BranchCond::Gt,
+                        CmpOp::SGe => BranchCond::Ge,
+                        CmpOp::ULt => BranchCond::Cc,
+                        CmpOp::UGe => BranchCond::Cs,
+                    };
+                    asm.emit(Inst::Csel {
+                        width: Width::W64,
+                        rd: X9,
+                        rn: X11,
+                        rm: XZR,
+                        cond,
+                    });
+                    store_local(asm, X9, dst, func.local_count)?;
+                }
+                Stmt::Call { dst, callee, args } => {
+                    if callee >= fn_labels.len() {
+                        return Err(CodegenError::InvalidCallee);
+                    }
+                    let mut ai = 0;
+                    while ai < 6 {
+                        if let Some(arg) = args[ai] {
+                            load_operand(asm, ARG_REGS[ai], arg, func.local_count)?;
+                        }
+                        ai += 1;
+                    }
+                    asm.branch(true, fn_labels[callee]);
+                    store_local(asm, X0, dst, func.local_count)?;
+                }
+                Stmt::Load64 { dst, addr } => {
+                    load_operand(asm, X9, addr, func.local_count)?;
+                    asm.emit(Inst::MemImm {
+                        size_log2: 3,
+                        load: true,
+                        rt: X9,
+                        rn: X9,
+                        imm12: 0,
+                    });
+                    store_local(asm, X9, dst, func.local_count)?;
+                }
+                Stmt::Store64 { addr, val } => {
+                    load_operand(asm, X9, addr, func.local_count)?;
+                    load_operand(asm, X10, val, func.local_count)?;
+                    asm.emit(Inst::MemImm {
+                        size_log2: 3,
+                        load: false,
+                        rt: X10,
+                        rn: X9,
+                        imm12: 0,
+                    });
+                }
+            }
+            si += 1;
+        }
+
+        match block.term {
+            Term::Goto(target) => {
+                if target >= block_labels.len() {
+                    return Err(CodegenError::InvalidBlock);
+                }
+                asm.branch(false, block_labels[target]);
+            }
+            Term::Branch { cond, if_nonzero, if_zero } => {
+                if if_nonzero >= block_labels.len() || if_zero >= block_labels.len() {
+                    return Err(CodegenError::InvalidBlock);
+                }
+                load_operand(asm, X9, cond, func.local_count)?;
+                asm.compare_branch(Width::W64, true, X9, block_labels[if_nonzero]);
+                asm.branch(false, block_labels[if_zero]);
+            }
+            Term::Return(val) => {
+                load_operand(asm, X0, val, func.local_count)?;
+                asm.emit(Inst::Pair64 {
+                    load: true,
+                    mode: 1, // signed offset [SP, #0]
+                    rt: FP,
+                    rt2: LR,
+                    rn: SP,
+                    imm7: 0,
+                });
+                emit_add_sp(asm, frame_u16);
+                asm.emit(Inst::BranchReg { op: 2, rn: LR });
+            }
+        }
+        bi += 1;
+    }
+
+    Ok(())
+}
+
+/// Compiles a complete [`Program`] into a standalone `EM_AARCH64` static PIE ELF64 executable.
+pub fn compile_program_pie(program: &Program) -> Result<Vec<u8>, CodegenError> {
+    if program.main >= program.functions.len() {
+        return Err(CodegenError::InvalidMain);
+    }
+    let mut asm = Assembler::new();
+
+    let mut fn_unbounds = Vec::with_capacity(program.functions.len());
+    let mut fn_labels = Vec::with_capacity(program.functions.len());
+    let mut fi = 0;
+    while fi < program.functions.len() {
+        let u = asm.label();
+        fn_labels.push(u.label());
+        fn_unbounds.push(Some(u));
+        fi += 1;
+    }
+
+    // Entry point `_start` at offset 0 of `.text`
+    emit_start(&mut asm, fn_labels[program.main]);
+
+    // Emit each function body
+    let mut i = 0;
+    while i < program.functions.len() {
+        if let Some(u) = fn_unbounds[i].take() {
+            asm.bind(u);
+        }
+        emit_function(&mut asm, &program.functions[i], &fn_labels)?;
+        i += 1;
+    }
+
+    let text = match asm.finish() {
+        Ok(bytes) => bytes,
+        Err(e) => return Err(CodegenError::Fixup(e)),
+    };
+    Ok(build_pie(&text, 0, &[], 0))
+}
