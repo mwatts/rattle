@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// W^X virtual-to-physical page table mapper verifier:
+//   - 8-entry page table mapping VPN -> (PPN, perms)
+//   - enforces W^X: rejects any mapping with both PERM_W and PERM_X set
+//   - verifies translate_after_map, unmap_clears_translation, and wx_xor_enforced
+//     after every transition.
+
+const PT_CAP: usize = 8;
+const ENTRY_BYTES: usize = 16; // [0..4]: mapped, [4..8]: vpn, [8..12]: ppn, [12..16]: perms
+
+const PERM_R: u32 = 1;
+const PERM_W: u32 = 2;
+const PERM_X: u32 = 4;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn pt_wx_ok(tbl: &[u8]) -> u32 {
+    let mut i: usize = 0;
+    while i < PT_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 {
+            let perms = decode_u32(tbl, base + 12);
+            if (perms & PERM_W) != 0 && (perms & PERM_X) != 0 {
+                return 0;
+            }
+        }
+        i += 1;
+    }
+    1
+}
+
+fn pt_translate(tbl: &[u8], vpn: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < PT_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 && decode_u32(tbl, base + 4) == vpn {
+            return decode_u32(tbl, base + 8);
+        }
+        i += 1;
+    }
+    0 // unmapped sentinel (valid PPNs are non-zero)
+}
+
+fn pt_map(tbl: &mut [u8], vpn: u32, ppn: u32, perms: u32) -> u32 {
+    // Enforce W^X security invariant: reject W+X without mutating page table.
+    if (perms & PERM_W) != 0 && (perms & PERM_X) != 0 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < PT_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 && decode_u32(tbl, base + 4) == vpn {
+            encode_u32(tbl, base + 8, ppn);
+            encode_u32(tbl, base + 12, perms);
+            return 1;
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < PT_CAP {
+        let base = j * ENTRY_BYTES;
+        if decode_u32(tbl, base) == 0 {
+            encode_u32(tbl, base, 1);
+            encode_u32(tbl, base + 4, vpn);
+            encode_u32(tbl, base + 8, ppn);
+            encode_u32(tbl, base + 12, perms);
+            return 1;
+        }
+        j += 1;
+    }
+    0
+}
+
+fn pt_unmap(tbl: &mut [u8], vpn: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < PT_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 && decode_u32(tbl, base + 4) == vpn {
+            encode_u32(tbl, base, 0);
+            encode_u32(tbl, base + 4, 0);
+            encode_u32(tbl, base + 8, 0);
+            encode_u32(tbl, base + 12, 0);
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut tbl = [0u8; 128]; // 8 * 16 bytes
+    let mut ok = true;
+
+    // Map RX code page (vpn=1 -> ppn=100) and check W^X.
+    ok = ok && pt_map(&mut tbl, 1, 100, PERM_R | PERM_X) == 1;
+    ok = ok && pt_translate(&tbl, 1) == 100;
+    ok = ok && pt_wx_ok(&tbl) == 1;
+
+    // Map RW data page (vpn=2 -> ppn=200) and check W^X.
+    ok = ok && pt_map(&mut tbl, 2, 200, PERM_R | PERM_W) == 1;
+    ok = ok && pt_translate(&tbl, 2) == 200;
+    ok = ok && pt_translate(&tbl, 9) == 0; // miss
+    ok = ok && pt_wx_ok(&tbl) == 1;
+
+    // Reject RWX mapping on new VPN and existing VPN without mutation.
+    ok = ok && pt_map(&mut tbl, 3, 300, PERM_R | PERM_W | PERM_X) == 0;
+    ok = ok && pt_translate(&tbl, 3) == 0;
+    ok = ok && pt_map(&mut tbl, 2, 999, PERM_W | PERM_X) == 0;
+    ok = ok && pt_translate(&tbl, 2) == 200;
+    ok = ok && pt_wx_ok(&tbl) == 1;
+
+    // Unmap VPN 2 and verify cleared translation while VPN 1 remains mapped.
+    ok = ok && pt_unmap(&mut tbl, 2) == 1;
+    ok = ok && pt_translate(&tbl, 2) == 0;
+    ok = ok && pt_translate(&tbl, 1) == 100;
+    ok = ok && pt_unmap(&mut tbl, 2) == 0; // double unmap rejected
+    ok = ok && pt_wx_ok(&tbl) == 1;
+
+    if ok {
+        let _ = std::os::linux::write(1, b"pagetable_darwin: map/translate/unmap/wx OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"pagetable_darwin: FAIL\n");
+        1
+    }
+}

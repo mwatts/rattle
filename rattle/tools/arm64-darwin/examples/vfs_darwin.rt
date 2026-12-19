@@ -1,0 +1,150 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// In-memory Virtual Filesystem (VFS) verifier:
+//   - fixed-capacity inode & directory table (8 entries)
+//   - create (rejects duplicate filename), lookup, write (overwrite), unlink
+//   - checks unique_filenames, lookup_after_create, unlink_removes_entry,
+//     and other_files_preserved across every operation.
+
+const VFS_CAP: usize = 8;
+const ENTRY_BYTES: usize = 12; // [0..4]: used (0/1), [4..8]: name_id (u32), [8..12]: data (u32)
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn vfs_lookup(tbl: &[u8], name_id: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < VFS_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 && decode_u32(tbl, base + 4) == name_id {
+            return decode_u32(tbl, base + 8);
+        }
+        i += 1;
+    }
+    0
+}
+
+fn vfs_create(tbl: &mut [u8], name_id: u32, data: u32) -> u32 {
+    if vfs_lookup(tbl, name_id) != 0 {
+        return 0; // reject duplicate filename
+    }
+    let mut i: usize = 0;
+    while i < VFS_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) == 0 {
+            encode_u32(tbl, base, 1);
+            encode_u32(tbl, base + 4, name_id);
+            encode_u32(tbl, base + 8, data);
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn vfs_write(tbl: &mut [u8], name_id: u32, data: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < VFS_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 && decode_u32(tbl, base + 4) == name_id {
+            encode_u32(tbl, base + 8, data);
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn vfs_unlink(tbl: &mut [u8], name_id: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < VFS_CAP {
+        let base = i * ENTRY_BYTES;
+        if decode_u32(tbl, base) != 0 && decode_u32(tbl, base + 4) == name_id {
+            encode_u32(tbl, base, 0);
+            encode_u32(tbl, base + 4, 0);
+            encode_u32(tbl, base + 8, 0);
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn vfs_unique_filenames(tbl: &[u8]) -> u32 {
+    let mut i: usize = 0;
+    while i < VFS_CAP {
+        let bi = i * ENTRY_BYTES;
+        if decode_u32(tbl, bi) != 0 {
+            let ni = decode_u32(tbl, bi + 4);
+            let mut j: usize = i + 1;
+            while j < VFS_CAP {
+                let bj = j * ENTRY_BYTES;
+                if decode_u32(tbl, bj) != 0 && decode_u32(tbl, bj + 4) == ni {
+                    return 0;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    1
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut tbl = [0u8; 96]; // 8 * 12 bytes
+    let mut ok = true;
+
+    // Create 3 files and verify lookup_after_create + unique_filenames.
+    ok = ok && vfs_create(&mut tbl, 10, 100) == 1;
+    ok = ok && vfs_create(&mut tbl, 20, 200) == 1;
+    ok = ok && vfs_create(&mut tbl, 30, 300) == 1;
+    ok = ok && vfs_lookup(&tbl, 10) == 100;
+    ok = ok && vfs_lookup(&tbl, 20) == 200;
+    ok = ok && vfs_lookup(&tbl, 30) == 300;
+    ok = ok && vfs_lookup(&tbl, 99) == 0;
+    ok = ok && vfs_unique_filenames(&tbl) == 1;
+
+    // Duplicate create must be rejected and preserve existing data.
+    ok = ok && vfs_create(&mut tbl, 20, 999) == 0;
+    ok = ok && vfs_lookup(&tbl, 20) == 200;
+
+    // Write updates target file and preserves other files.
+    ok = ok && vfs_write(&mut tbl, 20, 250) == 1;
+    ok = ok && vfs_lookup(&tbl, 10) == 100;
+    ok = ok && vfs_lookup(&tbl, 20) == 250;
+    ok = ok && vfs_lookup(&tbl, 30) == 300;
+
+    // Unlink removes target entry and preserves other files.
+    ok = ok && vfs_unlink(&mut tbl, 20) == 1;
+    ok = ok && vfs_lookup(&tbl, 20) == 0;
+    ok = ok && vfs_lookup(&tbl, 10) == 100;
+    ok = ok && vfs_lookup(&tbl, 30) == 300;
+    ok = ok && vfs_unlink(&mut tbl, 20) == 0; // double unlink rejected
+
+    // Re-create after unlink succeeds.
+    ok = ok && vfs_create(&mut tbl, 20, 299) == 1;
+    ok = ok && vfs_lookup(&tbl, 20) == 299;
+    ok = ok && vfs_unique_filenames(&tbl) == 1;
+
+    if ok {
+        let _ = std::os::linux::write(1, b"vfs_darwin: create/lookup/write/unlink OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"vfs_darwin: FAIL\n");
+        1
+    }
+}

@@ -1,0 +1,158 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// 4-entry LRU page-cache eviction verifier (insert, hit promotes to MRU, miss on
+// full evicts exact LRU tail, capacity bounded, unique keys) compiled natively
+// to Apple Silicon macOS via `arm64-darwin`.
+//
+// LRU state buffer (little-endian, 36 bytes):
+//   [ 0.. 4]: count (u32, 0..=4)
+//   [ 4..20]: keys  (4 x u32, index 0 = MRU head, count-1 = LRU tail)
+//   [20..36]: vals  (4 x u32)
+
+const LRU_CAP: usize = 4;
+const OFF_CNT: usize = 0;
+const OFF_KEYS: usize = 4;
+const OFF_VALS: usize = 20;
+const MISS: u32 = 0xFFFF_FFFF;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn lru_key(st: &[u8], idx: usize) -> u32 {
+    decode_u32(st, OFF_KEYS + idx * 4)
+}
+
+fn lru_val(st: &[u8], idx: usize) -> u32 {
+    decode_u32(st, OFF_VALS + idx * 4)
+}
+
+fn lru_set(st: &mut [u8], idx: usize, key: u32, val: u32) {
+    encode_u32(st, OFF_KEYS + idx * 4, key);
+    encode_u32(st, OFF_VALS + idx * 4, val);
+}
+
+fn lru_len(st: &[u8]) -> usize {
+    decode_u32(st, OFF_CNT) as usize
+}
+
+fn move_to_front(st: &mut [u8], pos: usize, key: u32, val: u32) {
+    let mut i = pos;
+    while i > 0 {
+        let pk = lru_key(st, i - 1);
+        let pv = lru_val(st, i - 1);
+        lru_set(st, i, pk, pv);
+        i -= 1;
+    }
+    lru_set(st, 0, key, val);
+}
+
+fn lru_get(st: &mut [u8], key: u32) -> u32 {
+    let n = lru_len(st);
+    let mut i: usize = 0;
+    while i < n {
+        if lru_key(st, i) == key {
+            let val = lru_val(st, i);
+            move_to_front(st, i, key, val);
+            return val;
+        }
+        i += 1;
+    }
+    MISS
+}
+
+/// Inserts or updates `(key, val)` at MRU head; returns evicted key or `MISS` if none.
+fn lru_put(st: &mut [u8], key: u32, val: u32) -> u32 {
+    let n = lru_len(st);
+    let mut i: usize = 0;
+    while i < n {
+        if lru_key(st, i) == key {
+            move_to_front(st, i, key, val);
+            return MISS;
+        }
+        i += 1;
+    }
+    if n < LRU_CAP {
+        move_to_front(st, n, key, val);
+        encode_u32(st, OFF_CNT, (n + 1) as u32);
+        MISS
+    } else {
+        let evicted = lru_key(st, LRU_CAP - 1);
+        move_to_front(st, LRU_CAP - 1, key, val);
+        evicted
+    }
+}
+
+fn has_unique_keys(st: &[u8]) -> u32 {
+    let n = lru_len(st);
+    let mut i: usize = 0;
+    while i < n {
+        let mut j = i + 1;
+        while j < n {
+            if lru_key(st, i) == lru_key(st, j) {
+                return 0;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    1
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 36];
+
+    // Insert 1, 2, 3, 4 -> order (MRU..LRU) = [4, 3, 2, 1].
+    let e1 = lru_put(&mut st, 1, 10);
+    let e2 = lru_put(&mut st, 2, 20);
+    let e3 = lru_put(&mut st, 3, 30);
+    let e4 = lru_put(&mut st, 4, 40);
+    let fill_ok = e1 == MISS
+        && e2 == MISS
+        && e3 == MISS
+        && e4 == MISS
+        && lru_len(&st) == 4
+        && lru_key(&st, 0) == 4
+        && lru_key(&st, 3) == 1
+        && has_unique_keys(&st) == 1;
+
+    // Hit on 1 promotes it to MRU -> [1, 4, 3, 2].
+    let g1 = lru_get(&mut st, 1);
+    let hit_ok = g1 == 10
+        && lru_key(&st, 0) == 1
+        && lru_key(&st, 3) == 2
+        && has_unique_keys(&st) == 1;
+
+    // Miss on full inserts 5 -> evicts exact LRU tail (2) -> [5, 1, 4, 3].
+    let ev = lru_put(&mut st, 5, 50);
+    let g2 = lru_get(&mut st, 2);
+    let evict_ok = ev == 2
+        && g2 == MISS
+        && lru_len(&st) == 4
+        && lru_key(&st, 0) == 5
+        && lru_key(&st, 1) == 1
+        && lru_key(&st, 2) == 4
+        && lru_key(&st, 3) == 3
+        && has_unique_keys(&st) == 1;
+
+    if fill_ok && hit_ok && evict_ok {
+        let _ = std::os::linux::write(1, b"lru_darwin: mru/evict/bounds OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"lru_darwin: FAIL\n");
+        1
+    }
+}

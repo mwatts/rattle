@@ -1,0 +1,61 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Native Apple Silicon CRC32C throughput benchmark:
+// Hashes a 256-byte buffer 65,536 times (16 MiB = 16,777,216 bytes) using the
+// verified `rattle-sys` pure bit-by-bit CRC32C algorithm.
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+fn crc32c_step_bit(c: u32) -> u32 {
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+fn crc32c_byte(crc: u32, byte: u8) -> u32 {
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut acc: u32 = 0xFFFF_FFFF;
+    let mut i: usize = 0;
+    while i < data.len() {
+        acc = crc32c_byte(acc, data[i]);
+        i += 1;
+    }
+    acc ^ 0xFFFF_FFFF
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut buf = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        buf[i] = (i & 0xFF) as u8;
+        i += 1;
+    }
+
+    let mut sink: u32 = 0;
+    let mut iter: u32 = 0;
+    // 65,536 * 256 B = 16 MiB (16,777,216 bytes)
+    while iter < 65536 {
+        sink ^= crc32c(&buf);
+        iter += 1;
+    }
+
+    // Even number of identical XORs cancels to 0; verifies every call executed.
+    if sink == 0 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,161 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Persistent on-disk WAL + CRC-32C crash recovery on Apple Silicon macOS using
+// real `libSystem.B.dylib` file I/O relocations (`_open` with Darwin AAPCS64
+// variadic stack `mode`, `_write`, `_read`, `_close`, `_unlink`).
+//
+// Record format (16 bytes, little-endian):
+//   [ 0.. 4]: payload length (8)
+//   [ 4.. 8]: CRC-32C over payload [8..16]
+//   [ 8..12]: key (u32)
+//   [12..16]: val (u32)
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+const REC_SIZE: usize = 16;
+const PAYLOAD_LEN: u32 = 8;
+
+// Darwin <sys/fcntl.h> open flags (distinct from Linux values).
+const O_RDONLY: u32 = 0x0000;
+const O_WRONLY_CREAT_TRUNC: u32 = 0x0601; // O_WRONLY | O_CREAT | O_TRUNC
+const MODE_0644: u32 = 420;
+
+fn crc32c_step_bit(c: u32) -> u32 {
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+fn crc32c_byte(crc: u32, byte: u8) -> u32 {
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+fn crc32c_range(buf: &[u8], start: usize, len: usize) -> u32 {
+    let mut acc: u32 = 0xFFFF_FFFF;
+    let mut i: usize = 0;
+    while i < len {
+        acc = crc32c_byte(acc, buf[start + i]);
+        i += 1;
+    }
+    acc ^ 0xFFFF_FFFF
+}
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn write_wal_rec(buf: &mut [u8], off: usize, key: u32, val: u32) {
+    encode_u32(buf, off, PAYLOAD_LEN);
+    encode_u32(buf, off + 8, key);
+    encode_u32(buf, off + 12, val);
+    let crc = crc32c_range(buf, off + 8, 8);
+    encode_u32(buf, off + 4, crc);
+}
+
+fn recover_wal(buf: &[u8], total_len: usize, out_vals: &mut [u8]) -> u32 {
+    let mut off: usize = 0;
+    let mut count: u32 = 0;
+    while off + REC_SIZE <= total_len {
+        let plen = decode_u32(buf, off);
+        if plen != PAYLOAD_LEN {
+            return count;
+        }
+        let expected_crc = decode_u32(buf, off + 4);
+        let actual_crc = crc32c_range(buf, off + 8, 8);
+        if actual_crc != expected_crc {
+            return count;
+        }
+        let key = decode_u32(buf, off + 8);
+        let val = decode_u32(buf, off + 12);
+        let slot = (count as usize) * 8;
+        encode_u32(out_vals, slot, key);
+        encode_u32(out_vals, slot + 4, val);
+        count += 1;
+        off += REC_SIZE;
+    }
+    count
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let path = b"/tmp/rattle_wal_disk_test.wal\0";
+    let mut tx_buf = [0u8; 55];
+    let mut rx_buf = [0u8; 64];
+    let mut recovered = [0u8; 32];
+
+    // Write 3 complete CRC-32C WAL records (48 B) + 7-byte simulated torn tail (55 B).
+    write_wal_rec(&mut tx_buf, 0, 1, 111);
+    write_wal_rec(&mut tx_buf, 16, 2, 222);
+    write_wal_rec(&mut tx_buf, 32, 3, 333);
+    tx_buf[48] = 0x08;
+    tx_buf[49] = 0x00;
+    tx_buf[50] = 0x00;
+    tx_buf[51] = 0x00;
+    tx_buf[52] = 0xde;
+    tx_buf[53] = 0xad;
+    tx_buf[54] = 0xbe;
+
+    let wfd = std::os::linux::open(path, O_WRONLY_CREAT_TRUNC, MODE_0644);
+    if wfd < 0isize {
+        let _ = std::os::linux::write(1, b"wal_disk_darwin: open write failed\n");
+        return 1;
+    }
+    let written = std::os::linux::write(wfd as u32, &tx_buf);
+    unsafe {
+        let _ = std::os::linux::close(wfd as u32);
+    }
+    if written != 55isize {
+        let _ = std::os::linux::unlink(path);
+        let _ = std::os::linux::write(1, b"wal_disk_darwin: write failed\n");
+        return 1;
+    }
+
+    let rfd = std::os::linux::open(path, O_RDONLY, 0);
+    if rfd < 0isize {
+        let _ = std::os::linux::unlink(path);
+        let _ = std::os::linux::write(1, b"wal_disk_darwin: open read failed\n");
+        return 1;
+    }
+    let nread = std::os::linux::read(rfd as u32, &mut rx_buf);
+    unsafe {
+        let _ = std::os::linux::close(rfd as u32);
+    }
+    let unlinked = std::os::linux::unlink(path);
+
+    if nread != 55isize || unlinked != 0isize {
+        let _ = std::os::linux::write(1, b"wal_disk_darwin: read/unlink failed\n");
+        return 1;
+    }
+
+    let count = recover_wal(&rx_buf, nread as usize, &mut recovered);
+    if count == 3
+        && decode_u32(&recovered, 0) == 1 && decode_u32(&recovered, 4) == 111
+        && decode_u32(&recovered, 8) == 2 && decode_u32(&recovered, 12) == 222
+        && decode_u32(&recovered, 16) == 3 && decode_u32(&recovered, 20) == 333
+    {
+        let _ = std::os::linux::write(1, b"wal_disk_darwin: persistent write/crash/recover OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"wal_disk_darwin: recovery mismatch\n");
+        1
+    }
+}

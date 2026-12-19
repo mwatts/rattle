@@ -1,0 +1,172 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Deterministic round-robin OS task scheduler (spawn, tick_rr, block, wake)
+// verifying unique PIDs, FIFO rotation order, and task conservation natively
+// on Apple Silicon macOS via `arm64-darwin`.
+//
+// Scheduler state buffer (little-endian, 72 bytes):
+//   [ 0.. 4]: ready_len (u32, max 8)
+//   [ 4.. 8]: blocked_len (u32, max 8)
+//   [ 8..40]: ready queue PIDs (8 x u32)
+//   [40..72]: blocked queue PIDs (8 x u32)
+
+const OFF_RLEN: usize = 0;
+const OFF_BLEN: usize = 4;
+const OFF_RQ: usize = 8;
+const OFF_BQ: usize = 40;
+const MAX_TASKS: usize = 8;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn q_contains(st: &[u8], base: usize, len: usize, pid: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < len {
+        if decode_u32(st, base + i * 4) == pid {
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn q_remove(st: &mut [u8], len_off: usize, base: usize, pid: u32) -> u32 {
+    let n = decode_u32(st, len_off) as usize;
+    let mut i: usize = 0;
+    while i < n {
+        if decode_u32(st, base + i * 4) == pid {
+            let mut j = i;
+            while j + 1 < n {
+                let next = decode_u32(st, base + (j + 1) * 4);
+                encode_u32(st, base + j * 4, next);
+                j += 1;
+            }
+            encode_u32(st, len_off, (n - 1) as u32);
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn sched_spawn(st: &mut [u8], pid: u32) -> u32 {
+    let rl = decode_u32(st, OFF_RLEN) as usize;
+    let bl = decode_u32(st, OFF_BLEN) as usize;
+    if q_contains(st, OFF_RQ, rl, pid) != 0 || q_contains(st, OFF_BQ, bl, pid) != 0 {
+        return 0;
+    }
+    if rl + bl >= MAX_TASKS {
+        return 0;
+    }
+    encode_u32(st, OFF_RQ + rl * 4, pid);
+    encode_u32(st, OFF_RLEN, (rl + 1) as u32);
+    1
+}
+
+fn sched_tick_rr(st: &mut [u8]) -> u32 {
+    let rl = decode_u32(st, OFF_RLEN) as usize;
+    if rl == 0 {
+        return 0;
+    }
+    let head = decode_u32(st, OFF_RQ);
+    if rl == 1 {
+        return head;
+    }
+    let mut i: usize = 0;
+    while i + 1 < rl {
+        let next = decode_u32(st, OFF_RQ + (i + 1) * 4);
+        encode_u32(st, OFF_RQ + i * 4, next);
+        i += 1;
+    }
+    encode_u32(st, OFF_RQ + (rl - 1) * 4, head);
+    head
+}
+
+fn sched_block(st: &mut [u8], pid: u32) -> u32 {
+    if q_remove(st, OFF_RLEN, OFF_RQ, pid) == 0 {
+        return 0;
+    }
+    let bl = decode_u32(st, OFF_BLEN) as usize;
+    encode_u32(st, OFF_BQ + bl * 4, pid);
+    encode_u32(st, OFF_BLEN, (bl + 1) as u32);
+    1
+}
+
+fn sched_wake(st: &mut [u8], pid: u32) -> u32 {
+    if q_remove(st, OFF_BLEN, OFF_BQ, pid) == 0 {
+        return 0;
+    }
+    let rl = decode_u32(st, OFF_RLEN) as usize;
+    encode_u32(st, OFF_RQ + rl * 4, pid);
+    encode_u32(st, OFF_RLEN, (rl + 1) as u32);
+    1
+}
+
+fn total_tasks(st: &[u8]) -> u32 {
+    decode_u32(st, OFF_RLEN) + decode_u32(st, OFF_BLEN)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 72];
+
+    let s1 = sched_spawn(&mut st, 10);
+    let s2 = sched_spawn(&mut st, 20);
+    let s3 = sched_spawn(&mut st, 30);
+    let s_dup = sched_spawn(&mut st, 20); // duplicate rejected
+
+    // Round-robin FIFO order: 10, 20, 30, 10.
+    let t1 = sched_tick_rr(&mut st);
+    let t2 = sched_tick_rr(&mut st);
+    let t3 = sched_tick_rr(&mut st);
+    let t4 = sched_tick_rr(&mut st);
+    let rr_ok = s1 == 1
+        && s2 == 1
+        && s3 == 1
+        && s_dup == 0
+        && t1 == 10
+        && t2 == 20
+        && t3 == 30
+        && t4 == 10
+        && total_tasks(&st) == 3;
+
+    // Ready queue is now [20, 30, 10]. Block 20 -> ready [30, 10], blocked [20].
+    let b1 = sched_block(&mut st, 20);
+    let b_miss = sched_block(&mut st, 99);
+    let t5 = sched_tick_rr(&mut st); // dispatches 30 -> ready [10, 30]
+    let blk_ok = b1 == 1 && b_miss == 0 && t5 == 30 && total_tasks(&st) == 3;
+
+    // Wake 20 -> appended to tail of ready queue: [10, 30, 20].
+    let w1 = sched_wake(&mut st, 20);
+    let w_dup = sched_wake(&mut st, 20);
+    let t6 = sched_tick_rr(&mut st);
+    let t7 = sched_tick_rr(&mut st);
+    let t8 = sched_tick_rr(&mut st);
+    let wake_ok = w1 == 1
+        && w_dup == 0
+        && t6 == 10
+        && t7 == 30
+        && t8 == 20
+        && total_tasks(&st) == 3;
+
+    if rr_ok && blk_ok && wake_ok {
+        let _ = std::os::linux::write(1, b"os_sched_darwin: rr/block/wake/conservation OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"os_sched_darwin: FAIL\n");
+        1
+    }
+}

@@ -1,0 +1,133 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Capability-checked microkernel IPC channel verifier:
+//   - fixed-capacity FIFO ring buffer (IPC_CAP = 4)
+//   - separate send/recv capability bitmasks granted explicitly
+//   - unauthorized send/recv rejected without mutating queue state
+//   - authorized send/recv preserves strict FIFO ordering and bounded length.
+
+const IPC_CAP: usize = 4;
+const CAP_NONE: u32 = 0;
+const CAP_SEND: u32 = 1;
+const CAP_RECV: u32 = 2;
+
+// State buffer layout (u32 LE):
+//   [0..4]:   head
+//   [4..8]:   tail
+//   [8..12]:  len
+//   [12..16]: cap_mask
+//   [16..32]: ring[4] (4 x u32 messages, non-zero)
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn ipc_len(st: &[u8]) -> u32 {
+    decode_u32(st, 8)
+}
+
+fn ipc_grant_cap(st: &mut [u8], cap_bit: u32) {
+    let cur = decode_u32(st, 12);
+    encode_u32(st, 12, cur | cap_bit);
+}
+
+fn ipc_send(st: &mut [u8], sender_cap: u32, msg: u32) -> u32 {
+    let granted = decode_u32(st, 12);
+    if (sender_cap & CAP_SEND) == 0 || (granted & CAP_SEND) == 0 {
+        return 0; // denied without mutation
+    }
+    let len = decode_u32(st, 8);
+    if len >= (IPC_CAP as u32) {
+        return 0; // bounded channel full
+    }
+    let tail = decode_u32(st, 4) as usize;
+    encode_u32(st, 16 + tail * 4, msg);
+    encode_u32(st, 4, ((tail + 1) % IPC_CAP) as u32);
+    encode_u32(st, 8, len + 1);
+    1
+}
+
+fn ipc_recv(st: &mut [u8], recv_cap: u32) -> u32 {
+    let granted = decode_u32(st, 12);
+    if (recv_cap & CAP_RECV) == 0 || (granted & CAP_RECV) == 0 {
+        return 0; // denied without mutation
+    }
+    let len = decode_u32(st, 8);
+    if len == 0 {
+        return 0; // empty
+    }
+    let head = decode_u32(st, 0) as usize;
+    let msg = decode_u32(st, 16 + head * 4);
+    encode_u32(st, 0, ((head + 1) % IPC_CAP) as u32);
+    encode_u32(st, 8, len - 1);
+    msg
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 32];
+    let mut ok = true;
+
+    // 1. Unauthorized send/recv before grant must fail without mutation.
+    ok = ok && ipc_send(&mut st, CAP_SEND, 111) == 0;
+    ok = ok && ipc_len(&st) == 0;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 0;
+    ok = ok && ipc_len(&st) == 0;
+
+    // 2. Grant SEND only: sender with CAP_NONE or CAP_RECV still denied.
+    ipc_grant_cap(&mut st, CAP_SEND);
+    ok = ok && ipc_send(&mut st, CAP_NONE, 111) == 0;
+    ok = ok && ipc_send(&mut st, CAP_RECV, 111) == 0;
+    ok = ok && ipc_len(&st) == 0;
+
+    // 3. Fill bounded channel (cap = 4); 5th send must be rejected.
+    ok = ok && ipc_send(&mut st, CAP_SEND, 11) == 1;
+    ok = ok && ipc_send(&mut st, CAP_SEND, 22) == 1;
+    ok = ok && ipc_send(&mut st, CAP_SEND, 33) == 1;
+    ok = ok && ipc_send(&mut st, CAP_SEND, 44) == 1;
+    ok = ok && ipc_len(&st) == 4;
+    ok = ok && ipc_send(&mut st, CAP_SEND, 55) == 0;
+    ok = ok && ipc_len(&st) == 4;
+
+    // 4. Recv still denied until CAP_RECV is granted (queue untouched).
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 0;
+    ok = ok && ipc_len(&st) == 4;
+
+    // 5. Grant RECV: wrong cap rejected, right cap delivers in strict FIFO order.
+    ipc_grant_cap(&mut st, CAP_RECV);
+    ok = ok && ipc_recv(&mut st, CAP_SEND) == 0;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 11;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 22;
+    ok = ok && ipc_len(&st) == 2;
+
+    // 6. Wrap-around send/recv preserves FIFO order and bounds.
+    ok = ok && ipc_send(&mut st, CAP_SEND, 66) == 1;
+    ok = ok && ipc_send(&mut st, CAP_SEND, 77) == 1;
+    ok = ok && ipc_len(&st) == 4;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 33;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 44;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 66;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 77;
+    ok = ok && ipc_len(&st) == 0;
+    ok = ok && ipc_recv(&mut st, CAP_RECV) == 0;
+
+    if ok {
+        let _ = std::os::linux::write(1, b"ipc_darwin: cap/fifo/bounded OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"ipc_darwin: FAIL\n");
+        1
+    }
+}

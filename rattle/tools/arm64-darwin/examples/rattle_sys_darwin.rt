@@ -1,0 +1,97 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Standalone driver executing the verified `rattle-sys` CRC32C (`crc32c_step_bit`,
+// `crc32c_byte`, `crc32c_update`, `crc32c`) and little-endian `u32`/`u64` framing
+// (`encode_u32`, `decode_u32`, `encode_u64`, `decode_u64`) logic natively on Apple
+// Silicon macOS via `arm64-darwin`.
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+fn crc32c_step_bit(c: u32) -> u32 {
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+fn crc32c_byte(crc: u32, byte: u8) -> u32 {
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
+    let mut acc = crc;
+    let mut i: usize = 0;
+    while i < data.len() {
+        acc = crc32c_byte(acc, data[i]);
+        i += 1;
+    }
+    acc
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    crc32c_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn encode_u64(dst: &mut [u8], offset: usize, val: u64) {
+    encode_u32(dst, offset, (val & 0xFFFF_FFFF) as u32);
+    encode_u32(dst, offset + 4, (val >> 32) as u32);
+}
+
+fn decode_u64(src: &[u8], offset: usize) -> u64 {
+    let lo = decode_u32(src, offset) as u64;
+    let hi = (decode_u32(src, offset + 4) as u64) << 32;
+    lo | hi
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut frame = [0u8; 32];
+    let magic: u64 = 0x0102_0304_0506_0708;
+    encode_u64(&mut frame, 0, magic);
+    let magic_back = decode_u64(&frame, 0);
+
+    let payload = b"123456789";
+    let expected_crc = crc32c(payload);
+    encode_u32(&mut frame, 8, payload.len() as u32);
+    encode_u32(&mut frame, 12, expected_crc);
+
+    let mut i: usize = 0;
+    while i < payload.len() {
+        frame[16 + i] = payload[i];
+        i += 1;
+    }
+
+    let decoded_len = decode_u32(&frame, 8);
+    let decoded_crc = decode_u32(&frame, 12);
+
+    if magic_back == magic && decoded_len == 9u32 && decoded_crc == 0xE306_9283u32 {
+        let _ = std::os::linux::write(1, b"rattle-sys darwin: u64+u32+crc32c=0xe3069283 OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"rattle-sys darwin: MISMATCH\n");
+        1
+    }
+}

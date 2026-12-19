@@ -1,0 +1,69 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+// Lowered by arm64-darwin to `libSystem.B.dylib` `_malloc` / `_free` relocations
+// and direct byte loads/stores on the returned heap pointer.
+fn darwin_malloc(_size: usize) -> usize {
+    0usize
+}
+
+fn darwin_free(_ptr: usize) {}
+
+fn darwin_store_u8(_ptr: usize, _off: usize, _val: u8) {}
+
+fn darwin_load_u8(_ptr: usize, _off: usize) -> u8 {
+    0u8
+}
+
+fn crc32c_update(mut crc: u32, byte: u8) -> u32 {
+    crc ^= byte as u32;
+    let mut bit = 0u32;
+    while bit < 8u32 {
+        if (crc & 1u32) != 0u32 {
+            crc = (crc >> 1u32) ^ 0x82f6_3b78u32;
+        } else {
+            crc = crc >> 1u32;
+        }
+        bit += 1u32;
+    }
+    crc
+}
+
+fn crc32c_heap(ptr: usize, len: usize) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    let mut i = 0usize;
+    while i < len {
+        let b = darwin_load_u8(ptr, i);
+        crc = crc32c_update(crc, b);
+        i += 1usize;
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let len = 256usize;
+    let ptr = darwin_malloc(len);
+    if ptr == 0usize {
+        let _ = std::os::linux::write(1, b"heap_darwin: MALLOC_NULL\n");
+        return 1;
+    }
+
+    let mut i = 0usize;
+    while i < len {
+        let b = (((i * 37usize) + 13usize) & 0xffusize) as u8;
+        darwin_store_u8(ptr, i, b);
+        i += 1usize;
+    }
+
+    let sum = crc32c_heap(ptr, len);
+    darwin_free(ptr);
+
+    if sum == 0xe36e_334bu32 {
+        let _ = std::os::linux::write(1, b"heap_darwin: malloc/write/crc32c/free OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"heap_darwin: CRC_MISMATCH\n");
+        2
+    }
+}

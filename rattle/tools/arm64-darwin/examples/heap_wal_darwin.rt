@@ -1,0 +1,213 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Dynamic heap-backed persistent WAL + CRC-32C crash recovery on Apple Silicon
+// macOS using real `libSystem.B.dylib` relocations:
+// `_malloc`, `_free`, `_open`, `_write`, `_read`, `_close`, `_unlink`.
+//
+// Record format (16 bytes, little-endian):
+//   [ 0.. 4]: payload length (8)
+//   [ 4.. 8]: CRC-32C over payload [8..16]
+//   [ 8..12]: key (u32)
+//   [12..16]: val (u32)
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+const REC_SIZE: usize = 16;
+const PAYLOAD_LEN: u32 = 8;
+
+// Darwin <sys/fcntl.h> open flags.
+const O_RDONLY: u32 = 0x0000;
+const O_WRONLY_CREAT_TRUNC: u32 = 0x0601; // O_WRONLY | O_CREAT | O_TRUNC
+const MODE_0644: u32 = 420;
+
+// Lowered by arm64-darwin to `libSystem.B.dylib` relocations & direct byte ops.
+fn darwin_malloc(_size: usize) -> usize {
+    0usize
+}
+
+fn darwin_free(_ptr: usize) {}
+
+fn darwin_store_u8(_ptr: usize, _off: usize, _val: u8) {}
+
+fn darwin_load_u8(_ptr: usize, _off: usize) -> u8 {
+    0u8
+}
+
+fn darwin_write_ptr(_fd: u32, _ptr: usize, _len: usize) -> isize {
+    -1isize
+}
+
+fn darwin_read_ptr(_fd: u32, _ptr: usize, _len: usize) -> isize {
+    -1isize
+}
+
+fn crc32c_step_bit(c: u32) -> u32 {
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+fn crc32c_byte(crc: u32, byte: u8) -> u32 {
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+fn crc32c_heap_range(ptr: usize, start: usize, len: usize) -> u32 {
+    let mut acc: u32 = 0xFFFF_FFFF;
+    let mut i: usize = 0;
+    while i < len {
+        acc = crc32c_byte(acc, darwin_load_u8(ptr, start + i));
+        i += 1;
+    }
+    acc ^ 0xFFFF_FFFF
+}
+
+fn heap_encode_u32(ptr: usize, offset: usize, val: u32) {
+    darwin_store_u8(ptr, offset, (val & 0xFF) as u8);
+    darwin_store_u8(ptr, offset + 1, ((val >> 8) & 0xFF) as u8);
+    darwin_store_u8(ptr, offset + 2, ((val >> 16) & 0xFF) as u8);
+    darwin_store_u8(ptr, offset + 3, ((val >> 24) & 0xFF) as u8);
+}
+
+fn heap_decode_u32(ptr: usize, offset: usize) -> u32 {
+    let b0 = darwin_load_u8(ptr, offset) as u32;
+    let b1 = (darwin_load_u8(ptr, offset + 1) as u32) << 8;
+    let b2 = (darwin_load_u8(ptr, offset + 2) as u32) << 16;
+    let b3 = (darwin_load_u8(ptr, offset + 3) as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn write_heap_wal_rec(ptr: usize, off: usize, key: u32, val: u32) {
+    heap_encode_u32(ptr, off, PAYLOAD_LEN);
+    heap_encode_u32(ptr, off + 8, key);
+    heap_encode_u32(ptr, off + 12, val);
+    let crc = crc32c_heap_range(ptr, off + 8, 8);
+    heap_encode_u32(ptr, off + 4, crc);
+}
+
+fn recover_heap_wal(ptr: usize, total_len: usize, out_vals: &mut [u8]) -> u32 {
+    let mut off: usize = 0;
+    let mut count: u32 = 0;
+    while off + REC_SIZE <= total_len {
+        let plen = heap_decode_u32(ptr, off);
+        if plen != PAYLOAD_LEN {
+            return count;
+        }
+        let expected_crc = heap_decode_u32(ptr, off + 4);
+        let actual_crc = crc32c_heap_range(ptr, off + 8, 8);
+        if actual_crc != expected_crc {
+            return count;
+        }
+        let key = heap_decode_u32(ptr, off + 8);
+        let val = heap_decode_u32(ptr, off + 12);
+        let slot = (count as usize) * 8;
+        encode_u32(out_vals, slot, key);
+        encode_u32(out_vals, slot + 4, val);
+        count += 1;
+        off += REC_SIZE;
+    }
+    count
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let path = b"/tmp/rattle_heap_wal_test.wal\0";
+    let tx_ptr = darwin_malloc(64usize);
+    if tx_ptr == 0usize {
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: tx malloc null\n");
+        return 1;
+    }
+
+    // Write 3 complete CRC-32C WAL records (48 B) + 7-byte simulated torn tail (55 B).
+    write_heap_wal_rec(tx_ptr, 0, 10, 1001);
+    write_heap_wal_rec(tx_ptr, 16, 20, 2002);
+    write_heap_wal_rec(tx_ptr, 32, 30, 3003);
+    darwin_store_u8(tx_ptr, 48, 0x08);
+    darwin_store_u8(tx_ptr, 49, 0x00);
+    darwin_store_u8(tx_ptr, 50, 0x00);
+    darwin_store_u8(tx_ptr, 51, 0x00);
+    darwin_store_u8(tx_ptr, 52, 0xde);
+    darwin_store_u8(tx_ptr, 53, 0xad);
+    darwin_store_u8(tx_ptr, 54, 0xbe);
+
+    let wfd = std::os::linux::open(path, O_WRONLY_CREAT_TRUNC, MODE_0644);
+    if wfd < 0isize {
+        darwin_free(tx_ptr);
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: open write failed\n");
+        return 1;
+    }
+    let written = darwin_write_ptr(wfd as u32, tx_ptr, 55usize);
+    unsafe {
+        let _ = std::os::linux::close(wfd as u32);
+    }
+    darwin_free(tx_ptr);
+    if written != 55isize {
+        let _ = std::os::linux::unlink(path);
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: write failed\n");
+        return 1;
+    }
+
+    let rx_ptr = darwin_malloc(64usize);
+    if rx_ptr == 0usize {
+        let _ = std::os::linux::unlink(path);
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: rx malloc null\n");
+        return 1;
+    }
+
+    let rfd = std::os::linux::open(path, O_RDONLY, 0);
+    if rfd < 0isize {
+        darwin_free(rx_ptr);
+        let _ = std::os::linux::unlink(path);
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: open read failed\n");
+        return 1;
+    }
+    let nread = darwin_read_ptr(rfd as u32, rx_ptr, 64usize);
+    unsafe {
+        let _ = std::os::linux::close(rfd as u32);
+    }
+    let unlinked = std::os::linux::unlink(path);
+
+    if nread != 55isize || unlinked != 0isize {
+        darwin_free(rx_ptr);
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: read/unlink failed\n");
+        return 1;
+    }
+
+    let mut recovered = [0u8; 32];
+    let count = recover_heap_wal(rx_ptr, nread as usize, &mut recovered);
+    darwin_free(rx_ptr);
+
+    if count == 3
+        && decode_u32(&recovered, 0) == 10 && decode_u32(&recovered, 4) == 1001
+        && decode_u32(&recovered, 8) == 20 && decode_u32(&recovered, 12) == 2002
+        && decode_u32(&recovered, 16) == 30 && decode_u32(&recovered, 20) == 3003
+    {
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: malloc/wal/disk/recover/free OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"heap_wal_darwin: recovery mismatch\n");
+        1
+    }
+}

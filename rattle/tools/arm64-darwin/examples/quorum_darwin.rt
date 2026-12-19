@@ -1,0 +1,147 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Distributed quorum read/write verifier (N=5, R=3, W=3, R+W > N):
+//   - verifies non-empty overlap across all C(5,3) x C(5,3) quorum pairs
+//   - writes monotone versioned values to a W=3 replica mask
+//   - reads from an overlapping R=3 quorum containing stale replicas
+//   - confirms latest version wins.
+
+const N_REPLICAS: usize = 5;
+const R_QUORUM: u32 = 3;
+const W_QUORUM: u32 = 3;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn popcount5(mask: u32) -> u32 {
+    let mut c: u32 = 0;
+    let mut i: u32 = 0;
+    while i < (N_REPLICAS as u32) {
+        if ((mask >> i) & 1) != 0 {
+            c += 1;
+        }
+        i += 1;
+    }
+    c
+}
+
+fn check_all_quorums_intersect() -> u32 {
+    let mut wm: u32 = 0;
+    while wm < 32 {
+        if popcount5(wm) >= W_QUORUM {
+            let mut rm: u32 = 0;
+            while rm < 32 {
+                if popcount5(rm) >= R_QUORUM {
+                    let overlap = popcount5(wm & rm);
+                    if overlap < (R_QUORUM + W_QUORUM - (N_REPLICAS as u32)) {
+                        return 0;
+                    }
+                }
+                rm += 1;
+            }
+        }
+        wm += 1;
+    }
+    1
+}
+
+// State layout (40 bytes):
+//   [ 0..20]: versions[5] (u32 LE)
+//   [20..40]: vals[5]     (u32 LE)
+
+fn q_write(st: &mut [u8], mask: u32, ver: u32, val: u32) -> u32 {
+    if popcount5(mask) < W_QUORUM {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < N_REPLICAS {
+        if ((mask >> (i as u32)) & 1) != 0 {
+            let cur_ver = decode_u32(st, i * 4);
+            if ver >= cur_ver {
+                encode_u32(st, i * 4, ver);
+                encode_u32(st, 20 + i * 4, val);
+            }
+        }
+        i += 1;
+    }
+    1
+}
+
+fn q_read_ver(st: &[u8], mask: u32) -> u32 {
+    let mut best_ver: u32 = 0;
+    let mut i: usize = 0;
+    while i < N_REPLICAS {
+        if ((mask >> (i as u32)) & 1) != 0 {
+            let v = decode_u32(st, i * 4);
+            if v > best_ver {
+                best_ver = v;
+            }
+        }
+        i += 1;
+    }
+    best_ver
+}
+
+fn q_read_val(st: &[u8], mask: u32) -> u32 {
+    let mut best_ver: u32 = 0;
+    let mut best_val: u32 = 0;
+    let mut i: usize = 0;
+    while i < N_REPLICAS {
+        if ((mask >> (i as u32)) & 1) != 0 {
+            let v = decode_u32(st, i * 4);
+            if v >= best_ver {
+                best_ver = v;
+                best_val = decode_u32(st, 20 + i * 4);
+            }
+        }
+        i += 1;
+    }
+    best_val
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 40];
+    let mut ok = check_all_quorums_intersect() == 1;
+
+    // Insufficient write quorum (2 < 3) must be rejected.
+    ok = ok && q_write(&mut st, 0b00011, 1, 100) == 0;
+
+    // Write v1=100 to replicas {0,1,2}.
+    ok = ok && q_write(&mut st, 0b00111, 1, 100) == 1;
+    ok = ok && q_read_ver(&st, 0b11100) == 1; // overlaps at replica 2
+    ok = ok && q_read_val(&st, 0b11100) == 100;
+
+    // Write v2=250 to replicas {2,3,4}; replicas {0,1} stay stale at v1=100.
+    ok = ok && q_write(&mut st, 0b11100, 2, 250) == 1;
+
+    // Read from {0,1,4} (2 stale + 1 fresh) -> latest v2=250 wins!
+    ok = ok && q_read_ver(&st, 0b10011) == 2;
+    ok = ok && q_read_val(&st, 0b10011) == 250;
+
+    // Stale write v1=999 must not overwrite v2=250 (monotonic version).
+    ok = ok && q_write(&mut st, 0b11100, 1, 999) == 1;
+    ok = ok && q_read_ver(&st, 0b01110) == 2;
+    ok = ok && q_read_val(&st, 0b01110) == 250;
+
+    if ok {
+        let _ = std::os::linux::write(1, b"quorum_darwin: intersect/latest/mono OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"quorum_darwin: FAIL\n");
+        1
+    }
+}

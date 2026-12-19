@@ -1,0 +1,16 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+#[unconfined]
+fn main() -> u8 {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = std::os::linux::read(0, &mut buf);
+        if n <= 0isize {
+            break;
+        }
+        let count = n as usize;
+        let _ = std::os::linux::write(1, &buf[..count]);
+    }
+    0
+}

@@ -1,0 +1,146 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Self-contained in-memory KV store + CRC-32C integrity verifier running natively
+// on Apple Silicon macOS via `arm64-darwin`.
+//
+// Table layout in a single 72-byte stack buffer (fits cleanly in <= 3 call args):
+//   [ 0.. 8]: used flags (8 x u8; 0 = empty, 1 = occupied)
+//   [ 8..40]: keys       (8 x little-endian u32)
+//   [40..72]: values     (8 x little-endian u32)
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+const CAP: usize = 8;
+const KEYS_OFF: usize = 8;
+const VALS_OFF: usize = 40;
+
+fn crc32c_step_bit(c: u32) -> u32 {
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+fn crc32c_byte(crc: u32, byte: u8) -> u32 {
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut acc: u32 = 0xFFFF_FFFF;
+    let mut i: usize = 0;
+    while i < data.len() {
+        acc = crc32c_byte(acc, data[i]);
+        i += 1;
+    }
+    acc ^ 0xFFFF_FFFF
+}
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn kv_put(table: &mut [u8], key: u32, val: u32) -> u32 {
+    // First look for an existing key to overwrite in place.
+    let mut i: usize = 0;
+    while i < CAP {
+        if table[i] != 0 && decode_u32(table, KEYS_OFF + i * 4) == key {
+            encode_u32(table, VALS_OFF + i * 4, val);
+            return 1;
+        }
+        i += 1;
+    }
+    // Otherwise insert into the first free slot.
+    let mut j: usize = 0;
+    while j < CAP {
+        if table[j] == 0 {
+            table[j] = 1;
+            encode_u32(table, KEYS_OFF + j * 4, key);
+            encode_u32(table, VALS_OFF + j * 4, val);
+            return 1;
+        }
+        j += 1;
+    }
+    0
+}
+
+fn kv_contains(table: &[u8], key: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < CAP {
+        if table[i] != 0 && decode_u32(table, KEYS_OFF + i * 4) == key {
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn kv_get(table: &[u8], key: u32) -> u32 {
+    let mut i: usize = 0;
+    while i < CAP {
+        if table[i] != 0 && decode_u32(table, KEYS_OFF + i * 4) == key {
+            return decode_u32(table, VALS_OFF + i * 4);
+        }
+        i += 1;
+    }
+    0
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut table = [0u8; 72];
+
+    let ok1 = kv_put(&mut table, 10, 100);
+    let ok2 = kv_put(&mut table, 20, 200);
+    let ok3 = kv_put(&mut table, 30, 300);
+
+    let hit10 = kv_get(&table, 10);
+    let hit20 = kv_get(&table, 20);
+    let hit30 = kv_get(&table, 30);
+    let miss99 = kv_contains(&table, 99);
+
+    let crc_before = crc32c(&table);
+    let ok_overwrite = kv_put(&mut table, 20, 222);
+    let hit20_new = kv_get(&table, 20);
+    let crc_after = crc32c(&table);
+    let crc_reread = crc32c(&table);
+
+    let known_crc = crc32c(b"123456789");
+
+    if ok1 == 1
+        && ok2 == 1
+        && ok3 == 1
+        && ok_overwrite == 1
+        && hit10 == 100
+        && hit20 == 200
+        && hit30 == 300
+        && miss99 == 0
+        && hit20_new == 222
+        && crc_before != crc_after
+        && crc_after == crc_reread
+        && known_crc == 0xE306_9283u32
+    {
+        let _ = std::os::linux::write(1, b"kv_darwin: put/get/crc32c OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"kv_darwin: FAIL\n");
+        1
+    }
+}

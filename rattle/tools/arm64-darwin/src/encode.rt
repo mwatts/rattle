@@ -4,9 +4,11 @@
 //! 32-bit little-endian AArch64 instruction encoder for Apple Silicon (Darwin AAPCS64).
 //!
 //! Strictly avoids the platform-reserved register `x18`, preserves `x29`/`x30` frame
-//! pointers, keeps `sp` 16-byte aligned, and provides relocation placeholder emitters
+//! pointers, keeps `sp` 16-byte aligned, provides relocation placeholder emitters
 //! for Mach-O `MH_OBJECT` (`ARM64_RELOC_BRANCH26`, `ARM64_RELOC_PAGE21`,
-//! `ARM64_RELOC_PAGEOFF12`).
+//! `ARM64_RELOC_PAGEOFF12`), and performs a sound single-pass peephole optimization
+//! (SP-relative store-to-load forwarding, redundant `mov Rd, Rd`, and zero-immediate
+//! `add`/`sub` elimination).
 
 /// AArch64 general-purpose registers (excluding Darwin-reserved `x18`), plus `SP`/`XZR`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,11 @@ impl Reg {
             Reg::SP | Reg::XZR => 31,
         }
     }
+
+    fn is_cacheable_gpr(self) -> bool {
+        let c = self.code();
+        c < 29 && c != 18
+    }
 }
 
 /// AArch64 condition codes (excluding NV=0b1111).
@@ -182,13 +189,29 @@ struct Fixup {
     target: Label,
 }
 
-/// Little-endian 32-bit AArch64 instruction buffer with local branch fixups and
-/// Mach-O relocation placeholder emitters.
+/// Cached `(sp_byte_offset, gpr_code)` pair for sound basic-block store-to-load forwarding.
+#[derive(Clone, Copy)]
+struct SlotEntry {
+    offset: u32,
+    reg_code: u32,
+}
+
+/// Cached `(gpr_code, value)` pair for sound basic-block immediate folding.
+#[derive(Clone, Copy)]
+struct ConstEntry {
+    reg_code: u32,
+    value: u64,
+}
+
+/// Little-endian 32-bit AArch64 instruction buffer with local branch fixups,
+/// Mach-O relocation placeholder emitters, and basic-block peephole optimization.
 #[derive(Drop)]
 pub struct Assembler {
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    slot_cache: Vec<SlotEntry>,
+    const_cache: Vec<ConstEntry>,
 }
 
 impl Assembler {
@@ -197,6 +220,8 @@ impl Assembler {
             code: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
+            slot_cache: Vec::new(),
+            const_cache: Vec::new(),
         }
     }
 
@@ -211,6 +236,7 @@ impl Assembler {
     }
 
     pub fn define_label(&mut self, label: Label) -> Result<(), String> {
+        self.clear_caches();
         let pos = self.code.len();
         let Some(slot) = self.labels.get_mut(label.id) else {
             return Err("invalid label".to_string());
@@ -234,16 +260,123 @@ impl Assembler {
         self.code[offset + 3] = bytes[3];
     }
 
+    // --- Basic-block peephole slot & constant cache helpers ---
+
+    fn clear_caches(&mut self) {
+        self.slot_cache.clear();
+        self.const_cache.clear();
+    }
+
+    fn invalidate_reg(&mut self, rd: Reg) {
+        if matches!(rd, Reg::SP) {
+            self.clear_caches();
+            return;
+        }
+        let code = rd.code();
+        let mut i = 0;
+        while i < self.slot_cache.len() {
+            if self.slot_cache[i].reg_code == code {
+                self.slot_cache.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.const_cache.len() {
+            if self.const_cache[j].reg_code == code {
+                self.const_cache.swap_remove(j);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    fn lookup_const(&self, reg: Reg) -> Option<u64> {
+        if !reg.is_cacheable_gpr() {
+            return None;
+        }
+        let code = reg.code();
+        let mut i = 0;
+        while i < self.const_cache.len() {
+            if self.const_cache[i].reg_code == code {
+                return Some(self.const_cache[i].value);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn record_const(&mut self, reg: Reg, value: u64) {
+        if !reg.is_cacheable_gpr() {
+            return;
+        }
+        let code = reg.code();
+        let mut i = 0;
+        while i < self.const_cache.len() {
+            if self.const_cache[i].reg_code == code {
+                self.const_cache[i].value = value;
+                return;
+            }
+            i += 1;
+        }
+        if self.const_cache.len() >= 16 {
+            self.const_cache.swap_remove(0);
+        }
+        self.const_cache.push(ConstEntry {
+            reg_code: code,
+            value,
+        });
+    }
+
+    fn remove_slot(&mut self, offset: u32) {
+        let mut i = 0;
+        while i < self.slot_cache.len() {
+            if self.slot_cache[i].offset == offset {
+                self.slot_cache.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn lookup_slot(&self, offset: u32) -> Option<u32> {
+        let mut i = 0;
+        while i < self.slot_cache.len() {
+            if self.slot_cache[i].offset == offset {
+                return Some(self.slot_cache[i].reg_code);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn record_slot(&mut self, offset: u32, reg: Reg) {
+        if !reg.is_cacheable_gpr() {
+            return;
+        }
+        self.remove_slot(offset);
+        if self.slot_cache.len() >= 16 {
+            self.slot_cache.swap_remove(0);
+        }
+        self.slot_cache.push(SlotEntry {
+            offset,
+            reg_code: reg.code(),
+        });
+    }
+
     // --- Move wide (immediate) ---
 
     pub fn movz(&mut self, rd: Reg, imm16: u16, shift: u32) -> Result<(), String> {
+        self.invalidate_reg(rd);
         let hw = shift_hw64(shift)?;
         let insn = 0xd280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd.code();
         self.emit_u32(insn);
+        self.record_const(rd, (imm16 as u64) << shift);
         Ok(())
     }
 
     pub fn movk(&mut self, rd: Reg, imm16: u16, shift: u32) -> Result<(), String> {
+        self.invalidate_reg(rd);
         let hw = shift_hw64(shift)?;
         let insn = 0xf280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd.code();
         self.emit_u32(insn);
@@ -277,6 +410,10 @@ impl Assembler {
         if imm12 > 0xfff {
             return Err(format!("ADD immediate {imm12} out of 12-bit range"));
         }
+        if imm12 == 0 && rd.code() == rn.code() && matches!(rd, Reg::SP) == matches!(rn, Reg::SP) {
+            return Ok(());
+        }
+        self.invalidate_reg(rd);
         let sh = if shift12 { 1 } else { 0 };
         let insn = 0x9100_0000 | (sh << 22) | ((imm12 as u32) << 10) | (rn.code() << 5) | rd.code();
         self.emit_u32(insn);
@@ -287,6 +424,10 @@ impl Assembler {
         if imm12 > 0xfff {
             return Err(format!("SUB immediate {imm12} out of 12-bit range"));
         }
+        if imm12 == 0 && rd.code() == rn.code() && matches!(rd, Reg::SP) == matches!(rn, Reg::SP) {
+            return Ok(());
+        }
+        self.invalidate_reg(rd);
         let sh = if shift12 { 1 } else { 0 };
         let insn = 0xd100_0000 | (sh << 22) | ((imm12 as u32) << 10) | (rn.code() << 5) | rd.code();
         self.emit_u32(insn);
@@ -308,89 +449,215 @@ impl Assembler {
         if matches!(rd, Reg::SP) || matches!(rn, Reg::SP) {
             return self.add_imm(rd, rn, 0, false);
         }
+        if rd.code() == rn.code() {
+            return Ok(());
+        }
         self.orr_reg(rd, Reg::XZR, rn)
     }
 
     // --- Data processing (register) ---
 
     pub fn add_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if !matches!(rd, Reg::SP) && !matches!(rn, Reg::SP) {
+            if let Some(imm) = self.lookup_const(rm) {
+                if imm <= 0xfff {
+                    let _ = self.add_imm(rd, rn, imm as u16, false);
+                    return;
+                }
+            }
+        }
+        self.invalidate_reg(rd);
         self.emit_u32(0x8b00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn sub_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if !matches!(rd, Reg::SP) && !matches!(rn, Reg::SP) {
+            if let Some(imm) = self.lookup_const(rm) {
+                if imm <= 0xfff {
+                    let _ = self.sub_imm(rd, rn, imm as u16, false);
+                    return;
+                }
+            }
+        }
+        self.invalidate_reg(rd);
         self.emit_u32(0xcb00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn cmp_reg(&mut self, rn: Reg, rm: Reg) {
+        if let Some(imm) = self.lookup_const(rm) {
+            if imm <= 0xfff {
+                let _ = self.cmp_imm(rn, imm as u16, false);
+                return;
+            }
+        }
         self.emit_u32(0xeb00_001f | (rm.code() << 16) | (rn.code() << 5));
     }
 
     pub fn mul(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
         self.emit_u32(0x9b00_7c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
+    pub fn msub(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        self.invalidate_reg(rd);
+        self.emit_u32(
+            0x9b00_8000 | (rm.code() << 16) | (ra.code() << 10) | (rn.code() << 5) | rd.code(),
+        );
+    }
+
     pub fn udiv(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
         self.emit_u32(0x9ac0_0800 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn sdiv(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
         self.emit_u32(0x9ac0_0c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn and_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if let Some(imm) = self.lookup_const(rm) {
+            if let Some(imms) = low_mask_imms(imm) {
+                self.invalidate_reg(rd);
+                // AND Xd, Xn, #(2^(imms+1) - 1) (N=1, immr=0)
+                self.emit_u32(0x9240_0000 | (imms << 10) | (rn.code() << 5) | rd.code());
+                return;
+            }
+        }
+        self.invalidate_reg(rd);
         self.emit_u32(0x8a00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn orr_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) -> Result<(), String> {
+        self.invalidate_reg(rd);
         self.emit_u32(0xaa00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
         Ok(())
     }
 
     pub fn eor_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
         self.emit_u32(0xca00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn lsl_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if let Some(sh) = self.lookup_const(rm) {
+            if sh >= 1 && sh <= 63 {
+                let s = sh as u32;
+                let immr = (64 - s) & 0x3f;
+                let imms = (63 - s) & 0x3f;
+                self.invalidate_reg(rd);
+                // LSL Xd, Xn, #s == UBFM Xd, Xn, #(64-s), #(63-s)
+                self.emit_u32(
+                    0xd340_0000 | (immr << 16) | (imms << 10) | (rn.code() << 5) | rd.code(),
+                );
+                return;
+            }
+        }
+        self.invalidate_reg(rd);
         self.emit_u32(0x9ac0_2000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn lsr_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        if let Some(sh) = self.lookup_const(rm) {
+            if sh >= 1 && sh <= 63 {
+                let s = sh as u32;
+                self.invalidate_reg(rd);
+                // LSR Xd, Xn, #s == UBFM Xd, Xn, #s, #63
+                self.emit_u32(0xd340_fc00 | (s << 16) | (rn.code() << 5) | rd.code());
+                return;
+            }
+        }
+        self.invalidate_reg(rd);
         self.emit_u32(0x9ac0_2400 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     pub fn asr_reg(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.invalidate_reg(rd);
         self.emit_u32(0x9ac0_2800 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
     // --- Load / Store (unsigned immediate offset) ---
 
     pub fn ldr64(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        if matches!(rn, Reg::SP) && rt.is_cacheable_gpr() {
+            if let Some(cached_code) = self.lookup_slot(offset) {
+                if cached_code == rt.code() {
+                    // Redundant load eliminated: register already holds this exact stack slot.
+                    return Ok(());
+                }
+                // Store-to-load forwarding: copy from cached GPR instead of hitting L1.
+                self.invalidate_reg(rt);
+                self.emit_u32(0xaa00_0000 | (cached_code << 16) | (31u32 << 5) | rt.code());
+                return Ok(());
+            }
+        }
+        self.invalidate_reg(rt);
         let imm12 = scaled_uoff(offset, 8)?;
         self.emit_u32(0xf940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
+        if matches!(rn, Reg::SP) {
+            self.record_slot(offset, rt);
+        }
         Ok(())
     }
 
     pub fn str64(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
         let imm12 = scaled_uoff(offset, 8)?;
         self.emit_u32(0xf900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
+        if matches!(rn, Reg::SP) {
+            self.record_slot(offset, rt);
+        } else {
+            // Non-SP store may alias a cached stack slot.
+            self.slot_cache.clear();
+        }
         Ok(())
     }
 
     pub fn ldr32(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
         let imm12 = scaled_uoff(offset, 4)?;
         self.emit_u32(0xb940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
         Ok(())
     }
 
     pub fn str32(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
         let imm12 = scaled_uoff(offset, 4)?;
         self.emit_u32(0xb900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
+        Ok(())
+    }
+
+    pub fn ldrh16(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        let imm12 = scaled_uoff(offset, 2)?;
+        self.emit_u32(0x7940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
+        Ok(())
+    }
+
+    pub fn strh16(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        let imm12 = scaled_uoff(offset, 2)?;
+        self.emit_u32(0x7900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
+        Ok(())
+    }
+
+    pub fn ldrb8(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.invalidate_reg(rt);
+        let imm12 = scaled_uoff(offset, 1)?;
+        self.emit_u32(0x3940_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
+        Ok(())
+    }
+
+    pub fn strb8(&mut self, rt: Reg, rn: Reg, offset: u32) -> Result<(), String> {
+        self.slot_cache.clear();
+        let imm12 = scaled_uoff(offset, 1)?;
+        self.emit_u32(0x3900_0000 | (imm12 << 10) | (rn.code() << 5) | rt.code());
         Ok(())
     }
 
     // --- Load / Store Pair (64-bit) ---
 
     pub fn stp_pre(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
         let imm7 = signed_pair_imm7(offset)?;
         self.emit_u32(
             0xa980_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code(),
@@ -399,6 +666,7 @@ impl Assembler {
     }
 
     pub fn ldp_post(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
         let imm7 = signed_pair_imm7(offset)?;
         self.emit_u32(
             0xa8c0_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code(),
@@ -406,9 +674,28 @@ impl Assembler {
         Ok(())
     }
 
+    pub fn stp_off(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
+        let imm7 = signed_pair_imm7(offset)?;
+        self.emit_u32(
+            0xa900_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code(),
+        );
+        Ok(())
+    }
+
+    pub fn ldp_off(&mut self, rt1: Reg, rt2: Reg, rn: Reg, offset: i32) -> Result<(), String> {
+        self.clear_caches();
+        let imm7 = signed_pair_imm7(offset)?;
+        self.emit_u32(
+            0xa940_0000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code(),
+        );
+        Ok(())
+    }
+
     // --- Local Branches & Calls ---
 
     pub fn b(&mut self, target: Label) {
+        self.clear_caches();
         let offset = self.code.len();
         self.emit_u32(0x1400_0000);
         self.fixups.push(Fixup {
@@ -419,6 +706,7 @@ impl Assembler {
     }
 
     pub fn bl(&mut self, target: Label) {
+        self.clear_caches();
         let offset = self.code.len();
         self.emit_u32(0x9400_0000);
         self.fixups.push(Fixup {
@@ -429,6 +717,7 @@ impl Assembler {
     }
 
     pub fn b_cond(&mut self, cond: Cond, target: Label) {
+        self.clear_caches();
         let offset = self.code.len();
         self.emit_u32(0x5400_0000 | cond.code());
         self.fixups.push(Fixup {
@@ -439,6 +728,7 @@ impl Assembler {
     }
 
     pub fn ret(&mut self, rn: Reg) {
+        self.clear_caches();
         self.emit_u32(0xd65f_0000 | (rn.code() << 5));
     }
 
@@ -446,6 +736,7 @@ impl Assembler {
 
     /// Emits `BL #0` placeholder and returns its `__text` byte offset for `ARM64_RELOC_BRANCH26`.
     pub fn bl_reloc(&mut self) -> usize {
+        self.clear_caches();
         let offset = self.code.len();
         self.emit_u32(0x9400_0000);
         offset
@@ -453,6 +744,7 @@ impl Assembler {
 
     /// Emits `ADRP Rd, #0` placeholder and returns its `__text` byte offset for `ARM64_RELOC_PAGE21`.
     pub fn adrp_reloc(&mut self, rd: Reg) -> usize {
+        self.invalidate_reg(rd);
         let offset = self.code.len();
         self.emit_u32(0x9000_0000 | rd.code());
         offset
@@ -460,6 +752,7 @@ impl Assembler {
 
     /// Emits `ADD Rd, Rn, #0` placeholder and returns its `__text` byte offset for `ARM64_RELOC_PAGEOFF12`.
     pub fn add_pageoff12_reloc(&mut self, rd: Reg, rn: Reg) -> usize {
+        self.invalidate_reg(rd);
         let offset = self.code.len();
         self.emit_u32(0x9100_0000 | (rn.code() << 5) | rd.code());
         offset
@@ -506,6 +799,16 @@ impl Assembler {
             i += 1;
         }
         Ok(self.code)
+    }
+}
+
+fn low_mask_imms(val: u64) -> Option<u32> {
+    match val {
+        0x1 => Some(0),
+        0xff => Some(7),
+        0xffff => Some(15),
+        0xffff_ffff => Some(31),
+        _ => None,
     }
 }
 

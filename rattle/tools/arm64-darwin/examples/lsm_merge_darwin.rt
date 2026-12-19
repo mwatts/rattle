@@ -1,0 +1,129 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// 2-way sorted-run LSM merge compactor with newer-wins duplicate resolution,
+// compiled natively to Apple Silicon macOS via `arm64-darwin`.
+//
+// Run buffer layout (little-endian):
+//   [0..4]: entry count (u32)
+//   [4.. ]: entries as (key: u32, val: u32) pairs (8 bytes each)
+
+const HDR_LEN: usize = 4;
+const ENTRY_LEN: usize = 8;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn run_get_key(run: &[u8], idx: usize) -> u32 {
+    decode_u32(run, HDR_LEN + idx * ENTRY_LEN)
+}
+
+fn run_get_val(run: &[u8], idx: usize) -> u32 {
+    decode_u32(run, HDR_LEN + idx * ENTRY_LEN + 4)
+}
+
+fn run_push(run: &mut [u8], key: u32, val: u32) {
+    let n = decode_u32(run, 0) as usize;
+    let off = HDR_LEN + n * ENTRY_LEN;
+    encode_u32(run, off, key);
+    encode_u32(run, off + 4, val);
+    encode_u32(run, 0, (n + 1) as u32);
+}
+
+fn merge_runs(older: &[u8], newer: &[u8], out: &mut [u8]) -> u32 {
+    let n_old = decode_u32(older, 0) as usize;
+    let n_new = decode_u32(newer, 0) as usize;
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+
+    encode_u32(out, 0, 0);
+
+    while i < n_old && j < n_new {
+        let ko = run_get_key(older, i);
+        let kn = run_get_key(newer, j);
+        if ko < kn {
+            run_push(out, ko, run_get_val(older, i));
+            i += 1;
+        } else if kn < ko {
+            run_push(out, kn, run_get_val(newer, j));
+            j += 1;
+        } else {
+            // Duplicate key: newer run wins.
+            run_push(out, kn, run_get_val(newer, j));
+            i += 1;
+            j += 1;
+        }
+    }
+    while i < n_old {
+        run_push(out, run_get_key(older, i), run_get_val(older, i));
+        i += 1;
+    }
+    while j < n_new {
+        run_push(out, run_get_key(newer, j), run_get_val(newer, j));
+        j += 1;
+    }
+    decode_u32(out, 0)
+}
+
+fn is_strictly_sorted(run: &[u8]) -> u32 {
+    let n = decode_u32(run, 0) as usize;
+    if n <= 1 {
+        return 1;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        if run_get_key(run, i - 1) >= run_get_key(run, i) {
+            return 0;
+        }
+        i += 1;
+    }
+    1
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut older = [0u8; 68];
+    let mut newer = [0u8; 68];
+    let mut merged = [0u8; 68];
+
+    // older: [(10, 100), (20, 200), (40, 400), (60, 600)]
+    run_push(&mut older, 10, 100);
+    run_push(&mut older, 20, 200);
+    run_push(&mut older, 40, 400);
+    run_push(&mut older, 60, 600);
+
+    // newer: [(20, 222), (30, 333), (60, 666)]
+    run_push(&mut newer, 20, 222);
+    run_push(&mut newer, 30, 333);
+    run_push(&mut newer, 60, 666);
+
+    let count = merge_runs(&older, &newer, &mut merged);
+
+    // Expected: [(10, 100), (20, 222), (30, 333), (40, 400), (60, 666)]
+    if count == 5
+        && is_strictly_sorted(&merged) == 1
+        && run_get_key(&merged, 0) == 10 && run_get_val(&merged, 0) == 100
+        && run_get_key(&merged, 1) == 20 && run_get_val(&merged, 1) == 222
+        && run_get_key(&merged, 2) == 30 && run_get_val(&merged, 2) == 333
+        && run_get_key(&merged, 3) == 40 && run_get_val(&merged, 3) == 400
+        && run_get_key(&merged, 4) == 60 && run_get_val(&merged, 4) == 666
+    {
+        let _ = std::os::linux::write(1, b"lsm_merge_darwin: 2-way merge OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"lsm_merge_darwin: FAIL\n");
+        1
+    }
+}

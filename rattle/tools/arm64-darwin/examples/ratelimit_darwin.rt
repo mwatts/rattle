@@ -1,0 +1,87 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Token-bucket rate limiter verifier:
+//   - tb_init(cap) initializes bucket full (tokens = cap)
+//   - tb_refill(tokens, cap, add) monotonically refills, clamped to cap
+//   - tb_take(tokens, cost) deducts exact cost or rejects without mutation
+//   - verifies tokens <= cap after every transition.
+
+fn tb_init(cap: u32) -> u32 {
+    cap
+}
+
+fn tb_refill(tokens: u32, cap: u32, add: u32) -> u32 {
+    let sum = tokens + add;
+    if sum > cap {
+        cap
+    } else {
+        sum
+    }
+}
+
+fn tb_take_ok(tokens: u32, cost: u32) -> u32 {
+    if tokens >= cost {
+        1
+    } else {
+        0
+    }
+}
+
+fn tb_take_next(tokens: u32, cost: u32) -> u32 {
+    if tokens >= cost {
+        tokens - cost
+    } else {
+        tokens
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let cap: u32 = 100;
+    let mut tokens = tb_init(cap);
+    let mut ok = tokens == 100 && tokens <= cap;
+
+    // Exact deduction on valid take.
+    ok = ok && tb_take_ok(tokens, 35) == 1;
+    tokens = tb_take_next(tokens, 35);
+    ok = ok && tokens == 65 && tokens <= cap;
+
+    // Rejection without mutation when tokens < cost.
+    ok = ok && tb_take_ok(tokens, 80) == 0;
+    let after_reject = tb_take_next(tokens, 80);
+    ok = ok && after_reject == tokens && after_reject <= cap;
+    tokens = after_reject;
+
+    // Exact drain to zero.
+    ok = ok && tb_take_ok(tokens, 65) == 1;
+    tokens = tb_take_next(tokens, 65);
+    ok = ok && tokens == 0 && tokens <= cap;
+
+    // Reject taking from empty bucket.
+    ok = ok && tb_take_ok(tokens, 1) == 0;
+    tokens = tb_take_next(tokens, 1);
+    ok = ok && tokens == 0 && tokens <= cap;
+
+    // Monotone refill within cap.
+    let r1 = tb_refill(tokens, cap, 40);
+    ok = ok && r1 >= tokens && r1 == 40 && r1 <= cap;
+    tokens = r1;
+
+    // Clamped refill above cap.
+    let r2 = tb_refill(tokens, cap, 90);
+    ok = ok && r2 >= tokens && r2 == cap && r2 <= cap;
+    tokens = r2;
+
+    // Zero refill is idempotent.
+    let r3 = tb_refill(tokens, cap, 0);
+    ok = ok && r3 == tokens && r3 <= cap;
+
+    if ok {
+        let _ = std::os::linux::write(1, b"ratelimit_darwin: refill/take/cap OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"ratelimit_darwin: FAIL\n");
+        1
+    }
+}

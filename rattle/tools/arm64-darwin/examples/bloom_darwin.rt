@@ -1,0 +1,117 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// 256-bit (32-byte) Bloom filter using CRC-32C Kirsch-Mitzenmacher double hashing
+// (k = 3) compiled natively to Apple Silicon macOS via `arm64-darwin`.
+
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+const BLOOM_BYTES: usize = 32;
+
+fn crc32c_step_bit(c: u32) -> u32 {
+    if (c & 1) != 0 {
+        (c >> 1) ^ CRC32C_POLY
+    } else {
+        c >> 1
+    }
+}
+
+fn crc32c_byte(crc: u32, byte: u8) -> u32 {
+    let mut c = crc ^ (byte as u32);
+    let mut bit: u32 = 0;
+    while bit < 8 {
+        c = crc32c_step_bit(c);
+        bit += 1;
+    }
+    c
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut acc: u32 = 0xFFFF_FFFF;
+    let mut i: usize = 0;
+    while i < data.len() {
+        acc = crc32c_byte(acc, data[i]);
+        i += 1;
+    }
+    acc ^ 0xFFFF_FFFF
+}
+
+fn set_bit(bits: &mut [u8], pos: u32) {
+    let idx = ((pos & 0xFF) >> 3) as usize;
+    let mask = (1u32 << (pos & 7)) as u8;
+    bits[idx] = bits[idx] | mask;
+}
+
+fn get_bit(bits: &[u8], pos: u32) -> u32 {
+    let idx = ((pos & 0xFF) >> 3) as usize;
+    let mask = (1u32 << (pos & 7)) as u8;
+    if (bits[idx] & mask) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn bloom_insert(bits: &mut [u8], key: &[u8]) {
+    let h1 = crc32c(key);
+    let h2 = ((h1 >> 16) | (h1 << 16)) | 1;
+    set_bit(bits, h1 & 0xFF);
+    set_bit(bits, (h1 + h2) & 0xFF);
+    set_bit(bits, (h1 + h2 + h2) & 0xFF);
+}
+
+fn bloom_may_contain(bits: &[u8], key: &[u8]) -> u32 {
+    let h1 = crc32c(key);
+    let h2 = ((h1 >> 16) | (h1 << 16)) | 1;
+    if get_bit(bits, h1 & 0xFF) != 0
+        && get_bit(bits, (h1 + h2) & 0xFF) != 0
+        && get_bit(bits, (h1 + h2 + h2) & 0xFF) != 0
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn bloom_union(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    let mut i: usize = 0;
+    while i < BLOOM_BYTES {
+        dst[i] = a[i] | b[i];
+        i += 1;
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut fa = [0u8; 32];
+    let mut fb = [0u8; 32];
+    let mut fu = [0u8; 32];
+
+    bloom_insert(&mut fa, b"alpha");
+    bloom_insert(&mut fa, b"beta");
+    bloom_insert(&mut fa, b"gamma");
+
+    bloom_insert(&mut fb, b"delta");
+    bloom_insert(&mut fb, b"epsilon");
+
+    bloom_union(&mut fu, &fa, &fb);
+
+    // Zero false negatives across both individual filters and merged union.
+    let ok = bloom_may_contain(&fa, b"alpha")
+        & bloom_may_contain(&fa, b"beta")
+        & bloom_may_contain(&fa, b"gamma")
+        & bloom_may_contain(&fb, b"delta")
+        & bloom_may_contain(&fb, b"epsilon")
+        & bloom_may_contain(&fu, b"alpha")
+        & bloom_may_contain(&fu, b"beta")
+        & bloom_may_contain(&fu, b"gamma")
+        & bloom_may_contain(&fu, b"delta")
+        & bloom_may_contain(&fu, b"epsilon");
+
+    if ok == 1 {
+        let _ = std::os::linux::write(1, b"bloom_darwin: insert/query/union OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"bloom_darwin: FAIL\n");
+        1
+    }
+}

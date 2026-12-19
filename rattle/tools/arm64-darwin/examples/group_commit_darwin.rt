@@ -1,0 +1,127 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Group-commit WAL batcher verifying strict LSN monotonicity across enqueue and
+// flush, empty-flush idempotence, committed_lsn < next_lsn, and zero lost
+// commits across multiple batches natively on Apple Silicon macOS via
+// `arm64-darwin`.
+//
+// Group-commit state layout (little-endian, 48 bytes):
+//   [ 0.. 4]: committed_lsn (u32, 0 = none committed yet)
+//   [ 4.. 8]: next_lsn      (u32, starts at 1)
+//   [ 8..12]: pending_len   (u32, max 8)
+//   [12..16]: total_flushed (u32)
+//   [16..48]: pending LSNs  (8 x u32)
+
+const OFF_COMMIT: usize = 0;
+const OFF_NEXT: usize = 4;
+const OFF_PLEN: usize = 8;
+const OFF_FLUSHED: usize = 12;
+const OFF_PEND: usize = 16;
+const MAX_PEND: usize = 8;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn gc_init(st: &mut [u8]) {
+    encode_u32(st, OFF_COMMIT, 0);
+    encode_u32(st, OFF_NEXT, 1);
+    encode_u32(st, OFF_PLEN, 0);
+    encode_u32(st, OFF_FLUSHED, 0);
+}
+
+fn gc_enqueue(st: &mut [u8]) -> u32 {
+    let plen = decode_u32(st, OFF_PLEN) as usize;
+    if plen >= MAX_PEND {
+        return 0;
+    }
+    let lsn = decode_u32(st, OFF_NEXT);
+    encode_u32(st, OFF_PEND + plen * 4, lsn);
+    encode_u32(st, OFF_PLEN, (plen + 1) as u32);
+    encode_u32(st, OFF_NEXT, lsn + 1);
+    lsn
+}
+
+fn gc_flush(st: &mut [u8]) -> u32 {
+    let plen = decode_u32(st, OFF_PLEN);
+    if plen == 0 {
+        return decode_u32(st, OFF_COMMIT);
+    }
+    let last_lsn = decode_u32(st, OFF_PEND + ((plen - 1) as usize) * 4);
+    let flushed = decode_u32(st, OFF_FLUSHED);
+    encode_u32(st, OFF_COMMIT, last_lsn);
+    encode_u32(st, OFF_PLEN, 0);
+    encode_u32(st, OFF_FLUSHED, flushed + plen);
+    last_lsn
+}
+
+fn inv_ok(st: &[u8]) -> u32 {
+    if decode_u32(st, OFF_COMMIT) < decode_u32(st, OFF_NEXT) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 48];
+    gc_init(&mut st);
+
+    let mut ok = inv_ok(&st);
+
+    // Empty flush is idempotent.
+    let f0 = gc_flush(&mut st);
+    ok &= inv_ok(&st);
+    let empty_ok = f0 == 0 && decode_u32(&st, OFF_COMMIT) == 0 && decode_u32(&st, OFF_NEXT) == 1;
+
+    // Batch 1: enqueue 3 entries (LSNs 1, 2, 3), flush -> committed = 3.
+    let l1 = gc_enqueue(&mut st);
+    let l2 = gc_enqueue(&mut st);
+    let l3 = gc_enqueue(&mut st);
+    ok &= inv_ok(&st);
+    let f1 = gc_flush(&mut st);
+    ok &= inv_ok(&st);
+    let f1_idem = gc_flush(&mut st);
+    let b1_ok = l1 == 1
+        && l2 == 2
+        && l3 == 3
+        && f1 == 3
+        && f1_idem == 3
+        && decode_u32(&st, OFF_PLEN) == 0
+        && decode_u32(&st, OFF_FLUSHED) == 3;
+
+    // Batch 2: enqueue 2 entries (LSNs 4, 5), flush -> committed = 5, total = 5.
+    let l4 = gc_enqueue(&mut st);
+    let l5 = gc_enqueue(&mut st);
+    ok &= inv_ok(&st);
+    let f2 = gc_flush(&mut st);
+    ok &= inv_ok(&st);
+    let b2_ok = l4 == 4
+        && l5 == 5
+        && f2 == 5
+        && f2 > f1
+        && decode_u32(&st, OFF_PLEN) == 0
+        && decode_u32(&st, OFF_FLUSHED) == 5
+        && decode_u32(&st, OFF_NEXT) == 6;
+
+    if ok == 1 && empty_ok && b1_ok && b2_ok {
+        let _ = std::os::linux::write(1, b"group_commit_darwin: lsn/batch/flush OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"group_commit_darwin: FAIL\n");
+        1
+    }
+}

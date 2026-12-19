@@ -1,0 +1,112 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Fixed-capacity FIFO SPSC ring buffer verifying wrap-around push/pop order,
+// full-buffer rejection, and empty-pop rejection natively on Apple Silicon
+// macOS via `arm64-darwin`.
+//
+// Ring buffer layout (little-endian, 24 bytes for CAP = 4 u32 slots):
+//   [0..4]: head (u32, 0..CAP)
+//   [4..8]: count (u32, 0..=CAP)
+//   [8..24]: 4 x u32 circular buffer slots
+
+const CAP: usize = 4;
+const OFF_HEAD: usize = 0;
+const OFF_COUNT: usize = 4;
+const OFF_DATA: usize = 8;
+const EMPTY_POP: u32 = 0xFFFF_FFFF;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn rb_len(rb: &[u8]) -> u32 {
+    decode_u32(rb, OFF_COUNT)
+}
+
+fn rb_push(rb: &mut [u8], val: u32) -> u32 {
+    let head = decode_u32(rb, OFF_HEAD) as usize;
+    let count = decode_u32(rb, OFF_COUNT) as usize;
+    if count >= CAP {
+        return 0;
+    }
+    let tail = (head + count) % CAP;
+    encode_u32(rb, OFF_DATA + tail * 4, val);
+    encode_u32(rb, OFF_COUNT, (count + 1) as u32);
+    1
+}
+
+fn rb_pop(rb: &mut [u8]) -> u32 {
+    let head = decode_u32(rb, OFF_HEAD) as usize;
+    let count = decode_u32(rb, OFF_COUNT) as usize;
+    if count == 0 {
+        return EMPTY_POP;
+    }
+    let val = decode_u32(rb, OFF_DATA + head * 4);
+    let next_head = (head + 1) % CAP;
+    encode_u32(rb, OFF_HEAD, next_head as u32);
+    encode_u32(rb, OFF_COUNT, (count - 1) as u32);
+    val
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut rb = [0u8; 24];
+
+    // Empty pop rejected.
+    let e0 = rb_pop(&mut rb);
+    let empty_ok = e0 == EMPTY_POP && rb_len(&rb) == 0;
+
+    // Fill to capacity (4); 5th push rejected without mutating queue.
+    let p1 = rb_push(&mut rb, 10);
+    let p2 = rb_push(&mut rb, 20);
+    let p3 = rb_push(&mut rb, 30);
+    let p4 = rb_push(&mut rb, 40);
+    let p_full = rb_push(&mut rb, 50);
+    let full_ok = p1 == 1 && p2 == 1 && p3 == 1 && p4 == 1 && p_full == 0 && rb_len(&rb) == 4;
+
+    // Pop 2 (10, 20) -> head wraps to 2; push 2 more (50, 60) -> wraps tail to 0, 1.
+    let x1 = rb_pop(&mut rb);
+    let x2 = rb_pop(&mut rb);
+    let p5 = rb_push(&mut rb, 50);
+    let p6 = rb_push(&mut rb, 60);
+    let p_full2 = rb_push(&mut rb, 70);
+
+    // Pop remaining 4 in strict FIFO order: 30, 40, 50, 60, then empty again.
+    let x3 = rb_pop(&mut rb);
+    let x4 = rb_pop(&mut rb);
+    let x5 = rb_pop(&mut rb);
+    let x6 = rb_pop(&mut rb);
+    let e1 = rb_pop(&mut rb);
+
+    let wrap_ok = x1 == 10
+        && x2 == 20
+        && p5 == 1
+        && p6 == 1
+        && p_full2 == 0
+        && x3 == 30
+        && x4 == 40
+        && x5 == 50
+        && x6 == 60
+        && e1 == EMPTY_POP
+        && rb_len(&rb) == 0;
+
+    if empty_ok && full_ok && wrap_ok {
+        let _ = std::os::linux::write(1, b"ringbuf_darwin: fifo/wrap/full/empty OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"ringbuf_darwin: FAIL\n");
+        1
+    }
+}

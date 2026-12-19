@@ -1,0 +1,131 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Raft election safety, term/commit monotonicity, and log prefix preservation
+// verifier compiled natively to Apple Silicon macOS via `arm64-darwin`.
+//
+// Node state layout (little-endian, 48 bytes):
+//   [ 0.. 4]: current_term (u32)
+//   [ 4.. 8]: voted_for (u32, 0 = none)
+//   [ 8..12]: commit_index (u32)
+//   [12..16]: log_len (u32, max 8)
+//   [16..48]: log entry terms (8 x u32)
+
+const OFF_TERM: usize = 0;
+const OFF_VOTE: usize = 4;
+const OFF_COMMIT: usize = 8;
+const OFF_LEN: usize = 12;
+const OFF_LOG: usize = 16;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn request_vote(state: &mut [u8], cand_term: u32, cand_id: u32, up_to_date: u32) -> u32 {
+    let cur_term = decode_u32(state, OFF_TERM);
+    if cand_term < cur_term {
+        return 0;
+    }
+    let mut voted = decode_u32(state, OFF_VOTE);
+    if cand_term > cur_term {
+        encode_u32(state, OFF_TERM, cand_term);
+        voted = 0;
+        encode_u32(state, OFF_VOTE, 0);
+    }
+    if up_to_date != 0 && (voted == 0 || voted == cand_id) {
+        encode_u32(state, OFF_VOTE, cand_id);
+        1
+    } else {
+        0
+    }
+}
+
+fn append_entry(state: &mut [u8], prev_idx: u32, prev_term: u32, new_term: u32) -> u32 {
+    let log_len = decode_u32(state, OFF_LEN);
+    if prev_idx > log_len {
+        return 0;
+    }
+    if prev_idx > 0 {
+        let actual_term = decode_u32(state, OFF_LOG + ((prev_idx - 1) as usize) * 4);
+        if actual_term != prev_term {
+            return 0;
+        }
+    }
+    if prev_idx < 8 {
+        encode_u32(state, OFF_LOG + (prev_idx as usize) * 4, new_term);
+        encode_u32(state, OFF_LEN, prev_idx + 1);
+        1
+    } else {
+        0
+    }
+}
+
+fn advance_commit(state: &mut [u8], leader_commit: u32) -> u32 {
+    let cur = decode_u32(state, OFF_COMMIT);
+    let log_len = decode_u32(state, OFF_LEN);
+    let clamped = if leader_commit < log_len {
+        leader_commit
+    } else {
+        log_len
+    };
+    if clamped > cur {
+        encode_u32(state, OFF_COMMIT, clamped);
+        clamped
+    } else {
+        cur
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 48];
+
+    // Election safety & term monotonicity.
+    let v1 = request_vote(&mut st, 1, 1, 1); // grant cand 1 in term 1
+    let v2 = request_vote(&mut st, 1, 2, 1); // deny cand 2 in term 1 (already voted 1)
+    let v_stale = request_vote(&mut st, 0, 2, 1); // deny stale term 0
+    let t_after_stale = decode_u32(&st, OFF_TERM);
+    let v3 = request_vote(&mut st, 2, 2, 1); // grant cand 2 in term 2
+    let t_final = decode_u32(&st, OFF_TERM);
+
+    let election_ok = v1 == 1 && v2 == 0 && v_stale == 0 && t_after_stale == 1 && v3 == 1 && t_final == 2;
+
+    // Log matching & prefix preservation.
+    let a1 = append_entry(&mut st, 0, 0, 1); // log = [1]
+    let a2 = append_entry(&mut st, 1, 1, 1); // log = [1, 1]
+    let a_bad = append_entry(&mut st, 1, 9, 2); // reject prev_term mismatch
+    let a3 = append_entry(&mut st, 2, 1, 2); // log = [1, 1, 2]
+    let log_ok = a1 == 1
+        && a2 == 1
+        && a_bad == 0
+        && a3 == 1
+        && decode_u32(&st, OFF_LEN) == 3
+        && decode_u32(&st, OFF_LOG) == 1
+        && decode_u32(&st, OFF_LOG + 4) == 1
+        && decode_u32(&st, OFF_LOG + 8) == 2;
+
+    // Commit monotonicity & log-length clamping.
+    let c1 = advance_commit(&mut st, 2);
+    let c2 = advance_commit(&mut st, 1); // must not regress
+    let c3 = advance_commit(&mut st, 99); // clamped to log_len = 3
+    let commit_ok = c1 == 2 && c2 == 2 && c3 == 3;
+
+    if election_ok && log_ok && commit_ok {
+        let _ = std::os::linux::write(1, b"raft_darwin: election/log/commit safety OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"raft_darwin: FAIL\n");
+        1
+    }
+}

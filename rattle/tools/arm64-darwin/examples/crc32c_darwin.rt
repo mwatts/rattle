@@ -1,0 +1,38 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+fn crc32c_update(mut crc: u32, byte: u8) -> u32 {
+    crc ^= byte as u32;
+    let mut bit = 0u32;
+    while bit < 8u32 {
+        if (crc & 1u32) != 0u32 {
+            crc = (crc >> 1u32) ^ 0x82f6_3b78u32;
+        } else {
+            crc = crc >> 1u32;
+        }
+        bit += 1u32;
+    }
+    crc
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    let mut i = 0usize;
+    while i < data.len() {
+        crc = crc32c_update(crc, data[i]);
+        i += 1usize;
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let sum = crc32c(b"123456789");
+    if sum == 0xe306_9283u32 {
+        let _ = std::os::linux::write(1, b"crc32c: 0xe3069283 OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"crc32c: MISMATCH\n");
+        1
+    }
+}

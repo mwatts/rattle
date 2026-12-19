@@ -1,0 +1,130 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Shared/exclusive reader-writer lock manager verifier (multiple shared readers
+// compatible, exclusive writer blocked by readers/writer, writer blocks readers,
+// release restores availability, mutual exclusion checked after every op)
+// compiled natively to Apple Silicon macOS via `arm64-darwin`.
+//
+// Lock state layout (little-endian, 8 bytes):
+//   [0..4]: readers   (u32)
+//   [4..8]: writer_id (u32, 0 = unlocked)
+
+const OFF_READERS: usize = 0;
+const OFF_WRITER: usize = 4;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn mutex_invariant(st: &[u8]) -> u32 {
+    let readers = decode_u32(st, OFF_READERS);
+    let writer = decode_u32(st, OFF_WRITER);
+    if writer != 0 && readers != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn lock_acquire_shared(st: &mut [u8]) -> u32 {
+    if decode_u32(st, OFF_WRITER) != 0 {
+        return 0;
+    }
+    let readers = decode_u32(st, OFF_READERS);
+    encode_u32(st, OFF_READERS, readers + 1);
+    1
+}
+
+fn lock_acquire_exclusive(st: &mut [u8], writer_id: u32) -> u32 {
+    if writer_id == 0 {
+        return 0;
+    }
+    if decode_u32(st, OFF_WRITER) != 0 || decode_u32(st, OFF_READERS) != 0 {
+        return 0;
+    }
+    encode_u32(st, OFF_WRITER, writer_id);
+    1
+}
+
+fn lock_release_shared(st: &mut [u8]) -> u32 {
+    let readers = decode_u32(st, OFF_READERS);
+    if readers == 0 {
+        return 0;
+    }
+    encode_u32(st, OFF_READERS, readers - 1);
+    1
+}
+
+fn lock_release_exclusive(st: &mut [u8], writer_id: u32) -> u32 {
+    if writer_id == 0 || decode_u32(st, OFF_WRITER) != writer_id {
+        return 0;
+    }
+    encode_u32(st, OFF_WRITER, 0);
+    1
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 8];
+    let mut inv_ok = mutex_invariant(&st);
+
+    // Two shared readers acquire concurrently; exclusive writer blocked.
+    let s1 = lock_acquire_shared(&mut st);
+    inv_ok &= mutex_invariant(&st);
+    let s2 = lock_acquire_shared(&mut st);
+    inv_ok &= mutex_invariant(&st);
+    let x_blocked = lock_acquire_exclusive(&mut st, 7);
+    inv_ok &= mutex_invariant(&st);
+    let compat_ok = s1 == 1 && s2 == 1 && x_blocked == 0 && decode_u32(&st, OFF_READERS) == 2;
+
+    // Release one reader (still blocked), then second reader (now free for writer).
+    let rs1 = lock_release_shared(&mut st);
+    let x_still_blocked = lock_acquire_exclusive(&mut st, 7);
+    let rs2 = lock_release_shared(&mut st);
+    let rs_empty = lock_release_shared(&mut st);
+    inv_ok &= mutex_invariant(&st);
+
+    // Writer 7 acquires exclusively; blocks both reader and writer 8.
+    let x7 = lock_acquire_exclusive(&mut st, 7);
+    inv_ok &= mutex_invariant(&st);
+    let s_blocked = lock_acquire_shared(&mut st);
+    let x8_blocked = lock_acquire_exclusive(&mut st, 8);
+    let rx_wrong = lock_release_exclusive(&mut st, 8);
+    inv_ok &= mutex_invariant(&st);
+
+    // Writer 7 releases; shared reader can acquire again.
+    let rx7 = lock_release_exclusive(&mut st, 7);
+    let s_after = lock_acquire_shared(&mut st);
+    inv_ok &= mutex_invariant(&st);
+
+    let excl_ok = rs1 == 1
+        && x_still_blocked == 0
+        && rs2 == 1
+        && rs_empty == 0
+        && x7 == 1
+        && s_blocked == 0
+        && x8_blocked == 0
+        && rx_wrong == 0
+        && rx7 == 1
+        && s_after == 1;
+
+    if inv_ok == 1 && compat_ok && excl_ok {
+        let _ = std::os::linux::write(1, b"lock_darwin: s/x mutex/compat/release OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"lock_darwin: FAIL\n");
+        1
+    }
+}

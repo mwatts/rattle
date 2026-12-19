@@ -1,0 +1,131 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Physical page-frame bitmap allocator with contiguous allocation, double-free
+// rejection, and frame conservation checks compiled natively to Apple Silicon
+// macOS via `arm64-darwin`.
+
+const TOTAL_FRAMES: usize = 64;
+const ALLOC_FAIL: u32 = 0xFFFF_FFFF;
+
+fn is_used(bm: &[u8], frame: usize) -> u32 {
+    let byte = bm[frame >> 3];
+    let mask = (1u32 << ((frame & 7) as u32)) as u8;
+    if (byte & mask) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn mark_used(bm: &mut [u8], frame: usize) {
+    let idx = frame >> 3;
+    let mask = (1u32 << ((frame & 7) as u32)) as u8;
+    bm[idx] = bm[idx] | mask;
+}
+
+fn mark_free(bm: &mut [u8], frame: usize) {
+    let idx = frame >> 3;
+    let mask = (1u32 << ((frame & 7) as u32)) as u8;
+    bm[idx] = bm[idx] & (mask ^ 0xFF);
+}
+
+fn free_count(bm: &[u8]) -> u32 {
+    let mut cnt: u32 = 0;
+    let mut f: usize = 0;
+    while f < TOTAL_FRAMES {
+        if is_used(bm, f) == 0 {
+            cnt += 1;
+        }
+        f += 1;
+    }
+    cnt
+}
+
+fn used_count(bm: &[u8]) -> u32 {
+    (TOTAL_FRAMES as u32) - free_count(bm)
+}
+
+fn alloc_frame(bm: &mut [u8]) -> u32 {
+    let mut f: usize = 0;
+    while f < TOTAL_FRAMES {
+        if is_used(bm, f) == 0 {
+            mark_used(bm, f);
+            return f as u32;
+        }
+        f += 1;
+    }
+    ALLOC_FAIL
+}
+
+fn free_frame(bm: &mut [u8], frame: usize) -> u32 {
+    if frame >= TOTAL_FRAMES {
+        return 0;
+    }
+    if is_used(bm, frame) == 0 {
+        // Double-free rejected.
+        return 0;
+    }
+    mark_free(bm, frame);
+    1
+}
+
+fn alloc_contiguous(bm: &mut [u8], count: usize) -> u32 {
+    if count == 0 || count > TOTAL_FRAMES {
+        return ALLOC_FAIL;
+    }
+    let mut start: usize = 0;
+    while start + count <= TOTAL_FRAMES {
+        let mut ok: u32 = 1;
+        let mut k: usize = 0;
+        while k < count {
+            if is_used(bm, start + k) != 0 {
+                ok = 0;
+            }
+            k += 1;
+        }
+        if ok == 1 {
+            let mut m: usize = 0;
+            while m < count {
+                mark_used(bm, start + m);
+                m += 1;
+            }
+            return start as u32;
+        }
+        start += 1;
+    }
+    ALLOC_FAIL
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut bm = [0u8; 8];
+
+    let init_ok = free_count(&bm) == 64 && used_count(&bm) == 0;
+
+    let f0 = alloc_frame(&mut bm);
+    let f1 = alloc_frame(&mut bm);
+    let f2 = alloc_frame(&mut bm);
+    let alloc_ok = f0 == 0 && f1 == 1 && f2 == 2 && free_count(&bm) == 61;
+
+    // Double-free and out-of-range rejection.
+    let fr1 = free_frame(&mut bm, 1);
+    let fr1_dup = free_frame(&mut bm, 1);
+    let fr_oob = free_frame(&mut bm, 99);
+    let free_ok = fr1 == 1 && fr1_dup == 0 && fr_oob == 0 && free_count(&bm) == 62;
+
+    // Contiguous 4-frame allocation skips single free slot 1 and selects [3..7).
+    let base = alloc_contiguous(&mut bm, 4);
+    let contig_ok = base == 3
+        && free_count(&bm) == 58
+        && used_count(&bm) == 6
+        && free_count(&bm) + used_count(&bm) == 64;
+
+    if init_ok && alloc_ok && free_ok && contig_ok {
+        let _ = std::os::linux::write(1, b"os_alloc_darwin: alloc/free/conservation OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"os_alloc_darwin: FAIL\n");
+        1
+    }
+}

@@ -1,0 +1,127 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Database checkpoint & WAL truncation safety verifier (cp_advance clamped to
+// committed_lsn, monotonic cp_lsn, cp_truncate_wal drops <= cp_lsn and retains
+// all > cp_lsn, zero lost recovery entries) compiled natively to Apple Silicon
+// macOS via `arm64-darwin`.
+//
+// Checkpoint state layout (little-endian, 44 bytes):
+//   [ 0.. 4]: cp_lsn        (u32)
+//   [ 4.. 8]: committed_lsn (u32)
+//   [ 8..12]: wal_len       (u32, max 8)
+//   [12..44]: wal_lsns      (8 x u32)
+
+const OFF_CP: usize = 0;
+const OFF_COMMIT: usize = 4;
+const OFF_WLEN: usize = 8;
+const OFF_WAL: usize = 12;
+const MAX_WAL: usize = 8;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn cp_append_wal(st: &mut [u8], lsn: u32) {
+    let n = decode_u32(st, OFF_WLEN) as usize;
+    if n < MAX_WAL {
+        encode_u32(st, OFF_WAL + n * 4, lsn);
+        encode_u32(st, OFF_WLEN, (n + 1) as u32);
+    }
+    if lsn > decode_u32(st, OFF_COMMIT) {
+        encode_u32(st, OFF_COMMIT, lsn);
+    }
+}
+
+fn cp_advance(st: &mut [u8], target: u32) -> u32 {
+    let cur = decode_u32(st, OFF_CP);
+    let committed = decode_u32(st, OFF_COMMIT);
+    let clamped = if target < committed {
+        target
+    } else {
+        committed
+    };
+    if clamped > cur {
+        encode_u32(st, OFF_CP, clamped);
+        clamped
+    } else {
+        cur
+    }
+}
+
+fn cp_truncate_wal(st: &mut [u8]) -> u32 {
+    let cp = decode_u32(st, OFF_CP);
+    let n = decode_u32(st, OFF_WLEN) as usize;
+    let mut keep: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let lsn = decode_u32(st, OFF_WAL + i * 4);
+        if lsn > cp {
+            encode_u32(st, OFF_WAL + keep * 4, lsn);
+            keep += 1;
+        }
+        i += 1;
+    }
+    encode_u32(st, OFF_WLEN, keep as u32);
+    keep as u32
+}
+
+fn cp_inv_ok(st: &[u8]) -> u32 {
+    if decode_u32(st, OFF_CP) <= decode_u32(st, OFF_COMMIT) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut st = [0u8; 44];
+
+    // Append WAL entries with LSNs [1, 2, 3, 4, 5], committed_lsn = 5.
+    cp_append_wal(&mut st, 1);
+    cp_append_wal(&mut st, 2);
+    cp_append_wal(&mut st, 3);
+    cp_append_wal(&mut st, 4);
+    cp_append_wal(&mut st, 5);
+    let mut ok = cp_inv_ok(&st);
+
+    // Advance checkpoint to 3; stale request 1 must not regress; request 99 clamped to 5.
+    let c1 = cp_advance(&mut st, 3);
+    ok &= cp_inv_ok(&st);
+    let c_stale = cp_advance(&mut st, 1);
+    ok &= cp_inv_ok(&st);
+    let adv_ok = c1 == 3 && c_stale == 3 && decode_u32(&st, OFF_CP) == 3;
+
+    // Truncate drops [1, 2, 3] and retains exact recovery suffix [4, 5].
+    let kept1 = cp_truncate_wal(&mut st);
+    let trunc_ok = kept1 == 2
+        && decode_u32(&st, OFF_WLEN) == 2
+        && decode_u32(&st, OFF_WAL) == 4
+        && decode_u32(&st, OFF_WAL + 4) == 5;
+
+    // Advance past committed (99) clamps to committed_lsn (5); truncate leaves empty WAL.
+    let c2 = cp_advance(&mut st, 99);
+    ok &= cp_inv_ok(&st);
+    let kept2 = cp_truncate_wal(&mut st);
+    let clamp_ok = c2 == 5 && kept2 == 0 && decode_u32(&st, OFF_WLEN) == 0;
+
+    if ok == 1 && adv_ok && trunc_ok && clamp_ok {
+        let _ = std::os::linux::write(1, b"checkpoint_darwin: advance/truncate/safe OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"checkpoint_darwin: FAIL\n");
+        1
+    }
+}

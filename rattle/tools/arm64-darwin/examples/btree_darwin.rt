@@ -1,0 +1,193 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+//
+// Ordered B-Tree node (binary search, ordered insert, median split, range scan)
+// compiled natively to Apple Silicon macOS via `arm64-darwin`.
+//
+// Node buffer layout (little-endian):
+//   [0..4]: entry count (u32)
+//   [4.. ]: sorted entries as (key: u32, val: u32) pairs (8 bytes each)
+
+const HDR_LEN: usize = 4;
+const ENTRY_LEN: usize = 8;
+const MISS: u32 = 0xFFFF_FFFF;
+
+fn encode_u32(dst: &mut [u8], offset: usize, val: u32) {
+    dst[offset] = (val & 0xFF) as u8;
+    dst[offset + 1] = ((val >> 8) & 0xFF) as u8;
+    dst[offset + 2] = ((val >> 16) & 0xFF) as u8;
+    dst[offset + 3] = ((val >> 24) & 0xFF) as u8;
+}
+
+fn decode_u32(src: &[u8], offset: usize) -> u32 {
+    let b0 = src[offset] as u32;
+    let b1 = (src[offset + 1] as u32) << 8;
+    let b2 = (src[offset + 2] as u32) << 16;
+    let b3 = (src[offset + 3] as u32) << 24;
+    b0 | b1 | b2 | b3
+}
+
+fn node_len(node: &[u8]) -> usize {
+    decode_u32(node, 0) as usize
+}
+
+fn node_key(node: &[u8], idx: usize) -> u32 {
+    decode_u32(node, HDR_LEN + idx * ENTRY_LEN)
+}
+
+fn node_val(node: &[u8], idx: usize) -> u32 {
+    decode_u32(node, HDR_LEN + idx * ENTRY_LEN + 4)
+}
+
+fn node_set(node: &mut [u8], idx: usize, key: u32, val: u32) {
+    let off = HDR_LEN + idx * ENTRY_LEN;
+    encode_u32(node, off, key);
+    encode_u32(node, off + 4, val);
+}
+
+fn bsearch_key(node: &[u8], key: u32) -> u32 {
+    let mut lo: usize = 0;
+    let mut hi: usize = node_len(node);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let mk = node_key(node, mid);
+        if mk == key {
+            return mid as u32;
+        } else if mk < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    MISS
+}
+
+fn node_insert(node: &mut [u8], key: u32, val: u32) -> u32 {
+    let n = node_len(node);
+    // Find first index with node_key(i) >= key.
+    let mut pos: usize = 0;
+    while pos < n && node_key(node, pos) < key {
+        pos += 1;
+    }
+    if pos < n && node_key(node, pos) == key {
+        node_set(node, pos, key, val);
+        return n as u32;
+    }
+    let mut j: usize = n;
+    while j > pos {
+        let pk = node_key(node, j - 1);
+        let pv = node_val(node, j - 1);
+        node_set(node, j, pk, pv);
+        j -= 1;
+    }
+    node_set(node, pos, key, val);
+    encode_u32(node, 0, (n + 1) as u32);
+    (n + 1) as u32
+}
+
+fn node_split(node: &[u8], left: &mut [u8], right: &mut [u8]) -> u32 {
+    let n = node_len(node);
+    let mid = n >> 1;
+    let promoted = node_key(node, mid);
+
+    encode_u32(left, 0, mid as u32);
+    let mut i: usize = 0;
+    while i < mid {
+        node_set(left, i, node_key(node, i), node_val(node, i));
+        i += 1;
+    }
+
+    let rlen = n - mid - 1;
+    encode_u32(right, 0, rlen as u32);
+    let mut j: usize = 0;
+    while j < rlen {
+        let src = mid + 1 + j;
+        node_set(right, j, node_key(node, src), node_val(node, src));
+        j += 1;
+    }
+
+    promoted
+}
+
+fn node_range_scan(node: &[u8], lo: u32, hi: u32, out: &mut [u8]) -> u32 {
+    let n = node_len(node);
+    let mut cnt: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let k = node_key(node, i);
+        if k >= lo && k <= hi {
+            node_set(out, cnt, k, node_val(node, i));
+            cnt += 1;
+        }
+        i += 1;
+    }
+    encode_u32(out, 0, cnt as u32);
+    cnt as u32
+}
+
+fn is_strictly_sorted(node: &[u8]) -> u32 {
+    let n = node_len(node);
+    if n <= 1 {
+        return 1;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        if node_key(node, i - 1) >= node_key(node, i) {
+            return 0;
+        }
+        i += 1;
+    }
+    1
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut node = [0u8; 68];
+    let mut left = [0u8; 68];
+    let mut right = [0u8; 68];
+    let mut range_out = [0u8; 68];
+
+    // Out-of-order inserts + duplicate update (30: 300 -> 333).
+    let _ = node_insert(&mut node, 30, 300);
+    let _ = node_insert(&mut node, 10, 100);
+    let _ = node_insert(&mut node, 50, 500);
+    let _ = node_insert(&mut node, 20, 200);
+    let _ = node_insert(&mut node, 40, 400);
+    let _ = node_insert(&mut node, 60, 600);
+    let _ = node_insert(&mut node, 70, 700);
+    let n_after = node_insert(&mut node, 30, 333);
+
+    let bs_ok = bsearch_key(&node, 10) == 0
+        && bsearch_key(&node, 30) == 2
+        && bsearch_key(&node, 70) == 6
+        && bsearch_key(&node, 5) == MISS
+        && bsearch_key(&node, 35) == MISS
+        && bsearch_key(&node, 99) == MISS;
+
+    let rcnt = node_range_scan(&node, 20, 50, &mut range_out);
+    let range_ok = rcnt == 4
+        && node_key(&range_out, 0) == 20
+        && node_key(&range_out, 1) == 30 && node_val(&range_out, 1) == 333
+        && node_key(&range_out, 2) == 40
+        && node_key(&range_out, 3) == 50;
+
+    let promoted = node_split(&node, &mut left, &mut right);
+    let split_ok = promoted == 40
+        && node_len(&left) == 3
+        && node_len(&right) == 3
+        && node_len(&left) + 1 + node_len(&right) == 7
+        && is_strictly_sorted(&left) == 1
+        && is_strictly_sorted(&right) == 1
+        && node_key(&left, 0) == 10
+        && node_key(&left, 2) == 30
+        && node_key(&right, 0) == 50
+        && node_key(&right, 2) == 70;
+
+    if n_after == 7 && is_strictly_sorted(&node) == 1 && bs_ok && range_ok && split_ok {
+        let _ = std::os::linux::write(1, b"btree_darwin: bsearch/insert/split/range OK\n");
+        0
+    } else {
+        let _ = std::os::linux::write(1, b"btree_darwin: FAIL\n");
+        1
+    }
+}
