@@ -5,6 +5,12 @@ Research preview. Not maintained and not accepting contributions.
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
+> [!NOTE]
+> **Apple Silicon macOS Port (`arm64-macos`)**: This fork adds a complete, self-hosted native Apple Silicon (`aarch64-apple-darwin`) backend, embedded AnTT formal prover (`libantt_facade.dylib`), pure-Rattle 64-bit Mach-O + SHA-256 ad-hoc code-signing emitter, and Stage 3 == Stage 4 byte-for-byte fixed-point self-hosting (while preserving upstream `--target x86_64-linux` and adding `--target aarch64-linux`). See [**`rattle/bootstrap/macos/README.md`**](rattle/bootstrap/macos/README.md) for quickstart, benchmarks, and bootstrap instructions.
+>
+> ![Town scene rendered natively on Apple Silicon by Rattle's 21-crate ray tracer](rattle/bootstrap/macos/assets/town.png)
+> *Anthropic's 21-crate SIMD + BVH + multi-threaded Rattle Ray Tracer (`town`), compiled natively on Apple Silicon in 8s (zero C compiler / LLVM / `ld` / `codesign`) and rendered at 976% CPU.*
+
 Rattle is a Rust-like, dependently-typed language with the following goals:
 
 - **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
