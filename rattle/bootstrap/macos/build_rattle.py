@@ -167,8 +167,8 @@ def build_facade_dylib(shims_file: Path, out_dylib: Path) -> None:
         facade_src_link.unlink()
     facade_src_link.symlink_to(RATTLE_DIR / "compiler" / "antt-facade" / "src")
 
-    # Copy Cargo.lock from antt so Cargo stays 100% offline with exact pinned crates
-    shutil.copy2(REPO_DIR / "antt" / "Cargo.lock", ws / "Cargo.lock")
+    antt_lock = REPO_DIR / "antt" / "Cargo.lock"
+    shutil.copy2(antt_lock, ws / "Cargo.lock")
     shutil.copy2(shims_file, ws / "antt.shims")
 
     # Inner rlib package: `antt-facade` (exposed as `::antt_facade::*` to `antt.shims`!)
@@ -231,13 +231,25 @@ pub mod shims;
         encoding="utf-8",
     )
 
+    # Resolve the two generated packages before locking the build, as in bootstrap/steps.sh.
+    subprocess.run(
+        ["cargo", "metadata", "--offline", "--format-version", "1", "--manifest-path", str(ws / "Cargo.toml")],
+        cwd=REPO_DIR / "antt",
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+    pinned = set(antt_lock.read_text(encoding="utf-8").splitlines())
+    for line in (ws / "Cargo.lock").read_text(encoding="utf-8").splitlines():
+        if line.startswith(("source = ", "checksum = ")) and line not in pinned:
+            raise RuntimeError(f"Facade dependency absent from AnTT's Cargo.lock: {line}")
+
     target_dir = REPO_DIR / "build" / "cargo-macos-facade"
     print(f"[facade] building native Apple Silicon libantt_facade.dylib...", flush=True)
     cmd = [
         "cargo",
         "build",
         "--release",
-        "--locked",
+        "--frozen",
         "--manifest-path",
         str(ws / "Cargo.toml"),
         "--target-dir",
