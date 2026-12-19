@@ -3,11 +3,11 @@
 
 -- Formal machine-checked proofs in AnTT for the native macOS ARM64 / Mach-O backend.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
 from Rattle.link.types use Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals
 from RattleIntegers.Integer use negsuc, pos
 from RattleMacOS.Arm64 use
-    Cond, Fp, Lr, Reg, dmb_ish, invert_cond, ldp_post, mov_reg, nop, ret, stp_pre
+    Cond, Fp, Lr, Reg, b_rel, bl_rel, dmb_ish, invert_cond, ldp_post, mov_reg, nop, ret, stp_pre
 from RattleMacOS.Code use Code, insn, is_valid, nothing, size_of, ◌++◌
 from RattleMacOS.Directory use end_of_image, imports_start, page_size, start_of
 from RattleMacOS.MachO use bind_slots_from, fixups_bytes, header_page, imports_page, linkedit_bytes
@@ -66,6 +66,18 @@ stp_fp_lr_encoding = refl
 
 pub ldp_fp_lr_encoding : ldp_post Fp Lr Reg.Sp (pos 2) ≡ 0xA8C1_7BFD
 ldp_fp_lr_encoding = refl
+
+-- B and BL use six opcode bits and a signed 26-bit displacement in words.
+pub branch_forward : (n : ℕ) → n < 33554432 →
+    (b_rel (pos n) / 67108864 ≡ 5) × (b_rel (pos n) % 67108864 ≡ n) ×
+    (bl_rel (pos n) / 67108864 ≡ 37) × (bl_rel (pos n) % 67108864 ≡ n)
+branch_forward n bound = (omega, omega, omega, omega)
+
+-- negsuc n represents -(n + 1), including the most negative displacement.
+pub branch_backward : (n : ℕ) → n < 33554432 →
+    (b_rel (negsuc n) / 67108864 ≡ 5) × (b_rel (negsuc n) % 67108864 + n + 1 ≡ 67108864) ×
+    (bl_rel (negsuc n) / 67108864 ≡ 37) × (bl_rel (negsuc n) % 67108864 + n + 1 ≡ 67108864)
+branch_backward n bound = (omega, omega, omega, omega)
 
 -- ---- 2. Condition-code inversion is an involution across all 14 ARM64 conditions
 
