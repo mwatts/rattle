@@ -72,6 +72,8 @@ def cmd_build(args: argparse.Namespace) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if args.stage0 or not RATTLE_BIN.exists() or src.suffix != ".rt":
+        if args.target != "arm64-macos":
+            sys.exit("Stage 0 emits only arm64-macos. Linux targets require build/rattle and a .rt input without --stage0.")
         with tempfile.TemporaryDirectory(prefix="rattle-manifest-") as tmp:
             if src.suffix == ".rt":
                 manifest = Path(tmp) / "crates.manifest"
@@ -218,7 +220,7 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
         subprocess.run(["cmp", str(s3), str(s4)], check=True)
         print("  [PASS] Stage 3 == Stage 4 byte-for-byte identical!")
 
-    print("2/4 Verifying native `build/rattle build --unproved` on hello, operations, and x86_64-linux...")
+    print("2/4 Checking native hello and operations, plus both Linux ELF targets...")
     with tempfile.TemporaryDirectory(prefix="rattle-selftest-") as tmp:
         tmp_dir = Path(tmp)
         hello_bin = tmp_dir / "hello"
@@ -251,20 +253,23 @@ def cmd_selftest(_args: argparse.Namespace) -> None:
         assert res2.returncode == 7, f"expected 7, got {res2.returncode}"
         print("  [PASS] native operations: exit=7")
 
-        ops_elf = tmp_dir / "operations.elf"
-        cmd_build(argparse.Namespace(
-            input=str(RATTLE_DIR / "tests/programs/operations/src/main.rt"),
-            output=str(ops_elf),
-            profile="core",
-            target="x86_64-linux",
-            crate_name="operations",
-            jobs=8,
-            stage0=False,
-            work=None,
-        ))
-        elf_hdr = ops_elf.read_bytes()[:4]
-        assert elf_hdr == b"\x7fELF", f"expected ELF magic, got {elf_hdr!r}"
-        print(f"  [PASS] cross-compiled x86_64-linux ELF: {ops_elf.stat().st_size:,} bytes")
+        for target, machine in (("x86_64-linux", 62), ("aarch64-linux", 183)):
+            ops_elf = tmp_dir / f"operations-{target}.elf"
+            cmd_build(argparse.Namespace(
+                input=str(RATTLE_DIR / "tests/programs/operations/src/main.rt"),
+                output=str(ops_elf),
+                profile="core",
+                target=target,
+                crate_name="operations",
+                jobs=8,
+                stage0=False,
+                work=None,
+            ))
+            with ops_elf.open("rb") as f:
+                header = f.read(20)
+            if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != machine.to_bytes(2, "little"):
+                raise RuntimeError(f"Expected a little-endian ELF64 for {target}, got {header.hex()}")
+            print(f"  [PASS] cross-compiled {target} ELF: {ops_elf.stat().st_size:,} bytes")
 
     print("3/4 Verifying full native AnTT formal proving (`theorem` + `verdict` -> signed arm64 Mach-O)...")
     demo_rt = MACOS_DIR / "tests/proved_demo/proved_demo.rt"
