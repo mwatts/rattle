@@ -257,6 +257,10 @@ pub struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     pub fn parse(words: &'a [String]) -> Result<Self, String> {
+        Self::parse_for(words, Target::Arm64Macos)
+    }
+
+    pub fn parse_for(words: &'a [String], default_target: Target) -> Result<Self, String> {
         let mut words = words.iter();
         let mut arguments = Arguments {
             step: parse_step(words.next().map_or("", |word| word.as_str()))?,
@@ -309,7 +313,7 @@ impl<'a> Arguments<'a> {
             if_io_tests: Vec::new(),
             threads: None,
             seed: None,
-            target: Target::Arm64Macos,
+            target: default_target,
         };
 
         let mut allows_unproved = false;

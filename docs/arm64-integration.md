@@ -1,8 +1,9 @@
 # ARM64 integration
 
 Use `integration/arm64` for development. The Mac hosts the compiler and can emit
-`arm64-macos`, `aarch64-linux` and `x86_64-linux` programs. ARM Linux hosting
-and foreign calls on that target remain open. AnTT can check contracts on MIR.
+`arm64-macos`, `aarch64-linux` and `x86_64-linux` programs. ARM Linux can build
+programs and rebuild the compiler natively. Use the Mac for AnTT contract
+checks on MIR. ARM Linux lacks the foreign calls needed by the prover.
 The ARM emitter has no general proof connecting that MIR to the executable.
 Treat the fork as research software and build only trusted inputs.
 
@@ -25,6 +26,48 @@ build/hello_macos
 `build` skips proofs. For a checked program use the [proof example](../README.md).
 On ARM64, `-O3` requests whole-program optimization with fallback disabled.
 The Linux files are standalone executables. Run them on the matching Linux CPU.
+
+## Use the native ARM Linux compiler
+
+After the Mac bootstrap below, make a Linux kit from the repository root.
+It includes the compiler, library, compiler sources and the three generated
+crates needed for a native rebuild. Keep the source and binary versions together.
+
+```sh
+export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+dir=rattle/bootstrap/macos
+uv run --no-project "$dir/build_rattle.py" linux-host build/rattle build/linux-arm64
+git ls-files LICENSE rattle/library rattle/compiler rattle/tests/programs/hello \
+  "$dir/build_linux.sh" "$dir/check_linux_host.sh" "$dir/tests/linux_arm64_suite" \
+  >build/linux-arm64/files
+COPYFILE_DISABLE=1 tar -czf build/rattle-linux-arm64.tar.gz -T build/linux-arm64/files \
+  build/linux-arm64/rattle build/linux-arm64/compiler.args rattle/build/compiler
+```
+
+On ARM64 Linux, extract the archive in an empty directory. The helper takes
+a crate name, source path and output path. It supplies the standard library
+and `--unproved`. It needs a shell and ordinary file utilities. No Python,
+Rust installation or package download is needed on Linux.
+
+```sh
+tar -xzf /path/to/rattle-linux-arm64.tar.gz
+rattle/bootstrap/macos/build_linux.sh hello rattle/tests/programs/hello/src/main.rt ./hello \
+  --threads 4 -O3 --whole-program --no-fallback
+./hello
+```
+
+For multi-crate builds invoke `build/linux-arm64/rattle build --unproved`
+directly. The default target is `aarch64-linux`. The Linux entry point also
+supports `interface`, `codegen-interface`, `mir`, `shims` and `arm64-link`.
+
+Run the runtime suite in both modes and compare two native rebuilds with
+the original compiler. Omit the last argument for just the runtime and CLI
+checks. Use a writable, executable temporary directory.
+
+```sh
+cd rattle
+bootstrap/macos/check_linux_host.sh ../build/linux-arm64/rattle ../build/linux-arm64/compiler.args
+```
 
 ## Sources on 2026-12-19
 

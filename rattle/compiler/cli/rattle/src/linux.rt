@@ -1,0 +1,61 @@
+//! Native ARM Linux compiler without the AnTT foreign library.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod bodies;
+mod build;
+mod config;
+mod foreign;
+mod ids;
+mod inputs;
+mod notes;
+mod proved;
+mod sources;
+mod testing;
+
+use cli::arguments::{Arguments, Step, Target};
+use cli::disk;
+use pool::{Pool, Started};
+use std::process::ExitCode;
+use std::thread::Builder;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let thread = Builder::new().stack_size(limits::WORKER_STACK_BYTES).spawn(|| cli::finish(run()));
+    match thread {
+        Ok(thread) => thread.join(),
+        Err(_) => cli::finish(Err(String::from("error: can't start a thread"))),
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let Ok(args) = std::env::try_args() else {
+        return Err(String::from("error: can't read the arguments as UTF-8"));
+    };
+    let words: Vec<String> = args.skip(1).collect();
+    if words.iter().take(2).any(|w| w.as_str() == "--help") {
+        println!("rattle build --unproved --crate-name NAME --output FILE [--target aarch64-linux] NAME=ROOT[,DEPENDENCY]...");
+        println!("ARM Linux host: build, interface, codegen-interface, mir, shims and arm64-link. No AnTT prover.");
+        return Ok(());
+    }
+    let arguments = Arguments::parse_for(&words, Target::Arm64Linux)?;
+    match arguments.step {
+        Step::Build | Step::Interface | Step::CodegenInterface | Step::Mir | Step::Shims | Step::Arm64Link => {}
+        _ => return Err(String::from("error: unsupported step on ARM Linux (no AnTT prover). See --help")),
+    }
+    disk::remove_old_output(arguments.output)?;
+    if !arguments.if_io_tests.is_empty() && !testing::has_io_test(&arguments.if_io_tests)? {
+        return disk::write(arguments.output, &[]);
+    }
+    let threads = arguments.threads.unwrap_or(1);
+    let started = Started::new();
+    let pool = Pool::noting(threads, &started);
+    let result = match arguments.step {
+        Step::Build => build::build(&arguments, &pool, &started, threads),
+        _ => cli::compile(&arguments, &pool),
+    };
+    pool.end(started);
+    result
+}
