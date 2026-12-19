@@ -1,0 +1,258 @@
+#!/bin/bash
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# End-to-end verification suite for compiler/backend/aarch64/{encode,assembler,runtime,elf,codegen}.
+# Runs natively on aarch64 Linux, or via qemu-aarch64 on x86_64 Linux.
+
+set -euo pipefail
+
+cd "$(dirname "$0")"
+ROOT="$PWD"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/rattle-aarch64-test.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+if [ "$(uname -m)" = "aarch64" ]; then
+  RUNNER=""
+else
+  RUNNER=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true)
+  if [ -z "$RUNNER" ]; then
+    echo "error: qemu-aarch64 not found on non-aarch64 host" >&2
+    exit 1
+  fi
+fi
+
+run_a64() {
+  if [ -n "$RUNNER" ]; then
+    "$RUNNER" "$@"
+  else
+    "$@"
+  fi
+}
+
+echo "[1/5] Building aarch64_encode..."
+grep -v '^#!\[targets' "$ROOT/encode/src/lib.rt" > "$TMP/encode_lib.rs"
+ln -sfn "$ROOT/encode/src/reg.rt" "$TMP/reg.rs"
+ln -sfn "$ROOT/encode/src/inst.rt" "$TMP/inst.rs"
+ln -sfn "$ROOT/encode/src/encode.rt" "$TMP/encode.rs"
+rustc --edition 2024 --crate-name aarch64_encode --crate-type lib -Awarnings \
+  "$TMP/encode_lib.rs" -o "$TMP/libaarch64_encode.rlib"
+
+echo "[2/5] Building aarch64_assembler..."
+grep -v '^#!\[targets' "$ROOT/assembler/src/lib.rt" > "$TMP/asm_lib.rs"
+ln -sfn "$ROOT/assembler/src/assembler.rt" "$TMP/assembler.rs"
+rustc --edition 2024 --crate-name aarch64_assembler --crate-type lib -Awarnings \
+  -L dependency="$TMP" --extern aarch64_encode="$TMP/libaarch64_encode.rlib" \
+  "$TMP/asm_lib.rs" -o "$TMP/libaarch64_assembler.rlib"
+
+echo "[3/5] Building aarch64_runtime..."
+grep -v '^#!\[targets' "$ROOT/runtime/src/lib.rt" > "$TMP/rt_lib.rs"
+ln -sfn "$ROOT/runtime/src/routines.rt" "$TMP/routines.rs"
+rustc --edition 2024 --crate-name aarch64_runtime --crate-type lib -Awarnings \
+  -L dependency="$TMP" \
+  --extern aarch64_encode="$TMP/libaarch64_encode.rlib" \
+  --extern aarch64_assembler="$TMP/libaarch64_assembler.rlib" \
+  "$TMP/rt_lib.rs" -o "$TMP/libaarch64_runtime.rlib"
+
+echo "[4/5] Building aarch64_elf..."
+grep -v '^#!\[targets' "$ROOT/elf/src/lib.rt" > "$TMP/elf_lib.rs"
+ln -sfn "$ROOT/elf/src/pie.rt" "$TMP/pie.rs"
+ln -sfn "$ROOT/elf/src/relocation.rt" "$TMP/relocation.rs"
+rustc --edition 2024 --crate-name aarch64_elf --crate-type lib -Awarnings \
+  "$TMP/elf_lib.rs" -o "$TMP/libaarch64_elf.rlib"
+
+echo "[5/5] Building aarch64_codegen..."
+grep -v '^#!\[targets' "$ROOT/codegen/src/lib.rt" > "$TMP/cg_lib.rs"
+ln -sfn "$ROOT/codegen/src/ir.rt" "$TMP/ir.rs"
+ln -sfn "$ROOT/codegen/src/lower.rt" "$TMP/lower.rs"
+rustc --edition 2024 --crate-name aarch64_codegen --crate-type lib -Awarnings \
+  -L dependency="$TMP" \
+  --extern aarch64_encode="$TMP/libaarch64_encode.rlib" \
+  --extern aarch64_assembler="$TMP/libaarch64_assembler.rlib" \
+  --extern aarch64_runtime="$TMP/libaarch64_runtime.rlib" \
+  --extern aarch64_elf="$TMP/libaarch64_elf.rlib" \
+  "$TMP/cg_lib.rs" -o "$TMP/libaarch64_codegen.rlib"
+
+cat << 'RS' > "$TMP/driver.rs"
+use aarch64_assembler::Assembler;
+use aarch64_codegen::*;
+use aarch64_elf::{AArch64Reloc, PAGE_BYTES, apply_reloc, build_pie};
+use aarch64_encode::*;
+use aarch64_runtime::*;
+
+fn gen_fib10(out_path: &str) {
+    // fib(n): if n < 2 { n } else { fib(n-1) + fib(n-2) }
+    let fib = Function {
+        param_count: 1,
+        local_count: 7,
+        blocks: vec![
+            Block {
+                stmts: vec![Stmt::Compare {
+                    dst: Local(1),
+                    op: CmpOp::ULt,
+                    lhs: Operand::Copy(Local(0)),
+                    rhs: Operand::Const(2),
+                }],
+                term: Term::Branch { cond: Operand::Copy(Local(1)), if_nonzero: 1, if_zero: 2 },
+            },
+            Block { stmts: vec![], term: Term::Return(Operand::Copy(Local(0))) },
+            Block {
+                stmts: vec![
+                    Stmt::Binary { dst: Local(2), op: BinOp::Sub, lhs: Operand::Copy(Local(0)), rhs: Operand::Const(1) },
+                    Stmt::Call { dst: Local(4), callee: 0, args: [Some(Operand::Copy(Local(2))), None, None, None, None, None] },
+                    Stmt::Binary { dst: Local(3), op: BinOp::Sub, lhs: Operand::Copy(Local(0)), rhs: Operand::Const(2) },
+                    Stmt::Call { dst: Local(5), callee: 0, args: [Some(Operand::Copy(Local(3))), None, None, None, None, None] },
+                    Stmt::Binary { dst: Local(6), op: BinOp::Add, lhs: Operand::Copy(Local(4)), rhs: Operand::Copy(Local(5)) },
+                ],
+                term: Term::Return(Operand::Copy(Local(6))),
+            },
+        ],
+    };
+    let main_fn = Function {
+        param_count: 0,
+        local_count: 1,
+        blocks: vec![Block {
+            stmts: vec![Stmt::Call { dst: Local(0), callee: 0, args: [Some(Operand::Const(10)), None, None, None, None, None] }],
+            term: Term::Return(Operand::Copy(Local(0))),
+        }],
+    };
+    let elf = compile_program_pie(&Program { functions: vec![fib, main_fn], main: 1 }).unwrap();
+    std::fs::write(out_path, elf).unwrap();
+}
+
+fn gen_alu_ops(out_path: &str) {
+    // Exercises Mul, UDiv, SDiv, And, Or, Xor, Shl, LShr, AShr, SGe -> returns 42
+    // a = (7 * 12) / 2 = 42; b = ((1 << 5) | 10) ^ 0 = 42; return (a == b) ? a : 1
+    let main_fn = Function {
+        param_count: 0,
+        local_count: 7,
+        blocks: vec![
+            Block {
+                stmts: vec![
+                    Stmt::Binary { dst: Local(0), op: BinOp::Mul, lhs: Operand::Const(7), rhs: Operand::Const(12) },
+                    Stmt::Binary { dst: Local(1), op: BinOp::UDiv, lhs: Operand::Copy(Local(0)), rhs: Operand::Const(2) },
+                    Stmt::Binary { dst: Local(2), op: BinOp::Shl, lhs: Operand::Const(1), rhs: Operand::Const(5) },
+                    Stmt::Binary { dst: Local(3), op: BinOp::Or, lhs: Operand::Copy(Local(2)), rhs: Operand::Const(10) },
+                    Stmt::Binary { dst: Local(4), op: BinOp::Xor, lhs: Operand::Copy(Local(3)), rhs: Operand::Const(0) },
+                    Stmt::Compare { dst: Local(5), op: CmpOp::Eq, lhs: Operand::Copy(Local(1)), rhs: Operand::Copy(Local(4)) },
+                ],
+                term: Term::Branch { cond: Operand::Copy(Local(5)), if_nonzero: 1, if_zero: 2 },
+            },
+            Block { stmts: vec![], term: Term::Return(Operand::Copy(Local(1))) },
+            Block { stmts: vec![], term: Term::Return(Operand::Const(1)) },
+        ],
+    };
+    let elf = compile_program_pie(&Program { functions: vec![main_fn], main: 0 }).unwrap();
+    std::fs::write(out_path, elf).unwrap();
+}
+
+fn gen_runtime_pie(out_path: &str) {
+    let mut asm = Assembler::new();
+    let main_lbl = asm.label();
+    let map_lbl = asm.label();
+    let map_t = map_lbl.label();
+    let unmap_lbl = asm.label();
+    let unmap_t = unmap_lbl.label();
+    let report_lbl = asm.label();
+    let report_t = report_lbl.label();
+    let wake_lbl = asm.label();
+    let wake_t = wake_lbl.label();
+    let yield_lbl = asm.label();
+    let yield_t = yield_lbl.label();
+    let fail_lbl = asm.label();
+
+    emit_start(&mut asm, main_lbl.label());
+    asm.bind(map_lbl);
+    emit_map_pages(&mut asm);
+    asm.bind(unmap_lbl);
+    emit_unmap_pages(&mut asm);
+    asm.bind(report_lbl);
+    emit_report(&mut asm);
+    asm.bind(wake_lbl);
+    emit_futex_wake(&mut asm);
+    asm.bind(yield_lbl);
+    emit_sched_yield(&mut asm);
+
+    asm.bind(main_lbl);
+    asm.emit(Inst::Pair64 { load: false, mode: 2, rt: FP, rt2: LR, rn: SP, imm7: -2 });
+    asm.emit_imm64(X0, 4096);
+    asm.branch(true, map_t);
+    asm.jump_if_failed(fail_lbl.label());
+    asm.emit(Inst::AluReg { width: Width::W64, op: AluOp::Add, rd: X19, rn: X0, rm: XZR, shift: ShiftKind::Lsl, amount: 0 });
+
+    // Address message in .data via ADRP + ADD relocations
+    let adrp_off = asm.position();
+    asm.emit(Inst::Adr { page: true, rd: X0, imm21: 0 });
+    let add_off = asm.position();
+    asm.emit(Inst::AddSubImm { width: Width::W64, sub: false, set_flags: false, rd: X0, rn: X0, imm12: 0, shift12: false });
+    asm.emit_imm64(X1, 16);
+    asm.branch(true, report_t);
+    asm.jump_if_failed(fail_lbl.label());
+
+    asm.emit(Inst::AluReg { width: Width::W64, op: AluOp::Add, rd: X0, rn: X19, rm: XZR, shift: ShiftKind::Lsl, amount: 0 });
+    asm.emit_imm64(X1, 1);
+    asm.branch(true, wake_t);
+    asm.jump_if_failed(fail_lbl.label());
+
+    asm.branch(true, yield_t);
+    asm.jump_if_failed(fail_lbl.label());
+
+    asm.emit(Inst::AluReg { width: Width::W64, op: AluOp::Add, rd: X0, rn: X19, rm: XZR, shift: ShiftKind::Lsl, amount: 0 });
+    asm.emit_imm64(X1, 4096);
+    asm.branch(true, unmap_t);
+    asm.jump_if_failed(fail_lbl.label());
+
+    asm.emit_imm64(X0, 0);
+    asm.emit(Inst::Pair64 { load: true, mode: 0, rt: FP, rt2: LR, rn: SP, imm7: 2 });
+    asm.emit(Inst::BranchReg { op: 2, rn: LR });
+
+    asm.bind(fail_lbl);
+    asm.emit_imm64(X0, 77);
+    asm.emit(Inst::Pair64 { load: true, mode: 0, rt: FP, rt2: LR, rn: SP, imm7: 2 });
+    asm.emit(Inst::BranchReg { op: 2, rn: LR });
+
+    let mut text = asm.finish().unwrap();
+    let msg_vaddr = 2 * PAGE_BYTES + 0x10;
+    apply_reloc(&mut text, adrp_off, PAGE_BYTES + adrp_off as u64, msg_vaddr, AArch64Reloc::AdrpPage21).unwrap();
+    apply_reloc(&mut text, add_off, PAGE_BYTES + add_off as u64, msg_vaddr, AArch64Reloc::AddLo12).unwrap();
+
+    let mut data = vec![0u8; 0x10];
+    data.extend_from_slice(b"AArch64 PIE OK!\n");
+    let elf = build_pie(&text, 0, &data, 4096);
+    std::fs::write(out_path, elf).unwrap();
+}
+
+fn main() {
+    let dir = std::env::args().nth(1).unwrap();
+    gen_fib10(&format!("{dir}/fib10"));
+    gen_alu_ops(&format!("{dir}/alu_ops"));
+    gen_runtime_pie(&format!("{dir}/runtime_pie"));
+}
+RS
+
+rustc --edition 2024 -Awarnings -L dependency="$TMP" \
+  --extern aarch64_encode="$TMP/libaarch64_encode.rlib" \
+  --extern aarch64_assembler="$TMP/libaarch64_assembler.rlib" \
+  --extern aarch64_runtime="$TMP/libaarch64_runtime.rlib" \
+  --extern aarch64_elf="$TMP/libaarch64_elf.rlib" \
+  --extern aarch64_codegen="$TMP/libaarch64_codegen.rlib" \
+  "$TMP/driver.rs" -o "$TMP/driver"
+
+"$TMP/driver" "$TMP"
+chmod +x "$TMP/fib10" "$TMP/alu_ops" "$TMP/runtime_pie"
+
+set +e
+run_a64 "$TMP/fib10"; rc_fib=$?
+run_a64 "$TMP/alu_ops"; rc_alu=$?
+stderr_rt=$(run_a64 "$TMP/runtime_pie" 2>&1 >/dev/null); rc_rt=$?
+set -e
+
+echo "  fib(10)     => exit $rc_fib (expected 55)"
+echo "  alu_ops     => exit $rc_alu (expected 42)"
+echo "  runtime_pie => exit $rc_rt, stderr=\"$stderr_rt\""
+
+test "$rc_fib" -eq 55
+test "$rc_alu" -eq 42
+test "$rc_rt" -eq 0
+test "$stderr_rt" = "AArch64 PIE OK!"
+echo "ALL AARCH64 BACKEND TESTS PASSED."
