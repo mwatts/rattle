@@ -1,0 +1,12 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! ELF64 `EM_AARCH64` PIE executable writer and AArch64 relocation patching.
+
+#![targets("x86_64-linux", "aarch64-linux")]
+
+pub mod pie;
+pub mod relocation;
+
+pub use pie::{EM_AARCH64, ET_DYN, PAGE_BYTES, build_pie};
+pub use relocation::{AArch64Reloc, R_AARCH64_ABS64, R_AARCH64_CALL26, R_AARCH64_JUMP26, R_AARCH64_RELATIVE, RelocError, apply_reloc};

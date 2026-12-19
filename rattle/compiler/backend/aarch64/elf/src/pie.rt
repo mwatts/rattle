@@ -1,0 +1,133 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Emits a standalone, statically linked `ET_DYN` PIE ELF64 executable for `EM_AARCH64`,
+//! mirroring the segment layout of `compiler/backend/link/src/elf.rt`.
+
+pub const PAGE_BYTES: u64 = 4096;
+pub const ET_DYN: u16 = 3;
+pub const EM_AARCH64: u16 = 183;
+
+const HEADER_BYTES: u16 = 64;
+const SEGMENT_BYTES: u16 = 56;
+const SEGMENT_COUNT: u16 = 6;
+const SEGMENTS_OFFSET: u64 = 64;
+const DYNAMIC_OFFSET: u64 = SEGMENTS_OFFSET + (SEGMENT_BYTES as u64) * (SEGMENT_COUNT as u64);
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_PHDR: u32 = 6;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+const DT_NULL: u64 = 0;
+const DT_FLAGS_1: u64 = 0x6fff_fffb;
+const DF_1_PIE: u64 = 0x0800_0000;
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.push((v & 0xff) as u8);
+    out.push((v >> 8) as u8);
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    push_u32(out, (v & 0xffff_ffff) as u32);
+    push_u32(out, (v >> 32) as u32);
+}
+
+fn push_phdr(
+    out: &mut Vec<u8>,
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
+) {
+    push_u32(out, kind);
+    push_u32(out, flags);
+    push_u64(out, offset);
+    push_u64(out, vaddr);
+    push_u64(out, vaddr);
+    push_u64(out, filesz);
+    push_u64(out, memsz);
+    push_u64(out, align);
+}
+
+fn align_up(v: u64, align: u64) -> u64 {
+    (v + align - 1) & !(align - 1)
+}
+
+/// Builds a static PIE (`ET_DYN`, `EM_AARCH64`) ELF64 image with:
+/// - Page 0 (`0x0000..0x1000`): ELF header + program headers + minimal `PT_DYNAMIC` (`DF_1_PIE`)
+/// - `.text` (`0x1000..`): `PF_R | PF_X`, entry at `0x1000 + entry_offset`
+/// - `.data` + `.bss` (page-aligned after `.text`): `PF_R | PF_W`
+pub fn build_pie(text: &[u8], entry_offset: u64, data: &[u8], bss_bytes: u64) -> Vec<u8> {
+    let text_off = PAGE_BYTES;
+    let text_len = text.len() as u64;
+    let data_off = align_up(text_off + text_len, PAGE_BYTES);
+    let data_len = data.len() as u64;
+    let total_filesz = data_off + data_len;
+    let entry = text_off + entry_offset;
+
+    // Two dynamic entries: DT_FLAGS_1 = DF_1_PIE, DT_NULL = 0 (32 bytes total).
+    let dynamic_bytes: u64 = 32;
+
+    let mut out = Vec::with_capacity(total_filesz as usize);
+
+    // ELF64 identification: 64-bit, little-endian, version 1, SysV
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    push_u16(&mut out, ET_DYN);
+    push_u16(&mut out, EM_AARCH64);
+    push_u32(&mut out, 1); // EV_CURRENT
+    push_u64(&mut out, entry);
+    push_u64(&mut out, SEGMENTS_OFFSET);
+    push_u64(&mut out, 0); // e_shoff
+    push_u32(&mut out, 0); // e_flags
+    push_u16(&mut out, HEADER_BYTES);
+    push_u16(&mut out, SEGMENT_BYTES);
+    push_u16(&mut out, SEGMENT_COUNT);
+    push_u16(&mut out, 0); // e_shentsize
+    push_u16(&mut out, 0); // e_shnum
+    push_u16(&mut out, 0); // e_shstrndx
+
+    // 1. PT_PHDR
+    let phdr_bytes = (SEGMENT_BYTES as u64) * (SEGMENT_COUNT as u64);
+    push_phdr(&mut out, PT_PHDR, PF_R, SEGMENTS_OFFSET, SEGMENTS_OFFSET, phdr_bytes, phdr_bytes, 8);
+    // 2. PT_LOAD (headers + dynamic, PF_R)
+    push_phdr(&mut out, PT_LOAD, PF_R, 0, 0, PAGE_BYTES, PAGE_BYTES, PAGE_BYTES);
+    // 3. PT_LOAD (.text, PF_R | PF_X)
+    push_phdr(&mut out, PT_LOAD, PF_R | PF_X, text_off, text_off, text_len, text_len, PAGE_BYTES);
+    // 4. PT_LOAD (.data + .bss, PF_R | PF_W)
+    push_phdr(&mut out, PT_LOAD, PF_R | PF_W, data_off, data_off, data_len, data_len + bss_bytes, PAGE_BYTES);
+    // 5. PT_DYNAMIC
+    push_phdr(&mut out, PT_DYNAMIC, PF_R, DYNAMIC_OFFSET, DYNAMIC_OFFSET, dynamic_bytes, dynamic_bytes, 8);
+    // 6. PT_GNU_STACK (non-executable stack)
+    push_phdr(&mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+
+    // Dynamic table at DYNAMIC_OFFSET
+    push_u64(&mut out, DT_FLAGS_1);
+    push_u64(&mut out, DF_1_PIE);
+    push_u64(&mut out, DT_NULL);
+    push_u64(&mut out, 0);
+
+    // Pad header page to text_off
+    out.resize(text_off as usize, 0);
+    out.extend_from_slice(text);
+
+    // Pad .text to data_off and append .data
+    out.resize(data_off as usize, 0);
+    out.extend_from_slice(data);
+
+    out
+}

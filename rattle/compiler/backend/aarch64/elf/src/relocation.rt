@@ -1,0 +1,109 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 ELF64 relocation constants and in-place code/data patching.
+
+/// Standard ELF64 AArch64 relocation type numbers (AAELF64).
+pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+pub const R_AARCH64_JUMP26: u32 = 282;
+pub const R_AARCH64_CALL26: u32 = 283;
+pub const R_AARCH64_RELATIVE: u32 = 1027;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AArch64Reloc {
+    /// 26-bit PC-relative word offset for `B` (`R_AARCH64_JUMP26`) or `BL` (`R_AARCH64_CALL26`).
+    Branch26,
+    /// `ADRP` page-relative 21-bit signed offset (`R_AARCH64_ADR_PREL_PG_HI21`).
+    AdrpPage21,
+    /// `ADD` 12-bit unsigned page offset (`R_AARCH64_ADD_ABS_LO12_NC`).
+    AddLo12,
+    /// Full 64-bit absolute or relative address (`R_AARCH64_ABS64`).
+    Abs64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RelocError {
+    OutOfBounds,
+    Unaligned,
+    OutOfRange,
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, RelocError> {
+    if off + 4 > buf.len() {
+        return Err(RelocError::OutOfBounds);
+    }
+    Ok((buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8)
+        | ((buf[off + 2] as u32) << 16)
+        | ((buf[off + 3] as u32) << 24))
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, word: u32) -> Result<(), RelocError> {
+    if off + 4 > buf.len() {
+        return Err(RelocError::OutOfBounds);
+    }
+    buf[off] = (word & 0xff) as u8;
+    buf[off + 1] = ((word >> 8) & 0xff) as u8;
+    buf[off + 2] = ((word >> 16) & 0xff) as u8;
+    buf[off + 3] = ((word >> 24) & 0xff) as u8;
+    Ok(())
+}
+
+/// Patches a single AArch64 relocation at `buf[off..]` whose virtual address is `place`,
+/// targeting `target`.
+pub fn apply_reloc(
+    buf: &mut [u8],
+    off: usize,
+    place: u64,
+    target: u64,
+    kind: AArch64Reloc,
+) -> Result<(), RelocError> {
+    match kind {
+        AArch64Reloc::Branch26 => {
+            let delta = (target as i64).wrapping_sub(place as i64);
+            if (delta & 3) != 0 {
+                return Err(RelocError::Unaligned);
+            }
+            let words = delta >> 2;
+            if words < -(1 << 25) || words >= (1 << 25) {
+                return Err(RelocError::OutOfRange);
+            }
+            let old = read_u32_le(buf, off)?;
+            let patched = (old & 0xfc00_0000) | ((words as u32) & 0x03ff_ffff);
+            write_u32_le(buf, off, patched)
+        }
+        AArch64Reloc::AdrpPage21 => {
+            let target_page = target & !0xfff;
+            let place_page = place & !0xfff;
+            let delta_pages = ((target_page as i64).wrapping_sub(place_page as i64)) >> 12;
+            if delta_pages < -(1 << 20) || delta_pages >= (1 << 20) {
+                return Err(RelocError::OutOfRange);
+            }
+            let u = delta_pages as u32;
+            let immlo = u & 0x3;
+            let immhi = (u >> 2) & 0x7ffff;
+            let old = read_u32_le(buf, off)?;
+            let patched = (old & 0x9f00_001f) | (immlo << 29) | (immhi << 5);
+            write_u32_le(buf, off, patched)
+        }
+        AArch64Reloc::AddLo12 => {
+            let lo12 = (target & 0xfff) as u32;
+            let old = read_u32_le(buf, off)?;
+            let patched = (old & !(0xfff << 10)) | (lo12 << 10);
+            write_u32_le(buf, off, patched)
+        }
+        AArch64Reloc::Abs64 => {
+            if off + 8 > buf.len() {
+                return Err(RelocError::OutOfBounds);
+            }
+            let mut i = 0;
+            while i < 8 {
+                buf[off + i] = ((target >> (i * 8)) & 0xff) as u8;
+                i += 1;
+            }
+            Ok(())
+        }
+    }
+}
